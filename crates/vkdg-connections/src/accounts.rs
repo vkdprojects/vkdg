@@ -6,6 +6,7 @@
 //! Tokens and `extra` values are never printed by `Debug`.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,8 +17,10 @@ use parking_lot::Mutex;
 const SERVICE_DATA_DIR: &str = "/var/lib/vkdg";
 
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use vkdg_core::{Result, VkdgError};
+
+use crate::egress::{self, OUTBOUND_IP_KEY};
 
 // ── Token pair ────────────────────────────────────────────────────────────────
 
@@ -64,6 +67,12 @@ impl Credential {
             extra: Arc::default(),
         }
     }
+
+    /// Local source address assigned to this credential's account, if any (see
+    /// [`crate::egress`]). `Err` when the assignment is present but unusable.
+    pub fn outbound_ip(&self) -> Result<Option<IpAddr>> {
+        egress::outbound_ip(&self.extra)
+    }
 }
 
 impl std::fmt::Debug for Credential {
@@ -107,7 +116,7 @@ impl Account {
             access_token: pair.access_token,
             refresh_token: pair.refresh_token,
             expires_at: expires_at_from(pair.expires_in_secs),
-            extra: pair.extra,
+            extra: provider_extra(pair.extra).collect(),
             revoked: None,
         }
     }
@@ -119,7 +128,7 @@ impl Account {
             self.refresh_token = Some(rt);
         }
         self.expires_at = expires_at_from(pair.expires_in_secs);
-        self.extra.extend(pair.extra);
+        self.extra.extend(provider_extra(pair.extra));
     }
 
     /// True when the access token expires within `margin`, or when its expiry is
@@ -161,6 +170,13 @@ fn expires_at_from(secs: Option<u64>) -> Option<DateTime<Utc>> {
     secs.map(|s| {
         Utc::now() + chrono::Duration::seconds(i64::try_from(s).unwrap_or(i64::MAX / 1000))
     })
+}
+
+/// What a provider may put in an account's `extra`: everything but the egress address. That
+/// address is the operator's to assign ([`AccountStore::set_outbound_ip`]), so a login or refresh
+/// response never sets or changes it.
+fn provider_extra(extra: HashMap<String, String>) -> impl Iterator<Item = (String, String)> {
+    extra.into_iter().filter(|(key, _)| key != OUTBOUND_IP_KEY)
 }
 
 fn sorted_keys(map: &HashMap<String, String>) -> Vec<&str> {
@@ -246,27 +262,80 @@ impl AccountStore {
 
     /// Insert or replace an account.
     pub fn upsert(&self, account: &Account) -> Result<()> {
-        let extra = serde_json::to_string(&account.extra)
-            .map_err(|e| VkdgError::Internal(format!("account store: encode extra: {e}")))?;
-        self.lock()
-            .execute(
-                "INSERT OR REPLACE INTO accounts
-                     (id, provider, label, access_token, refresh_token, expires_at, extra, updated_at, revoked)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    account.id,
-                    account.provider,
-                    account.label,
-                    account.access_token,
-                    account.refresh_token,
-                    account.expires_at.map(|t| t.to_rfc3339()),
-                    extra,
-                    Utc::now().to_rfc3339(),
-                    account.revoked,
-                ],
-            )
+        write_account(&self.lock(), account)
+    }
+
+    /// Persist `account` after a login or a token refresh without disturbing the source address
+    /// assigned to it.
+    ///
+    /// The `outbound_ip` already stored for the account wins over the one in `account.extra`, and
+    /// `account.extra` is updated to match. The assignment is the operator's (see
+    /// [`Self::set_outbound_ip`]); `account` may have been read before they changed it, while a
+    /// token refresh was on the wire, and writing it back as is would quietly return the account
+    /// to the default route. An account not yet stored is written as given.
+    pub fn upsert_keeping_outbound_ip(&self, account: &mut Account) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| store_err("upsert", &e))?;
-        Ok(())
+        if let Some(stored) = read_extra(&tx, &account.id)? {
+            match stored.get(OUTBOUND_IP_KEY) {
+                Some(ip) => {
+                    account.extra.insert(OUTBOUND_IP_KEY.to_owned(), ip.clone());
+                }
+                None => {
+                    account.extra.remove(OUTBOUND_IP_KEY);
+                }
+            }
+        }
+        write_account(&tx, account)?;
+        tx.commit().map_err(|e| store_err("upsert", &e))
+    }
+
+    /// Assign (`Some`) or clear (`None`) the local source address account `id` leaves from.
+    ///
+    /// Only `extra` changes: tokens, expiry and revocation are untouched, so assigning never
+    /// needs a new login. Returns the account as stored, or `None` when `id` is unknown. The read
+    /// and the write share one transaction, so a token refresh landing at the same time can
+    /// neither undo this nor be undone by it.
+    ///
+    /// A running gateway serves the account from its cache until it is evicted. Callers inside
+    /// the gateway evict it (`CredentialManager::forget_account`); the CLI cannot, so there the
+    /// change applies on the next start.
+    pub fn set_outbound_ip(&self, id: &str, ip: Option<IpAddr>) -> Result<Option<Account>> {
+        let mut conn = self.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| store_err("set outbound_ip", &e))?;
+        let Some(mut account) = tx
+            .query_row(
+                &format!("{SELECT_ACCOUNT} WHERE id = ?1"),
+                params![id],
+                row_to_account,
+            )
+            .optional()
+            .map_err(|e| store_err("set outbound_ip", &e))?
+        else {
+            return Ok(None);
+        };
+        match ip {
+            Some(ip) => {
+                account
+                    .extra
+                    .insert(OUTBOUND_IP_KEY.to_owned(), ip.to_string());
+            }
+            None => {
+                account.extra.remove(OUTBOUND_IP_KEY);
+            }
+        }
+        let extra = encode_extra(&account.extra)?;
+        tx.execute(
+            "UPDATE accounts SET extra = ?1, updated_at = ?2 WHERE id = ?3",
+            params![extra, Utc::now().to_rfc3339(), id],
+        )
+        .map_err(|e| store_err("set outbound_ip", &e))?;
+        tx.commit().map_err(|e| store_err("set outbound_ip", &e))?;
+        Ok(Some(account))
     }
 
     pub fn get(&self, id: &str) -> Result<Option<Account>> {
@@ -329,6 +398,47 @@ fn row_to_account(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
 
 fn store_err(op: &str, e: &rusqlite::Error) -> VkdgError {
     VkdgError::Internal(format!("account store {op}: {e}"))
+}
+
+/// Insert or replace `account`'s row.
+fn write_account(conn: &Connection, account: &Account) -> Result<()> {
+    let extra = encode_extra(&account.extra)?;
+    conn.execute(
+        "INSERT OR REPLACE INTO accounts
+             (id, provider, label, access_token, refresh_token, expires_at, extra, updated_at, revoked)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            account.id,
+            account.provider,
+            account.label,
+            account.access_token,
+            account.refresh_token,
+            account.expires_at.map(|t| t.to_rfc3339()),
+            extra,
+            Utc::now().to_rfc3339(),
+            account.revoked,
+        ],
+    )
+    .map_err(|e| store_err("upsert", &e))?;
+    Ok(())
+}
+
+/// The stored `extra` of account `id`; `None` when no such account is stored.
+fn read_extra(conn: &Connection, id: &str) -> Result<Option<HashMap<String, String>>> {
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT extra FROM accounts WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| store_err("read extra", &e))?;
+    Ok(json.map(|json| serde_json::from_str(&json).unwrap_or_default()))
+}
+
+fn encode_extra(extra: &HashMap<String, String>) -> Result<String> {
+    serde_json::to_string(extra)
+        .map_err(|e| VkdgError::Internal(format!("account store: encode extra: {e}")))
 }
 
 fn io_err(op: &str, path: &Path, e: &std::io::Error) -> VkdgError {
@@ -527,5 +637,137 @@ mod tests {
         assert_eq!(acct.refresh_token.as_deref(), Some("refresh-secret-value"));
         assert_eq!(acct.extra["client_secret"], "extra-secret-value");
         assert_eq!(acct.extra["profile_arn"], "arn:new");
+    }
+
+    // ── Per-account egress ────────────────────────────────────────────────────────────────────
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    // Refutes an assignment that rewrites more than `extra` (tokens, expiry, label, revocation),
+    // drops the account's other extra keys, or is not persisted: giving an account an egress
+    // address must never need or alter a login.
+    #[test]
+    fn assigning_an_address_changes_only_extra_and_persists() {
+        let store = AccountStore::in_memory().unwrap();
+        let before = sample();
+        store.upsert(&before).unwrap();
+
+        let assigned = store
+            .set_outbound_ip("kiro-1", Some(ip("172.30.226.2")))
+            .unwrap()
+            .expect("a stored account");
+        assert_eq!(assigned.extra[OUTBOUND_IP_KEY], "172.30.226.2");
+
+        let stored = store.get("kiro-1").unwrap().unwrap();
+        assert_eq!(stored.extra[OUTBOUND_IP_KEY], "172.30.226.2");
+        assert_eq!(stored.extra["client_secret"], "extra-secret-value");
+        assert_eq!(stored.access_token, before.access_token);
+        assert_eq!(stored.refresh_token, before.refresh_token);
+        assert_eq!(
+            stored.expires_at.map(|t| t.timestamp()),
+            before.expires_at.map(|t| t.timestamp())
+        );
+        assert_eq!(stored.label, before.label);
+        assert_eq!(stored.revoked, before.revoked);
+        assert_eq!(
+            stored.credential().outbound_ip().unwrap(),
+            Some(ip("172.30.226.2"))
+        );
+
+        // Reassigning replaces; clearing removes the key and nothing else.
+        store
+            .set_outbound_ip("kiro-1", Some(ip("172.18.0.2")))
+            .unwrap();
+        let reassigned = store.get("kiro-1").unwrap().unwrap();
+        assert_eq!(reassigned.extra[OUTBOUND_IP_KEY], "172.18.0.2");
+        let cleared = store.set_outbound_ip("kiro-1", None).unwrap().unwrap();
+        assert!(!cleared.extra.contains_key(OUTBOUND_IP_KEY));
+        let stored = store.get("kiro-1").unwrap().unwrap();
+        assert_eq!(stored.extra["client_secret"], "extra-secret-value");
+        assert_eq!(stored.credential().outbound_ip().unwrap(), None);
+
+        assert!(store
+            .set_outbound_ip("missing", Some(ip("172.18.0.2")))
+            .unwrap()
+            .is_none());
+    }
+
+    // Refutes a login or refresh response that can set or move the address: it is the operator's,
+    // so a value a provider echoes back must be ignored while its other keys still merge.
+    #[test]
+    fn provider_responses_never_set_or_move_the_address() {
+        let echoed = HashMap::from([
+            (OUTBOUND_IP_KEY.to_owned(), "10.9.9.9".to_owned()),
+            ("region".to_owned(), "eu-west-1".to_owned()),
+        ]);
+
+        let mut acct = sample();
+        acct.extra
+            .insert(OUTBOUND_IP_KEY.into(), "172.18.0.2".into());
+        acct.apply_refresh(TokenPair {
+            access_token: "new".into(),
+            refresh_token: None,
+            expires_in_secs: Some(3600),
+            extra: echoed.clone(),
+        });
+        assert_eq!(acct.extra[OUTBOUND_IP_KEY], "172.18.0.2");
+        assert_eq!(acct.extra["region"], "eu-west-1");
+
+        let fresh = Account::from_token_pair(
+            "kiro",
+            "me",
+            TokenPair {
+                access_token: "a".into(),
+                refresh_token: None,
+                expires_in_secs: None,
+                extra: echoed,
+            },
+        );
+        assert!(!fresh.extra.contains_key(OUTBOUND_IP_KEY));
+        assert_eq!(fresh.extra["region"], "eu-west-1");
+    }
+
+    // Refutes persisting a refresh with a plain upsert: the account was read before the operator
+    // assigned an address (the refresh was on the wire), and the late write would silently send it
+    // back to the default route, or revive an address cleared in the meantime.
+    #[test]
+    fn a_late_write_cannot_undo_an_assignment_made_meanwhile() {
+        let store = AccountStore::in_memory().unwrap();
+        store.upsert(&sample()).unwrap();
+
+        let mut in_flight = store.get("kiro-1").unwrap().unwrap();
+        store
+            .set_outbound_ip("kiro-1", Some(ip("172.30.226.2")))
+            .unwrap();
+        in_flight.access_token = "refreshed".into();
+        store.upsert_keeping_outbound_ip(&mut in_flight).unwrap();
+
+        assert_eq!(
+            in_flight.extra[OUTBOUND_IP_KEY], "172.30.226.2",
+            "the copy in hand is corrected too"
+        );
+        let stored = store.get("kiro-1").unwrap().unwrap();
+        assert_eq!(stored.access_token, "refreshed", "the refresh is persisted");
+        assert_eq!(stored.extra[OUTBOUND_IP_KEY], "172.30.226.2");
+
+        let mut in_flight = store.get("kiro-1").unwrap().unwrap();
+        store.set_outbound_ip("kiro-1", None).unwrap();
+        store.upsert_keeping_outbound_ip(&mut in_flight).unwrap();
+        assert!(!in_flight.extra.contains_key(OUTBOUND_IP_KEY));
+        let stored = store.get("kiro-1").unwrap().unwrap();
+        assert!(!stored.extra.contains_key(OUTBOUND_IP_KEY));
+    }
+
+    // Refutes a credential that hides an unusable assignment (`.ok()`): the pipeline would then
+    // send a pinned account out through the default route.
+    #[test]
+    fn a_credential_reports_an_unusable_assignment() {
+        let mut acct = sample();
+        assert_eq!(acct.credential().outbound_ip().unwrap(), None);
+        acct.extra
+            .insert(OUTBOUND_IP_KEY.into(), "not-an-ip".into());
+        assert!(acct.credential().outbound_ip().is_err());
     }
 }

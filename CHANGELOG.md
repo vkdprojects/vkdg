@@ -7,6 +7,22 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Per-account egress address:** an account can leave from its own local source address, so
+  several accounts on one host reach the upstream from different IPs. Assign it with
+  `PUT /admin/v1/accounts/{id}/outbound-ip` (`{"outbound_ip": "172.30.0.2"}`; `DELETE` clears it)
+  or `vkdg accounts set-outbound-ip <id> <ip>` / `clear-outbound-ip <id>` (the CLI edits the store:
+  a running gateway picks it up on restart; the admin call applies at once). The address is stored
+  with the account, survives token refresh and reconnect, never changes a token, and shows as
+  `outbound_ip` in `GET /admin/v1/accounts` and `GET /admin/v1/connections`. It applies to every
+  call made for the account: requests (single, fusion and prompt-chain) and, for Claude Code,
+  login, token refresh, usage and model discovery. Each source address has its own connection
+  pool; an assigned account never reaches the other address family or an environment proxy, and a
+  value that is not an address, or an address the host does not own, fails the request instead of
+  falling back to the default route. Only providers that declare support
+  (`ProviderAdapter::supports_account_outbound_ip`: Claude Code and Anthropic) accept an
+  assignment; clearing is always allowed. Accounts without an assignment are unchanged. Plugins
+  build their account calls with `vkdg_provider_sdk::account_http_client`. Provider calls no
+  longer follow redirects: a 3xx is an error, so an `x-api-key` is never replayed to another host.
 - **Anthropic prompt caching:** `cache_control` from Anthropic clients (system blocks, text,
   image, `tool_use`, `tool_result` blocks and custom tools) now reaches Anthropic-format
   upstreams with its `ttl` intact. When a request carries no marker at all, the gateway marks
@@ -43,8 +59,30 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - **Usage overview in the console:** the Accounts page shows every metered account side by side
   (one bar per window, most-consumed first) above the per-account cards, which now render a bar per
   window with remaining percent and reset time.
+- **Model sync for Anthropic accounts:** syncing an Anthropic connection used to answer "Anthropic
+  cannot list models; edit the connection's models by hand". It now asks `GET /v1/models` with that
+  account's own key (`x-api-key`, `anthropic-version`), follows `has_more`/`last_id` (at most 10
+  pages of 1000; a list that cannot be completed is an error, never a short list) and stores the
+  concrete ids. Models Anthropic marks `retired` are dropped, `deprecated` ones stay because they
+  still answer for accounts that already use them. An `anthropic-compat` connection asks its own
+  `base_url`, and a redirect is an error, so the key is never sent to another host. The call leaves
+  from the source address assigned to the account.
 
 ### Fixed
+- **Connection test sent a retired model:** the test named the pattern `claude-*` and the Anthropic
+  adapter turned it into a built-in `claude-3-5-sonnet-20241022`, which Anthropic has retired, so
+  the Test button answered 404. A connection that lists only patterns is now tested with a model its
+  own account lists (Anthropic, Claude Code, Codex and Kiro have catalogs): one the connection serves
+  that the provider has not deprecated or retired, the cheapest by list price where the provider has
+  prices and the first it lists otherwise. A connection that names models is tested with one of
+  them (the cheapest by list price when it names several, as a synced connection does), and a
+  provider without a catalog keeps its own default. The Anthropic adapter has no
+  default model any more: a pattern or an empty model is refused, with a message that points to the
+  sync. The probe asks for 16 tokens instead of 1, which some APIs refuse.
+- **Connection test passed on provider errors:** 400 and 422 counted as "the connection is alive", so
+  a missing key, an account out of credit (Anthropic answers 400) or a rejected request showed green.
+  Only a 2xx passes now. Anything else fails with the provider's own reason, and the key is blanked
+  out if the provider quotes it back.
 - **Anthropic reasoning depth ignored:** an effort-only request (OpenAI `reasoning_effort`)
   always became a 1024-token thinking budget, and `output_config.effort` was never sent, so
   `low` and `high` thought the same. Effort now maps to a budget (low 4096, medium 16384, high

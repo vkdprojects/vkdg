@@ -8,6 +8,7 @@ pub mod accounts;
 pub mod catalog;
 pub mod connection;
 pub mod credentials;
+pub mod egress;
 pub mod latency;
 pub mod quota;
 pub mod session;
@@ -19,6 +20,7 @@ pub use connection::{
     TokenState,
 };
 pub use credentials::{CredentialManager, TokenRefresher, REFRESH_AHEAD};
+pub use egress::{error_chain, outbound_ip, parse_outbound_ip, SourceClients, OUTBOUND_IP_KEY};
 pub use latency::{EwmaLatency, LatencyTracker};
 pub use quota::{QuotaTracker, QuotaWindow};
 pub use session::{SessionPin, SessionRegistry};

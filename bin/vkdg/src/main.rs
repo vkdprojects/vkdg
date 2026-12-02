@@ -1,7 +1,9 @@
 //! VKDG gateway binary entry point.
 
+mod connection_test;
 mod e2e_fake_oauth;
 
+use connection_test::test_connection_smoke;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -233,6 +235,10 @@ enum AccountsSub {
     List,
     /// Delete a saved account.
     Remove { id: String },
+    /// Assign an account a local source IP (use its address inside the container).
+    SetOutboundIp { id: String, ip: String },
+    /// Restore an account's default source address.
+    ClearOutboundIp { id: String },
 }
 
 #[derive(Subcommand)]
@@ -1135,7 +1141,11 @@ fn cmd_accounts(sub: AccountsSub) -> Result<()> {
                 let exp = a
                     .expires_at
                     .map_or_else(|| "unknown".to_owned(), |t| t.to_rfc3339());
-                println!("{}\t{}\t{}\texpires {exp}", a.id, a.provider, a.label);
+                let source = a.extra.get("outbound_ip").map_or("default", String::as_str);
+                println!(
+                    "{}\t{}\t{}\texpires {exp}\tsource {source}",
+                    a.id, a.provider, a.label
+                );
             }
         }
         AccountsSub::Remove { id } => {
@@ -1144,6 +1154,32 @@ fn cmd_accounts(sub: AccountsSub) -> Result<()> {
             } else {
                 anyhow::bail!("account '{id}' not found");
             }
+        }
+        AccountsSub::SetOutboundIp { id, ip } => {
+            let ip = vkdg_connections::parse_outbound_ip(&ip)?;
+            let account = store
+                .get(&id)?
+                .ok_or_else(|| anyhow::anyhow!("account '{id}' not found"))?;
+            let registry = build_provider_registry();
+            if !registry
+                .get(&account.provider)
+                .is_some_and(|p| p.supports_account_outbound_ip())
+            {
+                anyhow::bail!(
+                    "provider '{}' does not support account outbound IPs",
+                    account.provider
+                );
+            }
+            if store.set_outbound_ip(&id, Some(ip))?.is_none() {
+                anyhow::bail!("account '{id}' not found");
+            }
+            println!("Set account {id} source to {ip}. Restart the gateway to apply CLI changes.");
+        }
+        AccountsSub::ClearOutboundIp { id } => {
+            if store.set_outbound_ip(&id, None)?.is_none() {
+                anyhow::bail!("account '{id}' not found");
+            }
+            println!("Cleared account {id} source. Restart the gateway to apply CLI changes.");
         }
     }
     Ok(())
@@ -2226,105 +2262,6 @@ fn setup_yaml(
     out
 }
 
-async fn test_connection_smoke(
-    pipeline: &Arc<vkdg_http::PipelineState>,
-    conn_id: &str,
-) -> vkdg_admin::router::ConnectionTestResult {
-    use std::time::Instant;
-    use vkdg_core::{ApiType, ClientId, ConnectionId, RequestEnvelope, RequestId, TenantId};
-    use vkdg_http::pipeline::run_conversation_pipeline;
-    use vkdg_operations::{
-        CapabilitySet, ConversationRequest, Message, MessageContent, Operation, Role,
-    };
-
-    // The connection's first concrete model; account connections list only
-    // patterns (`claude-*`), which the adapters turn into their default model.
-    let model = {
-        let Some(guard) = pipeline.catalog.get(&ConnectionId(conn_id.to_owned())) else {
-            return vkdg_admin::router::ConnectionTestResult {
-                latency_ms: 0,
-                ok: false,
-                error: Some(format!("connection '{conn_id}' not found")),
-            };
-        };
-        let config = guard.read().await;
-        config
-            .config
-            .models
-            .iter()
-            .find(|m| !m.contains(['*', '?']))
-            .or_else(|| config.config.models.first())
-            .cloned()
-            .unwrap_or_else(|| "test".to_owned())
-    };
-
-    // A synthetic envelope that routes directly to this connection by name.
-    let envelope = RequestEnvelope {
-        request_id: RequestId::new(),
-        client_id: ClientId("_test".into()),
-        tenant_id: TenantId("_test".into()),
-        session_key: None,
-        api_type: ApiType::AnthropicMessages,
-        model_requested: model.clone(),
-        deadline: None,
-        mode_pack_override: None,
-        compression_override: None,
-        cache_bypass: true,
-        include_think_tags: false,
-        client_ip: None,
-    };
-
-    let op = Operation::Conversation(ConversationRequest {
-        model,
-        messages: vec![Message {
-            role: Role::User,
-            content: MessageContent::Text("Hello".into()),
-        }],
-        tools: vec![],
-        max_tokens: Some(1),
-        temperature: None,
-        stream: false,
-        system: None,
-        required_capabilities: CapabilitySet::default(),
-        thinking: None,
-        ..Default::default()
-    });
-
-    // Pin the request to this connection: the router would look for one that
-    // serves `model` and find none for an account listing only patterns.
-    use vkdg_core::pipeline::PipelineCtx;
-    let mut ctx = PipelineCtx::new(envelope);
-    ctx.pinned_connection = Some(ConnectionId(conn_id.to_owned()));
-
-    let t = Instant::now();
-    let resp = run_conversation_pipeline(Arc::clone(pipeline), ctx, op).await;
-    let latency_ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-    let status = resp.status();
-    if status.is_success() || status.as_u16() == 400 || status.as_u16() == 422 {
-        // 400/422 = provider rejected the request (wrong model, etc.) — connection is alive.
-        vkdg_admin::router::ConnectionTestResult {
-            latency_ms,
-            ok: true,
-            error: None,
-        }
-    } else {
-        let body = axum::body::to_bytes(resp.into_body(), 4096)
-            .await
-            .ok()
-            .and_then(|b| String::from_utf8(b.to_vec()).ok())
-            .unwrap_or_default();
-        vkdg_admin::router::ConnectionTestResult {
-            latency_ms,
-            ok: false,
-            error: Some(format!("HTTP {}: {}", status.as_u16(), body.trim())),
-        }
-    }
-}
-
-/// Sends one smoke request through a named connection and returns latency + status.
-/// A provider-level error (wrong model, rate limit) still counts as ok=true because
-/// the connection is alive. A network / auth failure returns ok=false.
 #[cfg(test)]
 mod tests {
     use super::*;

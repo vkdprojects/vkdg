@@ -15,6 +15,8 @@ use vkdg_provider_sdk::{
 };
 
 mod catalog;
+#[cfg(all(test, target_os = "linux"))]
+mod fixture;
 mod usage;
 
 pub struct ClaudeCodeAdapter;
@@ -30,6 +32,12 @@ impl ProviderAdapter for ClaudeCodeAdapter {
 
     fn usage(&self) -> Option<&dyn vkdg_provider_sdk::UsageProvider> {
         Some(&usage::ClaudeCodeUsage)
+    }
+
+    /// Login, refresh, usage and model discovery are all built with `account_http_client`, so
+    /// every call for an account leaves from the address assigned to it.
+    fn supports_account_outbound_ip(&self) -> bool {
+        true
     }
 
     fn id(&self) -> &'static str {
@@ -123,6 +131,20 @@ const CLAUDE_SCOPES: [&str; 5] = [
     "user:mcp_servers",
 ];
 
+/// Where the OAuth calls go. Production uses [`Endpoints::ANTHROPIC`]; tests point it at a local
+/// fixture.
+struct Endpoints<'a> {
+    token: &'a str,
+    bootstrap: &'a str,
+}
+
+impl Endpoints<'static> {
+    const ANTHROPIC: Self = Self {
+        token: CLAUDE_TOKEN_URL,
+        bootstrap: CLAUDE_BOOTSTRAP_URL,
+    };
+}
+
 impl OAuthProvider for ClaudeCodeAdapter {
     fn login_methods(&self) -> Vec<vkdg_provider_sdk::LoginMethod> {
         use vkdg_provider_sdk::LoginMethod;
@@ -183,6 +205,8 @@ impl OAuthProvider for ClaudeCodeAdapter {
             let (auth_code, code_state) = vkdg_provider_sdk::parse_pkce_callback(code)?;
             let code_state = code_state.unwrap_or_default();
             finish_exchange(
+                &Endpoints::ANTHROPIC,
+                state,
                 verifier,
                 original_state,
                 redirect_uri,
@@ -196,48 +220,64 @@ impl OAuthProvider for ClaudeCodeAdapter {
     fn refresh_token<'a>(
         &'a self,
         refresh_token: &'a str,
-        _extra: &'a HashMap<String, String>,
+        extra: &'a HashMap<String, String>,
     ) -> BoxFuture<'a, Result<TokenPair, ProviderError>> {
-        Box::pin(async move {
-            let client_id =
-                std::env::var("CLAUDE_OAUTH_CLIENT_ID").unwrap_or_else(|_| CLAUDE_CLIENT_ID.into());
-            let client = reqwest::Client::new();
-            let resp = client
-                .post(CLAUDE_TOKEN_URL)
-                .json(&json!({
-                    "grant_type": "refresh_token",
-                    "refresh_token": refresh_token,
-                    "client_id": client_id,
-                }))
-                .send()
-                .await
-                .map_err(|e| ProviderError::Http(e.to_string()))?;
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(ProviderError::TokenRefresh(format!(
-                    "HTTP {status}: {body}"
-                )));
-            }
-            let json: Value = resp
-                .json()
-                .await
-                .map_err(|e| ProviderError::Serialization(e.to_string()))?;
-            Ok(TokenPair {
-                access_token: json["access_token"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string(),
-                refresh_token: json["refresh_token"].as_str().map(str::to_string),
-                expires_in_secs: json["expires_in"].as_u64(),
-                extra: HashMap::new(),
-            })
-        })
+        Box::pin(refresh(CLAUDE_TOKEN_URL, refresh_token, extra))
     }
 }
 
+/// Refresh `refresh_token` at `token_url`.
+///
+/// `extra` is the account's persisted data. Its `outbound_ip`, when the operator assigned one, is
+/// the address every call for the account leaves from, the refresh included, so Anthropic never
+/// sees one account from two places.
+async fn refresh(
+    token_url: &str,
+    refresh_token: &str,
+    extra: &HashMap<String, String>,
+) -> Result<TokenPair, ProviderError> {
+    let client_id =
+        std::env::var("CLAUDE_OAUTH_CLIENT_ID").unwrap_or_else(|_| CLAUDE_CLIENT_ID.into());
+    let client = vkdg_provider_sdk::account_http_client(extra)?;
+    let resp = client
+        .post(token_url)
+        .json(&json!({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": client_id,
+        }))
+        .send()
+        .await
+        .map_err(|e| vkdg_provider_sdk::account_http_error(&e))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(ProviderError::TokenRefresh(format!(
+            "HTTP {status}: {body}"
+        )));
+    }
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| ProviderError::Serialization(e.to_string()))?;
+    Ok(TokenPair {
+        access_token: json["access_token"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        refresh_token: json["refresh_token"].as_str().map(str::to_string),
+        expires_in_secs: json["expires_in"].as_u64(),
+        extra: HashMap::new(),
+    })
+}
+
 /// Exchange an authorization code for tokens, then enrich with bootstrap data.
+///
+/// `egress` is the login state. When it carries an `outbound_ip` (a reconnect of an account that
+/// has one) both calls leave from that address, as every later call for the account does.
 async fn finish_exchange(
+    endpoints: &Endpoints<'_>,
+    egress: &HashMap<String, String>,
     verifier: String,
     original_state: String,
     redirect_uri: String,
@@ -252,9 +292,9 @@ async fn finish_exchange(
         &code_state
     };
 
-    let client = reqwest::Client::new();
+    let client = vkdg_provider_sdk::account_http_client(egress)?;
     let resp = client
-        .post(CLAUDE_TOKEN_URL)
+        .post(endpoints.token)
         .json(&json!({
             "code": auth_code,
             "state": effective_state,
@@ -265,7 +305,7 @@ async fn finish_exchange(
         }))
         .send()
         .await
-        .map_err(|e| ProviderError::Http(e.to_string()))?;
+        .map_err(|e| vkdg_provider_sdk::account_http_error(&e))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -287,7 +327,7 @@ async fn finish_exchange(
     // Post-exchange: fetch bootstrap data (email, org) — best-effort.
     let mut extra: HashMap<String, String> = HashMap::new();
     if let Ok(bs_resp) = client
-        .get(CLAUDE_BOOTSTRAP_URL)
+        .get(endpoints.bootstrap)
         .header("Authorization", format!("Bearer {access_token}"))
         .header("anthropic-beta", "oauth-2025-04-20")
         .header("User-Agent", "claude-cli/2.1.280.096 (external, cli)")
@@ -688,5 +728,129 @@ mod body_tests {
         ] {
             assert_eq!(sent_model(name), name, "{name}");
         }
+    }
+}
+
+/// The login exchange and the token refresh leave from the account's own source address, so
+/// Anthropic never sees one account from two places. Linux answers for the whole 127.0.0.0/8
+/// block, which makes 127.0.0.2 and 127.0.0.3 two bindable source addresses.
+#[cfg(all(test, target_os = "linux"))]
+mod egress_tests {
+    use std::net::IpAddr;
+
+    use super::*;
+    use crate::fixture::Fixture;
+
+    const TOKENS: &str = r#"{"access_token":"at-new","refresh_token":"rt-new","expires_in":3600}"#;
+    const BOOTSTRAP: &str = r#"{"oauth_account":{"account_email":"dev@example.com","account_uuid":"u-1","organization_uuid":"o-1","organization_name":"Org"}}"#;
+
+    fn assigned(address: &str) -> HashMap<String, String> {
+        HashMap::from([("outbound_ip".to_owned(), address.to_owned())])
+    }
+
+    fn ip(address: &str) -> IpAddr {
+        address.parse().unwrap()
+    }
+
+    // Refutes a refresh that leaves from the default route (or through one shared pool) while the
+    // account's requests leave from its own address. Two assigned accounts and an unassigned one,
+    // interleaved, must each keep their own origin.
+    #[tokio::test]
+    async fn refresh_leaves_from_the_accounts_own_address() {
+        let fixture = Fixture::start(&[("/oauth/token", TOKENS)]).await;
+        let url = format!("{}/oauth/token", fixture.base_url());
+
+        for extra in [
+            assigned("127.0.0.2"),
+            assigned("127.0.0.3"),
+            HashMap::new(),
+            assigned("127.0.0.2"),
+        ] {
+            let pair = refresh(&url, "rt-old", &extra).await.unwrap();
+            assert_eq!(pair.access_token, "at-new");
+            assert_eq!(pair.refresh_token.as_deref(), Some("rt-new"));
+            assert_eq!(pair.expires_in_secs, Some(3600));
+            assert!(!pair.extra.contains_key("outbound_ip"));
+        }
+        assert_eq!(
+            fixture.peers(),
+            [
+                ip("127.0.0.2"),
+                ip("127.0.0.3"),
+                ip("127.0.0.1"),
+                ip("127.0.0.2")
+            ]
+        );
+    }
+
+    // Refutes a refresh that falls back to the default route when the account's address cannot be
+    // used: nothing may be sent, and the failure must say why.
+    #[tokio::test]
+    async fn an_unusable_address_fails_the_refresh_without_sending_it() {
+        let fixture = Fixture::start(&[("/oauth/token", TOKENS)]).await;
+        let url = format!("{}/oauth/token", fixture.base_url());
+
+        let refused = refresh(&url, "rt", &assigned("not-an-ip")).await;
+        assert!(
+            matches!(refused, Err(ProviderError::Config(_))),
+            "{refused:?}"
+        );
+
+        // An address this host does not own (TEST-NET-1): the bind fails and the error says so.
+        match refresh(&url, "rt", &assigned("192.0.2.77")).await {
+            Err(ProviderError::Http(message)) => {
+                assert!(message.contains("tcp bind local error"), "{message}");
+            }
+            other => panic!("expected a bind failure, got {other:?}"),
+        }
+        assert!(
+            fixture.paths().is_empty(),
+            "no request may leave by another address"
+        );
+    }
+
+    // Refutes a reconnect whose code exchange and bootstrap lookup leave from the default route
+    // while the account it replaces has its own address: the login state carries that address in
+    // and both calls must use it. The result must not echo it back as an assignment.
+    #[tokio::test]
+    async fn a_reconnect_exchanges_its_code_from_the_accounts_address() {
+        let fixture = Fixture::start(&[("/oauth/token", TOKENS), ("/bootstrap", BOOTSTRAP)]).await;
+        let token = format!("{}/oauth/token", fixture.base_url());
+        let bootstrap = format!("{}/bootstrap", fixture.base_url());
+        let endpoints = Endpoints {
+            token: &token,
+            bootstrap: &bootstrap,
+        };
+
+        let result = finish_exchange(
+            &endpoints,
+            &assigned("127.0.0.3"),
+            "verifier".into(),
+            "state".into(),
+            "http://localhost/callback".into(),
+            "code".into(),
+            String::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(fixture.paths(), ["/oauth/token", "/bootstrap"]);
+        assert_eq!(fixture.peers(), [ip("127.0.0.3"), ip("127.0.0.3")]);
+        assert_eq!(result.label, "dev@example.com");
+        assert_eq!(result.tokens.access_token, "at-new");
+        assert_eq!(result.tokens.extra["account_uuid"], "u-1");
+        assert!(!result.tokens.extra.contains_key("outbound_ip"));
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    // Refutes losing the declaration: without it the gateway refuses to assign this provider's
+    // accounts an address, and the account-side calls tested in `egress_tests` would go unused.
+    #[test]
+    fn claude_code_declares_account_egress_support() {
+        assert!(ClaudeCodeAdapter.supports_account_outbound_ip());
     }
 }

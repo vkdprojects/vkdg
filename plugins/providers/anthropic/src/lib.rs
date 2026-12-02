@@ -2,6 +2,8 @@
 //! Messages wire format.  The pipeline core has no knowledge of Anthropic
 //! specifics; it only calls `prepare()` and uses the returned [`PreparedRequest`].
 
+mod catalog;
+
 use bytes::Bytes;
 use http::HeaderMap;
 use vkdg_connections::{ConnectionConfig, ProviderKind};
@@ -10,6 +12,9 @@ use vkdg_operations::{ConversationRequest, Operation};
 use vkdg_provider_sdk::{Credential, PreparedRequest, ProviderAdapter, ProviderError};
 
 pub struct AnthropicAdapter;
+
+/// `anthropic-version` on every call to the API, messages and model listing alike.
+const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// Anthropic list prices (USD per million tokens, as microdollars), specific
 /// patterns first. Opus 4 and 4.1 are $15/$75, later Opus 4.x $5/$25. Names
@@ -46,6 +51,18 @@ impl ProviderAdapter for AnthropicAdapter {
         vec!["claude-*".into()]
     }
 
+    /// Lists the models the account may call (`GET /v1/models`), so a sync can
+    /// replace the `claude-*` pattern with real ids.
+    fn model_catalog(&self) -> Option<&dyn vkdg_provider_sdk::ModelCatalog> {
+        Some(&catalog::AnthropicModelCatalog)
+    }
+
+    /// An API key account makes no login, refresh or usage calls; the model
+    /// listing is its one call of its own, and it goes through `account_http_client`.
+    fn supports_account_outbound_ip(&self) -> bool {
+        true
+    }
+
     fn wire_format(&self, _config: &ConnectionConfig) -> Option<vkdg_operations::WireFormat> {
         Some(vkdg_operations::WireFormat::AnthropicMessages)
     }
@@ -71,8 +88,8 @@ impl ProviderAdapter for AnthropicAdapter {
             return Err(ProviderError::UnsupportedOperation);
         };
 
-        let body = build_body(req);
-        let url = format!("{}/v1/messages", base_url(config));
+        let body = build_body(req)?;
+        let url = format!("{}/v1/messages", base_url(config)?);
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -83,7 +100,7 @@ impl ProviderAdapter for AnthropicAdapter {
         );
         headers.insert(
             "anthropic-version",
-            http::HeaderValue::from_static("2023-06-01"),
+            http::HeaderValue::from_static(ANTHROPIC_VERSION),
         );
         headers.insert(
             http::header::CONTENT_TYPE,
@@ -107,24 +124,46 @@ impl ProviderAdapter for AnthropicAdapter {
     }
 }
 
-fn base_url(config: &ConnectionConfig) -> String {
+/// The host this connection's key may be sent to: Anthropic's own, or the
+/// compatible endpoint the connection names. A connection of any other provider
+/// kind belongs to another adapter, and its key is not sent to an Anthropic host
+/// on its behalf.
+fn base_url(config: &ConnectionConfig) -> Result<String, ProviderError> {
     match &config.provider {
-        ProviderKind::Anthropic | ProviderKind::Plugin { .. } => "https://api.anthropic.com".into(),
-        ProviderKind::OpenAI => "https://api.openai.com".into(),
-        ProviderKind::Google => "https://generativelanguage.googleapis.com".into(),
-        ProviderKind::Custom { base_url } | ProviderKind::AnthropicCompat { base_url } => {
-            base_url.clone()
+        ProviderKind::Anthropic | ProviderKind::Plugin { .. } => {
+            Ok("https://api.anthropic.com".into())
         }
+        ProviderKind::AnthropicCompat { base_url } => Ok(base_url.trim_end_matches('/').to_owned()),
+        ProviderKind::OpenAI => Err(not_anthropic("openai")),
+        ProviderKind::Google => Err(not_anthropic("google")),
+        ProviderKind::Custom { .. } => Err(not_anthropic("openai-compat")),
     }
 }
 
-fn build_body(req: &ConversationRequest) -> Bytes {
-    let model = vkdg_provider_sdk::upstream_model(req, "claude-3-5-sonnet-20241022");
-    if model.contains('.') {
+fn not_anthropic(kind: &str) -> ProviderError {
+    ProviderError::Config(format!(
+        "a {kind} connection is not served by the Anthropic adapter"
+    ))
+}
+
+/// The `/v1/messages` body. The model is the one the request names, with `.`
+/// read as `-` (`claude-opus-5.5` is `claude-opus-5-5`).
+///
+/// Anthropic has no default model: a pattern (`claude-*`) or no model at all is
+/// refused, never turned into an id this code happens to know. A caller that only
+/// holds a pattern lists the account's models first ([`catalog`]).
+fn build_body(req: &ConversationRequest) -> Result<Bytes, ProviderError> {
+    let model = req.model.trim();
+    if model.is_empty() || model.contains(['*', '?']) {
+        return Err(ProviderError::Config(format!(
+            "{model:?} is not a model id and Anthropic has no default: name one, or sync the connection's models"
+        )));
+    }
+    Ok(if model.contains('.') {
         vkdg_provider_sdk::anthropic_messages::messages_body(req, &model.replace('.', "-"), None)
     } else {
         vkdg_provider_sdk::anthropic_messages::messages_body(req, model, None)
-    }
+    })
 }
 
 #[cfg(test)]
@@ -134,7 +173,7 @@ mod body_tests {
     use vkdg_operations::{ContentBlock, Message, MessageContent, Role, ToolChoice};
 
     fn body(req: &ConversationRequest) -> Value {
-        serde_json::from_slice(&build_body(req)).unwrap()
+        serde_json::from_slice(&build_body(req).unwrap()).unwrap()
     }
 
     #[test]
@@ -151,13 +190,12 @@ mod body_tests {
         }
     }
 
-    // Defeat: a route pattern (`claude-*`) sent upstream as the model id, or a
-    // missing max_tokens (Anthropic answers 400 "max_tokens: Field required" to
-    // an OpenAI client that omitted it).
+    // Defeat: a missing max_tokens (Anthropic answers 400 "max_tokens: Field
+    // required" to an OpenAI client that omitted it).
     #[test]
-    fn glob_model_falls_back_and_max_tokens_is_always_present() {
+    fn max_tokens_is_always_present() {
         let req = ConversationRequest {
-            model: "claude-*".into(),
+            model: "claude-sonnet-4-6".into(),
             messages: vec![Message {
                 role: Role::User,
                 content: MessageContent::Text("hi".into()),
@@ -165,9 +203,26 @@ mod body_tests {
             ..Default::default()
         };
         let v = body(&req);
-        assert_eq!(v["model"], "claude-3-5-sonnet-20241022");
+        assert_eq!(v["model"], "claude-sonnet-4-6");
         assert_eq!(v["max_tokens"], 8192);
         assert!(v["system"].is_null(), "no preamble for the API-key adapter");
+    }
+
+    // Defeat: a route pattern (`claude-*`) or no model at all turning into an id
+    // this adapter keeps for the occasion. That is how a retired model
+    // (`claude-3-5-sonnet-20241022`, 404) went on being sent after Anthropic
+    // dropped it, and a newer hard-coded id would only age the same way. Whoever
+    // holds a pattern asks the account's catalog for a real id first.
+    #[test]
+    fn a_pattern_or_missing_model_is_refused_instead_of_defaulted() {
+        for model in ["claude-*", "claude-sonnet-?", "*", "", "   "] {
+            let req = ConversationRequest {
+                model: model.into(),
+                ..Default::default()
+            };
+            let err = build_body(&req).expect_err(model);
+            assert!(matches!(err, ProviderError::Config(_)), "{model:?}: {err}");
+        }
     }
 
     // Defeat: any one of thinking+forced-tool (400), results split across user
@@ -261,5 +316,58 @@ mod price_tests {
         assert_eq!(p("claude-haiku-4.5"), Some((1_000, 5_000)));
         assert_eq!(p("claude-3-5-haiku-20241022"), Some((800, 4_000)));
         assert_eq!(p("gpt-4o"), None);
+    }
+}
+
+#[cfg(test)]
+mod prepare_tests {
+    use super::*;
+    use vkdg_connections::AuthKind;
+
+    fn url_for(provider: ProviderKind) -> Result<String, ProviderError> {
+        let config = ConnectionConfig {
+            id: vkdg_core::ConnectionId("c".into()),
+            provider,
+            auth: AuthKind::ApiKey {
+                env_var: "UNUSED".into(),
+            },
+            models: vec!["claude-*".into()],
+            max_concurrent: 1,
+            weight: 1,
+            tags: vec![],
+            endpoint: None,
+            capabilities: vkdg_operations::CapabilitySet::default(),
+        };
+        let op = Operation::Conversation(ConversationRequest {
+            model: "claude-sonnet-4-6".into(),
+            ..Default::default()
+        });
+        AnthropicAdapter
+            .prepare(&op, &config, &Credential::bearer("k"))
+            .map(|prepared| prepared.url)
+    }
+
+    // Defeat: the key sent to a host the connection did not name (another
+    // provider's default host), or a doubled slash on a compatible proxy whose
+    // base URL ends in `/`.
+    #[test]
+    fn the_key_goes_only_to_the_host_the_connection_names() {
+        assert_eq!(
+            url_for(ProviderKind::Anthropic).unwrap(),
+            "https://api.anthropic.com/v1/messages"
+        );
+        let proxy = ProviderKind::AnthropicCompat {
+            base_url: "https://proxy.example/".into(),
+        };
+        assert_eq!(url_for(proxy).unwrap(), "https://proxy.example/v1/messages");
+        for foreign in [
+            ProviderKind::OpenAI,
+            ProviderKind::Google,
+            ProviderKind::Custom {
+                base_url: "https://other.example".into(),
+            },
+        ] {
+            assert!(matches!(url_for(foreign), Err(ProviderError::Config(_))));
+        }
     }
 }

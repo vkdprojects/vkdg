@@ -453,12 +453,8 @@ pub(super) async fn run_pipeline_inner(
         _ => None,
     };
     let is_streaming = prepared.is_streaming;
-    let upstream_req = UpstreamRequest {
-        method: http::Method::POST,
-        url: prepared.url,
-        headers: prepared.headers,
-        body: prepared.body,
-    };
+    // Leaves from the account's assigned source address, if it has one (`outbound_ip`).
+    let upstream_req = UpstreamRequest::post(prepared, &credential)?;
     ctx.transition(AttemptState::Prepared);
 
     // 9. Send ──────────────────────────────────────────────────────────────────
@@ -758,12 +754,8 @@ async fn fusion_one_target(
         .prepare(&operation, &config, &credential)
         .map_err(|e| VkdgError::Internal(e.to_string()))?;
     let is_streaming = prepared.is_streaming;
-    let upstream_req = UpstreamRequest {
-        method: http::Method::POST,
-        url: prepared.url,
-        headers: prepared.headers,
-        body: prepared.body,
-    };
+    // Fusion and chain steps leave from the same per-account source as the single path.
+    let upstream_req = UpstreamRequest::post(prepared, &credential)?;
 
     let upstream_resp = pipeline
         .http_client

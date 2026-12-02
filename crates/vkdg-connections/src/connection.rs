@@ -200,21 +200,38 @@ impl Connection {
         self.active_requests.load(Ordering::Relaxed)
     }
 
+    /// Advisory: whether a slot looks free right now. Another caller can take it
+    /// before this one reserves it, so only [`Connection::acquire`] decides.
     pub fn has_capacity(&self) -> bool {
         self.active_requests() < self.config.max_concurrent
     }
 
-    /// Returns a guard that decrements the counter on drop.
+    /// Reserves one of the `max_concurrent` slots, or `None` when none is free
+    /// (always `None` when `max_concurrent` is 0). The guard releases the slot
+    /// exactly once, on drop.
+    ///
+    /// Check and increment are a single atomic step, so callers racing for the
+    /// last slot cannot both win and `acquire` never raises `active_requests`
+    /// above `max_concurrent`. A limit lowered below the in-flight count
+    /// refuses callers until enough guards drop. Never blocks.
     pub fn acquire(&self) -> Option<ConnectionGuard> {
-        let current = self.active_requests.load(Ordering::Acquire);
-        if current >= self.config.max_concurrent {
-            return None;
+        let mut active = self.active_requests.load(Ordering::Acquire);
+        while active < self.config.max_concurrent {
+            match self.active_requests.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ConnectionGuard {
+                        counter: Arc::clone(&self.active_requests),
+                    })
+                }
+                Err(current) => active = current,
+            }
         }
-        // Best-effort CAS; exact fairness not required on this path.
-        self.active_requests.fetch_add(1, Ordering::AcqRel);
-        Some(ConnectionGuard {
-            counter: Arc::clone(&self.active_requests),
-        })
+        None
     }
 
     /// True when one of this connection's `models` patterns covers `model`.
@@ -312,6 +329,8 @@ impl Drop for ConnectionGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Barrier;
     use vkdg_core::ConnectionId;
 
     fn make_connection() -> Connection {
@@ -649,6 +668,131 @@ mod tests {
                 "402 with retry_after={retry_after:?} must cool for the full 6 h"
             );
             assert!(until <= after + chrono::Duration::seconds(21_600));
+        }
+    }
+
+    fn with_capacity(max_concurrent: u32) -> Connection {
+        let mut conn = make_connection();
+        conn.config.max_concurrent = max_concurrent;
+        conn
+    }
+
+    // Plausible wrong impl: a refused `acquire` still bumps the counter (add first,
+    // compare after, no rollback), `>` where `>=` belongs, or a dropped guard that
+    // frees nothing: the connection ends up over- or under-subscribed for good.
+    #[test]
+    fn each_dropped_guard_frees_exactly_one_slot_and_refusals_take_none() {
+        for max in [0, 1, 3] {
+            let conn = with_capacity(max);
+            let mut held = Vec::new();
+            for taken in 1..=max {
+                held.push(conn.acquire().expect("a free slot must be granted"));
+                assert_eq!(conn.active_requests(), taken, "max {max}");
+            }
+            for _ in 0..3 {
+                assert!(conn.acquire().is_none(), "max {max}: no slot left");
+            }
+            assert_eq!(
+                conn.active_requests(),
+                max,
+                "max {max}: refusals take no slot"
+            );
+
+            if let Some(guard) = held.pop() {
+                drop(guard);
+                assert_eq!(conn.active_requests(), max - 1, "max {max}");
+                held.push(conn.acquire().expect("the freed slot must be reusable"));
+                assert!(
+                    conn.acquire().is_none(),
+                    "max {max}: only one slot was freed"
+                );
+            }
+            drop(held);
+            assert_eq!(
+                conn.active_requests(),
+                0,
+                "max {max}: every guard released once"
+            );
+        }
+    }
+
+    // Plausible wrong impl: `==` instead of `>=`, so once a reload has lowered
+    // `max_concurrent` below the requests already in flight the counter is past the
+    // limit and every caller is let in.
+    #[test]
+    fn a_limit_lowered_below_in_flight_admits_nobody_until_enough_guards_drop() {
+        let mut conn = with_capacity(3);
+        let mut held: Vec<_> = (0..3).map(|_| conn.acquire().expect("free slot")).collect();
+
+        conn.config.max_concurrent = 1;
+        assert!(conn.acquire().is_none(), "3 in flight, limit 1");
+        held.truncate(1);
+        assert!(conn.acquire().is_none(), "1 in flight, limit 1");
+        held.clear();
+        assert!(conn.acquire().is_some(), "0 in flight, limit 1");
+    }
+
+    /// `rounds` rounds in which `callers` threads hit `acquire` at the same
+    /// instant. Each keeps what it won until all of them have tried and the counter
+    /// has been read, so no slot is released mid-round. Per round: guards granted,
+    /// and `active_requests` while all of them are still held.
+    fn contend(conn: &Connection, callers: u32, rounds: u32) -> Vec<(u32, u32)> {
+        let parties = usize::try_from(callers).expect("caller count fits in usize") + 1;
+        let ready = Barrier::new(parties);
+        let attempted = Barrier::new(parties);
+        let observed = Barrier::new(parties);
+        let go = AtomicBool::new(false);
+        let granted = AtomicU32::new(0);
+        let mut outcomes = Vec::new();
+        std::thread::scope(|scope| {
+            for _ in 0..callers {
+                scope.spawn(|| {
+                    for _ in 0..rounds {
+                        ready.wait();
+                        // Spin on one flag instead of waking from the barrier: barrier
+                        // wake-ups trickle out one by one, which would serialise the
+                        // callers and hide a check-then-add race.
+                        while !go.load(Ordering::Acquire) {
+                            std::thread::yield_now();
+                        }
+                        let guard = conn.acquire();
+                        granted.fetch_add(u32::from(guard.is_some()), Ordering::Relaxed);
+                        attempted.wait();
+                        observed.wait();
+                        drop(guard);
+                    }
+                });
+            }
+            for _ in 0..rounds {
+                ready.wait();
+                go.store(true, Ordering::Release);
+                attempted.wait();
+                go.store(false, Ordering::Relaxed);
+                outcomes.push((granted.swap(0, Ordering::Relaxed), conn.active_requests()));
+                observed.wait();
+            }
+        });
+        outcomes
+    }
+
+    // Plausible wrong impl: load, compare, then add as separate steps, so callers
+    // released together all read the same free slot and all take it: more guards
+    // than `max_concurrent`. A guard that frees nothing, or a refusal that leaks a
+    // slot, shows up as a short or inflated count in a later round.
+    #[test]
+    fn simultaneous_acquires_grant_exactly_max_concurrent_slots_every_round() {
+        const CALLERS: u32 = 8;
+        for max in [0, 1, 3] {
+            let conn = with_capacity(max);
+            let granted = max.min(CALLERS);
+            let expected = (granted, granted);
+            for (round, outcome) in contend(&conn, CALLERS, 200).into_iter().enumerate() {
+                assert_eq!(
+                    outcome, expected,
+                    "max {max}, round {round}: (granted, in flight while all held)"
+                );
+            }
+            assert_eq!(conn.active_requests(), 0, "max {max}: all guards released");
         }
     }
 }

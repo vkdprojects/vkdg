@@ -181,6 +181,7 @@ pub(super) async fn run_pipeline_inner(
         Some(pinned) => Ok(RouteResult {
             connection_id: pinned.clone(),
             route_id: RouteId("pinned".into()),
+            session_affinity: false,
             excluded: vec![],
             fusion_targets: vec![],
             chain_steps: vec![],
@@ -212,6 +213,7 @@ pub(super) async fn run_pipeline_inner(
             RouteResult {
                 connection_id: candidates[idx].clone(),
                 route_id: RouteId("auto".into()),
+                session_affinity: true,
                 excluded: vec![],
                 fusion_targets: vec![],
                 chain_steps: vec![],
@@ -276,8 +278,8 @@ pub(super) async fn run_pipeline_inner(
         .await;
     }
 
-    // Priority: session pin > routed connection. Combos route through the
-    // router as priority routes, so their strategy already chose the target.
+    // Session affinity may override balancing, but never an ordered fallback:
+    // a recovered subscription must regain priority over the paid API.
     // Save the preferred connection before it is moved into the if-let so we
     // can detect rotation afterwards for context-relay.
     let session_preferred_saved = csr.session_preferred.clone();
@@ -287,7 +289,9 @@ pub(super) async fn run_pipeline_inner(
         // not already rate-limited this request. Otherwise the router's choice
         // wins and the pin moves with the next successful response.
         Some(preferred)
-            if !filter.is_excluded(&preferred) && pipeline.catalog.get(&preferred).is_some() =>
+            if route_result.session_affinity
+                && !filter.is_excluded(&preferred)
+                && pipeline.catalog.get(&preferred).is_some() =>
         {
             tracing::debug!(
                 session_key = ?ctx.envelope.session_key,
@@ -1809,6 +1813,72 @@ mod tests {
             Arc::new(DecisionRecordExporter::new()),
             Arc::new(r),
         ))
+    }
+
+    // Refutes the old one-retry ceiling: two limited subscriptions must reach
+    // the third (paid) target on the very same request, without probing them again.
+    #[tokio::test]
+    async fn fallback_chain_reaches_third_target_and_keeps_limited_accounts_out() {
+        let (x, x_hits) = canned_upstream(429, Some("18000")).await;
+        let (y, y_hits) = canned_upstream(429, Some("18000")).await;
+        let (api, api_hits) = canned_upstream(200, None).await;
+        let p = pinned_pipeline(&[x, y, api], true);
+        for _ in 0..2 {
+            let response = run_conversation_pipeline(
+                Arc::clone(&p),
+                make_ctx("claude-sonnet-4-6"),
+                make_conv_op(),
+            )
+            .await;
+            assert_eq!(response.status(), http::StatusCode::OK);
+        }
+        assert_eq!(x_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(y_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(api_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    // A recovered higher-priority account must replace the paid fallback
+    // automatically, without an operator resetting cooldown or restarting.
+    #[tokio::test]
+    async fn fallback_chain_restores_priority_after_cooldown_expires() {
+        use vkdg_connections::ConnectionState;
+        let (x, x_hits) = canned_upstream(200, None).await;
+        let (y, y_hits) = canned_upstream(200, None).await;
+        let (api, api_hits) = canned_upstream(200, None).await;
+        let mut p = pinned_pipeline(&[x, y, api], true);
+        let sessions = vkdg_connections::SessionRegistry::new(3600);
+        sessions
+            .pin("fallback-session".into(), ConnectionId("conn-2".into()))
+            .await;
+        Arc::get_mut(&mut p).unwrap().session_registry = Some(sessions);
+        for id in ["conn-0", "conn-1"] {
+            p.catalog
+                .get(&ConnectionId(id.into()))
+                .unwrap()
+                .write()
+                .await
+                .record_upstream_error(429, Some(18000));
+        }
+        for recover in [None, Some("conn-1"), Some("conn-0")] {
+            if let Some(id) = recover {
+                p.catalog
+                    .get(&ConnectionId(id.into()))
+                    .unwrap()
+                    .write()
+                    .await
+                    .state = ConnectionState::Cooldown {
+                    until: chrono::Utc::now() - chrono::Duration::seconds(1),
+                    failure_count: 1,
+                };
+            }
+            let mut ctx = make_ctx("claude-sonnet-4-6");
+            ctx.envelope.session_key = Some(vkdg_core::SessionKey("fallback-session".into()));
+            let response = run_conversation_pipeline(Arc::clone(&p), ctx, make_conv_op()).await;
+            assert_eq!(response.status(), http::StatusCode::OK);
+        }
+        assert_eq!(api_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(y_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(x_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     // The admin "Test" button pins the request to the connection under test.

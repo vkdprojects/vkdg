@@ -122,6 +122,7 @@ impl Router {
             return Ok(RouteResult {
                 connection_id: fusion_targets[0].clone(),
                 route_id: route.id.clone(),
+                session_affinity: false,
                 excluded,
                 fusion_targets,
                 chain_steps: vec![],
@@ -168,6 +169,7 @@ impl Router {
             return Ok(RouteResult {
                 connection_id: primary,
                 route_id: route.id.clone(),
+                session_affinity: false,
                 excluded,
                 fusion_targets: vec![],
                 chain_steps: steps.clone(),
@@ -219,6 +221,7 @@ impl Router {
         Ok(RouteResult {
             connection_id,
             route_id: route.id.clone(),
+            session_affinity: !matches!(&route.strategy, StrategyKind::FallbackChain),
             excluded,
             fusion_targets: vec![],
             chain_steps: vec![],

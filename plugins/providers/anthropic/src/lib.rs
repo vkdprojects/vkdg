@@ -42,6 +42,10 @@ impl ProviderAdapter for AnthropicAdapter {
         "Anthropic"
     }
 
+    fn default_models(&self) -> Vec<String> {
+        vec!["claude-*".into()]
+    }
+
     fn wire_format(&self, _config: &ConnectionConfig) -> Option<vkdg_operations::WireFormat> {
         Some(vkdg_operations::WireFormat::AnthropicMessages)
     }
@@ -116,7 +120,11 @@ fn base_url(config: &ConnectionConfig) -> String {
 
 fn build_body(req: &ConversationRequest) -> Bytes {
     let model = vkdg_provider_sdk::upstream_model(req, "claude-3-5-sonnet-20241022");
-    vkdg_provider_sdk::anthropic_messages::messages_body(req, model, None)
+    if model.contains('.') {
+        vkdg_provider_sdk::anthropic_messages::messages_body(req, &model.replace('.', "-"), None)
+    } else {
+        vkdg_provider_sdk::anthropic_messages::messages_body(req, model, None)
+    }
 }
 
 #[cfg(test)]
@@ -127,6 +135,20 @@ mod body_tests {
 
     fn body(req: &ConversationRequest) -> Value {
         serde_json::from_slice(&build_body(req)).unwrap()
+    }
+
+    #[test]
+    fn dotted_model_aliases_use_anthropic_ids() {
+        for (input, expected) in [
+            ("claude-opus-5.5", "claude-opus-5-5"),
+            ("claude-sonnet-4-6", "claude-sonnet-4-6"),
+        ] {
+            let req = ConversationRequest {
+                model: input.into(),
+                ..Default::default()
+            };
+            assert_eq!(body(&req)["model"], expected);
+        }
     }
 
     // Defeat: a route pattern (`claude-*`) sent upstream as the model id, or a

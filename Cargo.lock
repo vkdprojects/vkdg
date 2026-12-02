@@ -4846,8 +4846,11 @@ name = "vkdg-provider-anthropic"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "futures",
  "http",
+ "reqwest 0.12.28",
  "serde_json",
+ "tokio",
  "vkdg-connections",
  "vkdg-core",
  "vkdg-operations",
@@ -4885,7 +4888,9 @@ dependencies = [
  "reqwest 0.12.28",
  "serde_json",
  "sha2 0.10.9",
+ "tokio",
  "vkdg-connections",
+ "vkdg-core",
  "vkdg-operations",
  "vkdg-provider-sdk",
 ]

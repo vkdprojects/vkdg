@@ -8,6 +8,7 @@
 //! Adding a provider never requires modifying the VKDG core.
 //! Register the provider with [`ProviderRegistry`].
 
+mod account_client;
 pub mod anthropic_messages;
 pub mod dialect;
 pub mod dynamic_catalog;
@@ -22,6 +23,7 @@ mod sampling_json;
 mod turns;
 pub mod usage;
 
+pub use account_client::{account_http_client, account_http_error};
 pub use dialect::{
     decode_anthropic_json, decode_openai_json, json_decoder_for, sse_decoder_for,
     AnthropicSseDecoder, FrameError, JsonDecoder, OpenAiSseDecoder, ResponsesSseDecoder, SseFrame,

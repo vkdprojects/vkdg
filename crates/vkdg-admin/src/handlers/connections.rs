@@ -33,6 +33,10 @@ pub struct ConnectionSummary {
     /// a persisted account (`AuthKind::Account`). Omitted for API-key/OAuth2.
     #[serde(skip_serializing_if = "Option::is_none")]
     account_id: Option<String>,
+    /// Local source address the backing account's traffic leaves from (`outbound_ip`). Omitted
+    /// when the connection has no account or the account uses the default route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outbound_ip: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failure_count: Option<u32>,
 }
@@ -41,6 +45,16 @@ pub struct ConnectionSummary {
 pub struct ConnectionList {
     items: Vec<ConnectionSummary>,
     total: usize,
+}
+
+/// The source address assigned to the account behind a connection, as stored.
+fn account_outbound_ip(state: &AdminState, account_id: &str) -> Option<String> {
+    let logins = state.logins.as_ref()?;
+    let account = logins.store.get(account_id).ok().flatten()?;
+    account
+        .extra
+        .get(vkdg_connections::OUTBOUND_IP_KEY)
+        .cloned()
 }
 
 /// Summary with live state from the data plane's catalog when it has this id.
@@ -53,6 +67,9 @@ async fn summarize(
         vkdg_connections::AuthKind::Account { account_id } => Some(account_id.clone()),
         _ => None,
     };
+    let outbound_ip = account_id
+        .as_deref()
+        .and_then(|id| account_outbound_ip(state, id));
     let mut summary = ConnectionSummary {
         id: conn.id.0.clone(),
         provider: conn.provider.as_str().to_string(),
@@ -64,6 +81,7 @@ async fn summarize(
         max_concurrent: conn.max_concurrent,
         cooldown_until: None,
         account_id,
+        outbound_ip,
         failure_count: None,
     };
     let Some(live) = state.catalog.as_ref().and_then(|c| c.get(&conn.id)) else {
@@ -858,6 +876,116 @@ mod tests {
             key.get("account_id").is_none(),
             "api-key connection must not serialize account_id: {key}"
         );
+    }
+
+    // Refutes a connection list that hides where an account's traffic leaves from (the operator
+    // could not verify an assignment from the connection view), or one that invents an address
+    // for an unassigned account or for a connection that has no account at all.
+    #[tokio::test]
+    async fn list_reports_the_backing_accounts_outbound_ip() {
+        use std::collections::HashMap;
+        use vkdg_config::{schema::AuthDef, ConfigSnapshot, ConnectionDef, GatewayConfig};
+        use vkdg_connections::{Account, AccountStore, TokenPair};
+
+        let store = Arc::new(AccountStore::in_memory().unwrap());
+        let mut account_ids = Vec::new();
+        for address in [Some("172.30.226.2"), None] {
+            let account = Account::from_token_pair(
+                "kiro",
+                "me",
+                TokenPair {
+                    access_token: "t".into(),
+                    refresh_token: None,
+                    expires_in_secs: None,
+                    extra: HashMap::new(),
+                },
+            );
+            store.upsert(&account).unwrap();
+            if let Some(address) = address {
+                store
+                    .set_outbound_ip(&account.id, Some(address.parse().unwrap()))
+                    .unwrap();
+            }
+            account_ids.push(account.id);
+        }
+        let def = |id: &str, auth: AuthDef| ConnectionDef {
+            id: id.into(),
+            provider: "kiro".into(),
+            auth,
+            models: vec!["*".into()],
+            max_concurrent: None,
+            weight: None,
+            base_url: None,
+            tags: vec![],
+            endpoint: None,
+        };
+        let gateway_cfg = GatewayConfig {
+            listen: "0.0.0.0:8080".into(),
+            connections: vec![
+                def(
+                    "pinned",
+                    AuthDef::Account {
+                        account: account_ids[0].clone(),
+                    },
+                ),
+                def(
+                    "plain",
+                    AuthDef::Account {
+                        account: account_ids[1].clone(),
+                    },
+                ),
+                def(
+                    "keyed",
+                    AuthDef::ApiKey {
+                        env_var: "SOME_KEY".into(),
+                    },
+                ),
+            ],
+            routes: vec![],
+            limits: None,
+            observe: None,
+            global_system_prompt: None,
+        };
+        let snap = ConfigSnapshot::build(1, gateway_cfg).expect("build snapshot");
+        let (_tx, rx) = watch::channel(Arc::new(snap));
+
+        let sessions = crate::session::SessionStore::new("tok".into());
+        let session = sessions.bootstrap_login().unwrap();
+        let state = AdminState {
+            sessions,
+            config_rx: rx,
+            started_at: Arc::new(Instant::now()),
+            key_store: Arc::new(vkdg_governance::VirtualKeyStore::in_memory().unwrap()),
+            request_log: crate::handlers::requests::RequestLog::new(),
+            combos: None,
+            reload_plugins: None,
+            connection_tester: None,
+            catalog: None,
+            logins: Some(crate::handlers::oauth::LoginService::new(
+                Arc::new(vkdg_provider_sdk::ProviderRegistry::empty()),
+                store,
+                None,
+            )),
+            gateway_store: None,
+            config_tx: None,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::COOKIE,
+            http::HeaderValue::from_str(&format!("vkdg_session={}", session.session_id)).unwrap(),
+        );
+
+        let resp = list_connections(State(state), headers).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let list: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let items = list["items"].as_array().unwrap();
+        let by_id = |id: &str| items.iter().find(|i| i["id"] == id).unwrap();
+        assert_eq!(by_id("pinned")["outbound_ip"], "172.30.226.2", "{list}");
+        assert!(by_id("plain").get("outbound_ip").is_none(), "{list}");
+        assert!(by_id("keyed").get("outbound_ip").is_none(), "{list}");
     }
 
     // The list said "healthy" and 0 in-flight for every connection, whatever

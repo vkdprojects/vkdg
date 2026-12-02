@@ -47,8 +47,8 @@ pub type ConnectionTester = Arc<
 pub struct ConnectionTestResult {
     /// Round-trip time in milliseconds.
     pub latency_ms: u64,
-    /// `true` when the provider returned a response (any 2xx or a provider-level error
-    /// such as "context too long" still counts — the connection itself is alive).
+    /// `true` only when the provider answered with an HTTP 2xx. Every other outcome (a provider
+    /// error status, a connect failure) is `false`, with the reason in `error`.
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -185,6 +185,11 @@ pub fn build_admin_router(state: AdminState) -> Router {
         .route(
             "/admin/v1/accounts/{id}/connection",
             post(crate::handlers::oauth::enable_account),
+        )
+        .route(
+            "/admin/v1/accounts/{id}/outbound-ip",
+            put(crate::handlers::oauth::set_account_outbound_ip)
+                .delete(crate::handlers::oauth::clear_account_outbound_ip),
         )
         .route(
             "/admin/v1/config/export",

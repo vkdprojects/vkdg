@@ -7,10 +7,16 @@
 // Phase A: static response / echo modes only.
 // Phase B: add SSE streaming simulation and latency injection.
 
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use axum::{extract::State, response::IntoResponse, routing::post, Router};
+use axum::{
+    extract::{ConnectInfo, State},
+    response::IntoResponse,
+    routing::post,
+    Router,
+};
 use http::StatusCode;
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -55,6 +61,8 @@ pub struct FakeUpstreamState {
     pub call_count: Arc<AtomicUsize>,
     /// Every request body received, parsed as JSON (`null` when not JSON).
     pub bodies: Arc<parking_lot::Mutex<Vec<serde_json::Value>>>,
+    /// The address each request came from, oldest first.
+    pub peers: Arc<parking_lot::Mutex<Vec<IpAddr>>>,
 }
 
 impl FakeUpstreamState {
@@ -67,9 +75,11 @@ impl FakeUpstreamState {
 
 async fn handle(
     State(state): State<FakeUpstreamState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
     state.call_count.fetch_add(1, Ordering::Relaxed);
+    state.peers.lock().push(peer.ip());
     state
         .bodies
         .lock()
@@ -225,6 +235,7 @@ impl FakeUpstream {
             behavior,
             call_count: Arc::new(AtomicUsize::new(0)),
             bodies: Arc::default(),
+            peers: Arc::default(),
         };
 
         let app = Router::new()
@@ -238,12 +249,15 @@ impl FakeUpstream {
 
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = rx.await;
-                })
-                .await
-                .ok();
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await
+            .ok();
         });
 
         Self {
@@ -261,6 +275,11 @@ impl FakeUpstream {
     /// The JSON body of every request received, oldest first.
     pub fn bodies(&self) -> Vec<serde_json::Value> {
         self.state.bodies.lock().clone()
+    }
+
+    /// The address each request came from, oldest first.
+    pub fn peers(&self) -> Vec<IpAddr> {
+        self.state.peers.lock().clone()
     }
 }
 

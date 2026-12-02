@@ -10,8 +10,13 @@ vkdg-core         = { workspace = true }
 vkdg-operations  = { workspace = true }
 vkdg-connections = { workspace = true }
 bytes            = { workspace = true }
+futures          = { workspace = true }
 http             = { workspace = true }
+reqwest          = { workspace = true }
 serde_json       = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
 
 [lib]
 doctest = false

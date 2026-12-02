@@ -39,27 +39,31 @@ impl UsageProvider for ClaudeCodeUsage {
         &'a self,
         credential: &'a Credential,
     ) -> BoxFuture<'a, Result<UsageSnapshot, ProviderError>> {
-        Box::pin(async move {
-            let body = fetch_usage_body(&reqwest::Client::new(), credential).await?;
-            parse_usage(&body)
-        })
+        Box::pin(fetch_usage_from(USAGE_URL, credential))
     }
 }
 
-/// GET the usage buckets for one account; its own token authorises the call.
-async fn fetch_usage_body(
-    client: &reqwest::Client,
+/// The usage of one account, read from `url` through the account's own egress address.
+async fn fetch_usage_from(
+    url: &str,
     credential: &Credential,
-) -> Result<Value, ProviderError> {
+) -> Result<UsageSnapshot, ProviderError> {
+    let body = fetch_usage_body(url, credential).await?;
+    parse_usage(&body)
+}
+
+/// GET the usage buckets for one account; its own token authorises the call.
+async fn fetch_usage_body(url: &str, credential: &Credential) -> Result<Value, ProviderError> {
+    let client = vkdg_provider_sdk::account_http_client(&credential.extra)?;
     let resp = client
-        .get(USAGE_URL)
+        .get(url)
         .bearer_auth(&credential.token)
         .header("anthropic-beta", OAUTH_BETA)
         .header("accept", "application/json")
         .header("user-agent", "vkdg")
         .send()
         .await
-        .map_err(|e| ProviderError::Http(e.to_string()))?;
+        .map_err(|e| vkdg_provider_sdk::account_http_error(&e))?;
     let status = resp.status();
     let text = resp
         .text()
@@ -191,5 +195,63 @@ mod tests {
         assert_eq!(s.credits_used, None);
         assert_eq!(s.credits_limit, None);
         assert_eq!(s.credits_period_end, None);
+    }
+}
+
+/// The usage read leaves from the account's own source address (127.0.0.2 and 127.0.0.3 are two
+/// bindable addresses on Linux).
+#[cfg(all(test, target_os = "linux"))]
+mod egress_tests {
+    use std::collections::HashMap;
+    use std::net::IpAddr;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::fixture::Fixture;
+
+    const USAGE: &str = r#"{"five_hour":{"utilization":6.0,"resets_at":"2026-04-08T18:59:59Z"}}"#;
+
+    fn credential(address: Option<&str>) -> Credential {
+        let extra = address.map_or_else(HashMap::new, |a| {
+            HashMap::from([("outbound_ip".to_owned(), a.to_owned())])
+        });
+        Credential {
+            token: "at".into(),
+            extra: Arc::new(extra),
+        }
+    }
+
+    // Refutes a usage read that leaves from the default route while the account's requests leave
+    // from its own address (Anthropic would see the account from two places), and one that goes
+    // out unbound when the address cannot be used.
+    #[tokio::test]
+    async fn usage_is_read_from_the_accounts_own_address() {
+        let fixture = Fixture::start(&[("/api/oauth/usage", USAGE)]).await;
+        let url = format!("{}/api/oauth/usage", fixture.base_url());
+
+        for address in [Some("127.0.0.2"), Some("127.0.0.3"), None] {
+            let snapshot = fetch_usage_from(&url, &credential(address)).await.unwrap();
+            assert_eq!(snapshot.windows.len(), 1);
+            assert_eq!(snapshot.windows[0].kind, WindowKind::FiveHour);
+        }
+        let expected: Vec<IpAddr> = ["127.0.0.2", "127.0.0.3", "127.0.0.1"]
+            .iter()
+            .map(|a| a.parse().unwrap())
+            .collect();
+        assert_eq!(fixture.peers(), expected);
+
+        let sent = fixture.peers().len();
+        let refused = fetch_usage_from(&url, &credential(Some("not-an-ip"))).await;
+        assert!(
+            matches!(refused, Err(ProviderError::Config(_))),
+            "{refused:?}"
+        );
+        let unbindable = fetch_usage_from(&url, &credential(Some("192.0.2.77"))).await;
+        assert!(unbindable.is_err());
+        assert_eq!(
+            fixture.peers().len(),
+            sent,
+            "nothing may leave by another address"
+        );
     }
 }

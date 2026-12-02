@@ -175,7 +175,7 @@ impl CredentialManager {
             match refreshed {
                 Ok(pair) => {
                     acct.apply_refresh(pair);
-                    backend.store.upsert(&acct)?;
+                    backend.store.upsert_keeping_outbound_ip(&mut acct)?;
                     tracing::info!(account = %acct.id, "account token refreshed");
                 }
                 // The refresh token itself was rejected: no retry can help. Park the
@@ -187,7 +187,7 @@ impl CredentialManager {
                         "refresh token revoked; account needs a new login"
                     );
                     acct.revoked = Some(format!("{status}: {message}"));
-                    backend.store.upsert(&acct)?;
+                    backend.store.upsert_keeping_outbound_ip(&mut acct)?;
                     let served = serve_without_refresh(&acct)
                         .expect("a revoked account always resolves without refresh");
                     self.account_cache
@@ -221,7 +221,7 @@ impl CredentialManager {
         Ok(cred)
     }
 
-    /// Drop a cached account (after `accounts remove` or re-login).
+    /// Drop a cached account (after `accounts remove`, re-login, or a new `outbound_ip`).
     pub async fn forget_account(&self, account_id: &str) {
         self.account_cache.write().await.remove(account_id);
     }
@@ -758,6 +758,139 @@ mod tests {
         assert!(
             store.get("acct-1").unwrap().unwrap().revoked.is_none(),
             "only a revocation parks the account; transient errors retry later"
+        );
+    }
+
+    // ── Per-account egress ───────────────────────────────────────────────────────────────────
+
+    use crate::egress::OUTBOUND_IP_KEY;
+
+    /// A plugin whose refresh is slow: while it is "on the wire" the operator may reassign the
+    /// account (as the admin API does), and the answer echoes a different address back.
+    struct SlowRefresher {
+        store: Arc<AccountStore>,
+        seen: parking_lot::Mutex<Vec<Option<String>>>,
+        reassign_meanwhile: Option<&'static str>,
+    }
+
+    impl TokenRefresher for SlowRefresher {
+        fn refresh<'a>(
+            &'a self,
+            _provider: &'a str,
+            _refresh_token: &'a str,
+            extra: &'a HashMap<String, String>,
+        ) -> BoxFuture<'a, Result<TokenPair>> {
+            Box::pin(async move {
+                self.seen.lock().push(extra.get(OUTBOUND_IP_KEY).cloned());
+                if let Some(ip) = self.reassign_meanwhile {
+                    self.store
+                        .set_outbound_ip("acct-1", Some(ip.parse().unwrap()))
+                        .unwrap();
+                }
+                Ok(TokenPair {
+                    access_token: "refreshed".into(),
+                    refresh_token: Some("refresh-1".into()),
+                    expires_in_secs: Some(3600),
+                    extra: HashMap::from([(OUTBOUND_IP_KEY.to_owned(), "10.9.9.9".to_owned())]),
+                })
+            })
+        }
+    }
+
+    fn setup_slow(
+        acct: &Account,
+        reassign_meanwhile: Option<&'static str>,
+    ) -> (CredentialManager, Arc<AccountStore>, Arc<SlowRefresher>) {
+        let store = Arc::new(AccountStore::in_memory().unwrap());
+        store.upsert(acct).unwrap();
+        let refresher = Arc::new(SlowRefresher {
+            store: Arc::clone(&store),
+            seen: parking_lot::Mutex::new(Vec::new()),
+            reassign_meanwhile,
+        });
+        let mgr = CredentialManager::new().with_accounts(Arc::clone(&store), refresher.clone());
+        (mgr, store, refresher)
+    }
+
+    fn assigned(address: &str, expires_in: chrono::Duration) -> Account {
+        let mut acct = account(expires_in);
+        acct.extra.insert(OUTBOUND_IP_KEY.into(), address.into());
+        acct
+    }
+
+    // Refutes a refresh that is blind to the account's egress address (the plugin must make its
+    // own call from it), or one that lets the plugin's echo or the persist step change it.
+    #[tokio::test]
+    async fn refresh_is_handed_the_assigned_address_and_keeps_it() {
+        let (mgr, store, refresher) =
+            setup_slow(&assigned("172.18.0.2", chrono::Duration::minutes(4)), None);
+
+        let cred = mgr.get_token(&account_conn()).await.unwrap();
+
+        assert_eq!(cred.token, "refreshed");
+        assert_eq!(cred.extra[OUTBOUND_IP_KEY], "172.18.0.2");
+        assert_eq!(*refresher.seen.lock(), [Some("172.18.0.2".to_owned())]);
+        let persisted = store.get("acct-1").unwrap().unwrap();
+        assert_eq!(persisted.access_token, "refreshed");
+        assert_eq!(persisted.extra[OUTBOUND_IP_KEY], "172.18.0.2");
+    }
+
+    // Refutes persisting the account read before the refresh: the operator reassigned the address
+    // while it was on the wire, and the late write must neither undo that nor leave the cache
+    // serving the stale address (which would be a silent trip through the wrong egress).
+    #[tokio::test]
+    async fn an_assignment_made_during_a_refresh_survives_it() {
+        let (mgr, store, _refresher) = setup_slow(
+            &assigned("172.18.0.2", chrono::Duration::minutes(4)),
+            Some("172.30.226.2"),
+        );
+
+        let cred = mgr.get_token(&account_conn()).await.unwrap();
+        assert_eq!(cred.extra[OUTBOUND_IP_KEY], "172.30.226.2");
+        let persisted = store.get("acct-1").unwrap().unwrap();
+        assert_eq!(persisted.extra[OUTBOUND_IP_KEY], "172.30.226.2");
+
+        let again = mgr.get_token(&account_conn()).await.unwrap();
+        assert_eq!(again.extra[OUTBOUND_IP_KEY], "172.30.226.2");
+    }
+
+    // Refutes a revocation that rewrites the row from a stale copy and drops the address.
+    #[tokio::test]
+    async fn marking_an_account_revoked_keeps_its_address() {
+        let (mgr, store, _r) = setup_with(
+            &assigned("172.18.0.2", chrono::Duration::minutes(2)),
+            false,
+            true,
+        );
+        mgr.get_token(&account_conn()).await.unwrap();
+        let persisted = store.get("acct-1").unwrap().unwrap();
+        assert!(persisted.revoked.is_some());
+        assert_eq!(persisted.extra[OUTBOUND_IP_KEY], "172.18.0.2");
+    }
+
+    // Refutes an assignment that waits for the next token refresh: the admin path evicts the
+    // cached account, and the very next request must carry the new address.
+    #[tokio::test]
+    async fn an_evicted_account_is_served_with_its_new_address() {
+        let (mgr, store, _r) = setup(&account(chrono::Duration::hours(1)), false);
+        assert_eq!(
+            mgr.get_token(&account_conn())
+                .await
+                .unwrap()
+                .outbound_ip()
+                .unwrap(),
+            None
+        );
+
+        store
+            .set_outbound_ip("acct-1", Some("172.30.226.2".parse().unwrap()))
+            .unwrap();
+        mgr.forget_account("acct-1").await;
+
+        let cred = mgr.get_token(&account_conn()).await.unwrap();
+        assert_eq!(
+            cred.outbound_ip().unwrap(),
+            Some("172.30.226.2".parse().unwrap())
         );
     }
 }

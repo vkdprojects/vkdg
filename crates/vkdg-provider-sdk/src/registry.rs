@@ -164,6 +164,13 @@ mod try_register_tests {
             .is_ok());
         assert!(r.get("community").is_some());
     }
+
+    // Refutes a default that opts every provider into account egress: only a provider that has
+    // migrated its own login, refresh, usage and catalog calls may say yes.
+    #[test]
+    fn a_provider_that_says_nothing_does_not_support_account_egress() {
+        assert!(!Named("community", "plugin").supports_account_outbound_ip());
+    }
 }
 
 #[cfg(test)]

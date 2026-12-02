@@ -15,7 +15,7 @@ use chrono::{DateTime, Utc};
 use http::{HeaderMap, StatusCode};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use vkdg_connections::{Account, AccountStore, CredentialManager};
+use vkdg_connections::{Account, AccountStore, CredentialManager, OUTBOUND_IP_KEY};
 use vkdg_provider_sdk::{
     find_login_method, resolve_login_params, DevicePoll, LoginParams, LoginResult, LoginState,
     OAuthFlow, OAuthProvider, ProviderAdapter, ProviderError, ProviderRegistry, UsageSnapshot,
@@ -157,7 +157,9 @@ impl LoginService {
         };
         let mut account = Account::from_token_pair(provider, label, result.tokens);
         // Reconnect: same id, so connections referencing it recover. The old row
-        // must belong to this provider; anything else is a new account.
+        // must belong to this provider; anything else is a new account. Its source
+        // address (`outbound_ip`) carries over: the operator assigned it, a login
+        // does not undo it.
         if let Some(id) = replaces {
             match self.store.get(id) {
                 Ok(Some(old)) if old.provider == provider => account.id = old.id,
@@ -177,13 +179,15 @@ impl LoginService {
                 }
             }
         }
-        self.store.upsert(&account).map_err(|e| {
-            err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                e.to_string(),
-            )
-        })?;
+        self.store
+            .upsert_keeping_outbound_ip(&mut account)
+            .map_err(|e| {
+                err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store_error",
+                    e.to_string(),
+                )
+            })?;
         Ok(account)
     }
 }
@@ -211,6 +215,10 @@ pub struct AccountSummary {
     /// Upstream reason for the revocation (e.g. `401: ... Bad credentials`).
     #[serde(skip_serializing_if = "Option::is_none")]
     revoked_reason: Option<String>,
+    /// Local source address this account's traffic leaves from; omitted while it uses the
+    /// default route. Assigned with `PUT /admin/v1/accounts/{id}/outbound-ip`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outbound_ip: Option<String>,
     /// Credit reporting for providers that sell credits. `reported` when the
     /// upstream answered, `unavailable` when it did not; absent for providers
     /// that bill some other way. A missing figure is `null`, never a fabricated 0.
@@ -259,6 +267,7 @@ impl From<&Account> for AccountSummary {
                 "active"
             },
             revoked_reason: a.revoked.clone(),
+            outbound_ip: a.extra.get(OUTBOUND_IP_KEY).cloned(),
             credits_source: None,
             credits_used: None,
             credits_limit: None,
@@ -603,7 +612,7 @@ pub async fn poll_login(
         Err(r) => return *r,
     };
     let oauth = oauth(adapter.as_ref());
-    let (method, flow, login_state, replaces) = {
+    let (method, flow, mut login_state, replaces) = {
         let pending = svc.pending.lock();
         match pending.get(&body.login_id) {
             Some(p) if p.provider == provider && p.expires_at > Utc::now() => (
@@ -621,6 +630,27 @@ pub async fn poll_login(
             }
         }
     };
+
+    // A reconnect exchanges its code from the address the account already leaves from, so the
+    // account is never seen from two places. The state is the plugin's; plugins that make a call
+    // during login read `outbound_ip` from it (`account_http_client`).
+    if let Some(id) = replaces.as_deref() {
+        match svc.store.get(id) {
+            Ok(Some(old)) => {
+                if let Some(ip) = old.extra.get(OUTBOUND_IP_KEY) {
+                    login_state.insert(OUTBOUND_IP_KEY.to_owned(), ip.clone());
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store_error",
+                    e.to_string(),
+                )
+            }
+        }
+    }
 
     let outcome = match flow {
         OAuthFlow::AuthorizationCodePkce => {
@@ -861,6 +891,101 @@ pub async fn delete_account(
     }
 }
 
+#[derive(Deserialize)]
+pub struct OutboundIpBody {
+    /// An IPv4 or IPv6 literal: the local address to bind.
+    pub outbound_ip: String,
+}
+
+/// `PUT /admin/v1/accounts/{id}/outbound-ip`: send this account's traffic (inference, token
+/// refresh, usage, model discovery) from a local source address. Tokens are untouched and the
+/// next request already uses the address. Only the syntax is checked: an address this host does
+/// not own makes the account's requests fail, they never fall back to the default route.
+pub async fn set_account_outbound_ip(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<OutboundIpBody>,
+) -> Response {
+    let svc = match accounts_service(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return *r,
+    };
+    match vkdg_connections::parse_outbound_ip(&body.outbound_ip) {
+        Ok(ip) => assign_outbound_ip(&svc, &id, Some(ip)).await,
+        Err(e) => err(StatusCode::BAD_REQUEST, "invalid_input", e.to_string()),
+    }
+}
+
+/// `DELETE /admin/v1/accounts/{id}/outbound-ip`: return this account to the default route.
+pub async fn clear_account_outbound_ip(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let svc = match accounts_service(&state, &headers) {
+        Ok(s) => s,
+        Err(r) => return *r,
+    };
+    assign_outbound_ip(&svc, &id, None).await
+}
+
+async fn assign_outbound_ip(
+    svc: &LoginService,
+    id: &str,
+    ip: Option<std::net::IpAddr>,
+) -> Response {
+    // Clearing is always allowed, even for a provider that is gone or never supported an
+    // address: that is how an operator recovers. Assigning needs a provider whose own calls
+    // honor the address, or the account would be seen from two places.
+    if ip.is_some() {
+        match svc.store.get(id) {
+            Ok(Some(account)) => {
+                let supported = svc
+                    .registry
+                    .get(&account.provider)
+                    .is_some_and(|adapter| adapter.supports_account_outbound_ip());
+                if !supported {
+                    return err(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "outbound_ip_unsupported",
+                        format!(
+                            "provider '{}' cannot send all of an account's calls from an assigned address",
+                            account.provider
+                        ),
+                    );
+                }
+            }
+            Ok(None) => {
+                return AdminErrorResponse(StatusCode::NOT_FOUND, AdminError::not_found(id))
+                    .into_response()
+            }
+            Err(e) => {
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "store_error",
+                    e.to_string(),
+                )
+            }
+        }
+    }
+    match svc.store.set_outbound_ip(id, ip) {
+        Ok(Some(account)) => {
+            // The cached credential still names the old address until it is evicted.
+            svc.evict(id).await;
+            Json(AccountSummary::from(&account)).into_response()
+        }
+        Ok(None) => {
+            AdminErrorResponse(StatusCode::NOT_FOUND, AdminError::not_found(id)).into_response()
+        }
+        Err(e) => err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "store_error",
+            e.to_string(),
+        ),
+    }
+}
+
 /// `POST /admin/v1/accounts/{id}/connection`: give an account its connection.
 /// 201 when created, 200 when it already had one. For accounts connected
 /// before connections were created automatically.
@@ -945,6 +1070,8 @@ mod tests {
     /// Fake device-code provider: first poll pending, second done.
     struct FakeDevice {
         polls: Mutex<u32>,
+        /// The login state each poll was given, oldest first.
+        states: Mutex<Vec<LoginState>>,
         models: Vec<String>,
     }
 
@@ -968,6 +1095,9 @@ mod tests {
         }
         fn default_models(&self) -> Vec<String> {
             self.models.clone()
+        }
+        fn supports_account_outbound_ip(&self) -> bool {
+            true
         }
     }
 
@@ -1026,6 +1156,7 @@ mod tests {
         ) -> BoxFuture<'a, Result<DevicePoll, ProviderError>> {
             Box::pin(async move {
                 assert_eq!(state["device_code"], "secret-device-code");
+                self.states.lock().push(state.clone());
                 let mut n = self.polls.lock();
                 *n += 1;
                 if *n == 1 {
@@ -1056,6 +1187,7 @@ mod tests {
         let mut registry = ProviderRegistry::empty();
         registry.register(Arc::new(FakeDevice {
             polls: Mutex::new(0),
+            states: Mutex::new(Vec::new()),
             models: vec!["fake-*".into()],
         }));
         let store = Arc::new(AccountStore::in_memory().unwrap());
@@ -1293,6 +1425,291 @@ mod tests {
         assert_eq!(accounts[0].access_token, "secret-access");
     }
 
+    // ── Per-account egress ───────────────────────────────────────────────────────────────────
+
+    /// A provider that has not migrated its account-side calls: it keeps the default `false`.
+    struct NoEgress;
+
+    impl ProviderAdapter for NoEgress {
+        fn id(&self) -> &'static str {
+            "plain"
+        }
+        fn display_name(&self) -> &'static str {
+            "Plain"
+        }
+        fn prepare(
+            &self,
+            _: &Operation,
+            _: &ConnectionConfig,
+            _: &Credential,
+        ) -> Result<PreparedRequest, ProviderError> {
+            Err(ProviderError::UnsupportedOperation)
+        }
+    }
+
+    // Refutes assigning an address to an account whose provider makes calls that would still leave
+    // by the default route (the account would be seen from two addresses), and one whose provider
+    // is not installed. Clearing must stay possible for both: it is how an operator recovers.
+    #[tokio::test]
+    async fn assigning_an_outbound_ip_needs_a_provider_that_honors_it() {
+        let (state, store) = state_with(Arc::new(NoEgress));
+        let h = authed(&state);
+        let plain = seed_account(&store, "plain");
+        let ghost = seed_account(&store, "ghost");
+
+        for id in [&plain.id, &ghost.id] {
+            let refused = set_account_outbound_ip(
+                State(state.clone()),
+                h.clone(),
+                Path(id.clone()),
+                put_outbound_ip("172.30.226.2"),
+            )
+            .await;
+            assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY, "{id}");
+            let stored = store.get(id).unwrap().unwrap();
+            assert!(!stored.extra.contains_key(OUTBOUND_IP_KEY), "{id}");
+        }
+
+        store
+            .set_outbound_ip(&plain.id, Some("172.30.226.2".parse().unwrap()))
+            .unwrap();
+        let cleared =
+            clear_account_outbound_ip(State(state.clone()), h.clone(), Path(plain.id.clone()))
+                .await;
+        assert_eq!(cleared.status(), StatusCode::OK);
+        let stored = store.get(&plain.id).unwrap().unwrap();
+        assert!(!stored.extra.contains_key(OUTBOUND_IP_KEY));
+    }
+
+    fn put_outbound_ip(address: &str) -> Json<OutboundIpBody> {
+        Json(OutboundIpBody {
+            outbound_ip: address.into(),
+        })
+    }
+
+    // Refutes an assignment endpoint that touches tokens, leaks them, accepts an address that
+    // cannot be bound (unspecified, or not an address) or skips authentication; and an account
+    // list that does not show the result.
+    #[tokio::test]
+    async fn assigning_an_outbound_ip_is_visible_private_and_leaves_the_tokens_alone() {
+        let (state, store) = make_state();
+        let h = authed(&state);
+        let account = seed_account(&store, "fake");
+
+        let (status, set, raw) = body_json(
+            set_account_outbound_ip(
+                State(state.clone()),
+                h.clone(),
+                Path(account.id.clone()),
+                put_outbound_ip(" 172.30.226.2 "),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        assert_eq!(set["outbound_ip"], "172.30.226.2", "{raw}");
+        assert!(!raw.contains("ksk_secret"), "{raw}");
+        let stored = store.get(&account.id).unwrap().unwrap();
+        assert_eq!(stored.extra[OUTBOUND_IP_KEY], "172.30.226.2");
+        assert_eq!(
+            stored.access_token, "ksk_secret",
+            "the token must not change"
+        );
+        assert_eq!(stored.extra["auth_method"], "api_key");
+
+        let (_, list, raw) = body_json(list_accounts(State(state.clone()), h.clone()).await).await;
+        assert_eq!(list["items"][0]["outbound_ip"], "172.30.226.2", "{raw}");
+
+        // Refused: not an address, and the addresses that would bind "any".
+        for bad in ["not-an-ip", "0.0.0.0", "::", ""] {
+            let refused = set_account_outbound_ip(
+                State(state.clone()),
+                h.clone(),
+                Path(account.id.clone()),
+                put_outbound_ip(bad),
+            )
+            .await;
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+        let unknown = set_account_outbound_ip(
+            State(state.clone()),
+            h.clone(),
+            Path("nope".into()),
+            put_outbound_ip("172.18.0.2"),
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        let anonymous_set = set_account_outbound_ip(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path(account.id.clone()),
+            put_outbound_ip("172.18.0.2"),
+        )
+        .await;
+        assert_eq!(anonymous_set.status(), StatusCode::UNAUTHORIZED);
+        let anonymous_clear = clear_account_outbound_ip(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path(account.id.clone()),
+        )
+        .await;
+        assert_eq!(anonymous_clear.status(), StatusCode::UNAUTHORIZED);
+        let stored = store.get(&account.id).unwrap().unwrap();
+        assert_eq!(
+            stored.extra[OUTBOUND_IP_KEY], "172.30.226.2",
+            "a refused request changes nothing"
+        );
+
+        // Clearing returns the account to the default route, and the list says so.
+        let (status, cleared, raw) = body_json(
+            clear_account_outbound_ip(State(state.clone()), h.clone(), Path(account.id.clone()))
+                .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        assert!(cleared.get("outbound_ip").is_none(), "{raw}");
+        let stored = store.get(&account.id).unwrap().unwrap();
+        assert!(!stored.extra.contains_key(OUTBOUND_IP_KEY));
+        assert_eq!(stored.access_token, "ksk_secret");
+        let missing = clear_account_outbound_ip(State(state), h, Path("nope".into())).await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    // Refutes an assignment that only edits the store: a long-lived credential is served from the
+    // live cache for as long as the gateway runs, so without eviction the account would keep
+    // leaving by its old route until the next restart.
+    #[tokio::test]
+    async fn assigning_an_outbound_ip_evicts_the_cached_credential() {
+        let (state, store) = state_with_refresh(Arc::new(FakeCredits::new(None)));
+        let h = authed(&state);
+        let account = seed_account(&store, "credits");
+        let creds = Arc::clone(state.logins.as_ref().unwrap().credentials.as_ref().unwrap());
+
+        let before = creds.account_credential(&account.id).await.unwrap();
+        assert_eq!(before.outbound_ip().unwrap(), None);
+
+        let assigned = set_account_outbound_ip(
+            State(state.clone()),
+            h.clone(),
+            Path(account.id.clone()),
+            put_outbound_ip("172.30.226.2"),
+        )
+        .await;
+        assert_eq!(assigned.status(), StatusCode::OK);
+        let after = creds.account_credential(&account.id).await.unwrap();
+        assert_eq!(
+            after.outbound_ip().unwrap(),
+            Some("172.30.226.2".parse().unwrap())
+        );
+
+        let cleared = clear_account_outbound_ip(State(state), h, Path(account.id.clone())).await;
+        assert_eq!(cleared.status(), StatusCode::OK);
+        let back = creds.account_credential(&account.id).await.unwrap();
+        assert_eq!(back.outbound_ip().unwrap(), None);
+    }
+
+    /// Runs a device login through `start_login` and `poll_login`; returns the `done` response.
+    async fn finish_device_login(
+        state: &AdminState,
+        headers: &HeaderMap,
+        body: Json<StartBody>,
+    ) -> serde_json::Value {
+        let (_, start, raw) = body_json(
+            start_login(
+                State(state.clone()),
+                headers.clone(),
+                Path("fake".into()),
+                body,
+            )
+            .await,
+        )
+        .await;
+        let login_id = start["login_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no login_id: {raw}"))
+            .to_owned();
+        for _ in 0..3 {
+            let (_, polled, _) = body_json(
+                poll_login(
+                    State(state.clone()),
+                    headers.clone(),
+                    Path("fake".into()),
+                    Json(PollBody {
+                        login_id: login_id.clone(),
+                        code: None,
+                    }),
+                )
+                .await,
+            )
+            .await;
+            if polled["status"] == "done" {
+                return polled;
+            }
+        }
+        panic!("the login never completed");
+    }
+
+    // Refutes a reconnect that drops the account's assigned address (it would silently go back to
+    // the default route after a re-login), one that does not hand it to the plugin's login (the
+    // code exchange would leave from another address than the account's requests), and a login
+    // that invents an address for an account that has none.
+    #[tokio::test]
+    async fn reconnect_keeps_the_assignment_and_hands_it_to_the_plugin() {
+        let device = Arc::new(FakeDevice {
+            polls: Mutex::new(0),
+            states: Mutex::new(Vec::new()),
+            models: vec!["fake-*".into()],
+        });
+        let (state, store) = state_with(device.clone());
+        let h = authed(&state);
+
+        let mut revoked = Account::from_token_pair(
+            "fake",
+            "dev@example.com",
+            TokenPair {
+                access_token: "old".into(),
+                refresh_token: Some("old-refresh".into()),
+                expires_in_secs: Some(0),
+                extra: HashMap::new(),
+            },
+        );
+        revoked.revoked = Some("401: Bad credentials".into());
+        store.upsert(&revoked).unwrap();
+        store
+            .set_outbound_ip(&revoked.id, Some("172.30.226.2".parse().unwrap()))
+            .unwrap();
+
+        let mut body = start_body(Some("eu-west-1"));
+        body.0.account_id = Some(revoked.id.clone());
+        let done = finish_device_login(&state, &h, body).await;
+        assert_eq!(done["account"]["id"], revoked.id.as_str(), "{done}");
+        assert_eq!(done["account"]["outbound_ip"], "172.30.226.2", "{done}");
+        let stored = store.get(&revoked.id).unwrap().unwrap();
+        assert_eq!(stored.access_token, "secret-access");
+        assert_eq!(stored.extra[OUTBOUND_IP_KEY], "172.30.226.2");
+        assert!(
+            device
+                .states
+                .lock()
+                .iter()
+                .all(|s| s[OUTBOUND_IP_KEY] == "172.30.226.2"),
+            "the plugin's login calls must be given the account's address"
+        );
+
+        device.states.lock().clear();
+        let done = finish_device_login(&state, &h, start_body(Some("eu-west-1"))).await;
+        let fresh_id = done["account"]["id"].as_str().unwrap().to_owned();
+        assert_ne!(fresh_id, revoked.id);
+        assert!(done["account"].get("outbound_ip").is_none(), "{done}");
+        let fresh = store.get(&fresh_id).unwrap().unwrap();
+        assert!(!fresh.extra.contains_key(OUTBOUND_IP_KEY));
+        assert!(device
+            .states
+            .lock()
+            .iter()
+            .all(|s| !s.contains_key(OUTBOUND_IP_KEY)));
+    }
+
     /// Usage-capable provider: returns a fixed snapshot, or an error when
     /// `snapshot` is `None`, without touching the network.
     struct FakeCredits {
@@ -1327,6 +1744,9 @@ mod tests {
         }
         fn usage(&self) -> Option<&dyn vkdg_provider_sdk::UsageProvider> {
             Some(self)
+        }
+        fn supports_account_outbound_ip(&self) -> bool {
+            true
         }
     }
 
@@ -1679,6 +2099,7 @@ mod tests {
         let mut registry = ProviderRegistry::empty();
         registry.register(Arc::new(FakeDevice {
             polls: Mutex::new(0),
+            states: Mutex::new(Vec::new()),
             models,
         }));
         let store = Arc::new(AccountStore::in_memory().unwrap());

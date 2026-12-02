@@ -103,6 +103,17 @@ pub trait ProviderAdapter: Send + Sync {
         None
     }
 
+    /// Whether every call this provider makes for an account leaves from the account's assigned
+    /// source address (`outbound_ip`): login, token refresh, usage and model discovery, all built
+    /// with [`account_http_client`](crate::account_http_client). Inference leaves from it
+    /// whatever the provider, so this guards the assignment: an operator may only give an address
+    /// to an account of a provider that returns `true`, because any other provider would reach
+    /// the upstream from two addresses. The default is `false`; answer `true` only after
+    /// migrating all of those calls.
+    fn supports_account_outbound_ip(&self) -> bool {
+        false
+    }
+
     /// List prices per model, specific patterns first. Empty (the default)
     /// means the provider bills some other way (subscription, free tier) and
     /// its requests have no per-token cost, shown as unknown rather than $0.

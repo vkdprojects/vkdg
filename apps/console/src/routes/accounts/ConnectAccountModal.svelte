@@ -69,6 +69,7 @@
     errorMsg = '';
     flow = null;
     pkceCode = '';
+    params = {};
     busy = false;
   }
 
@@ -79,6 +80,7 @@
       selected = provider;
     } else {
       stop();
+      params = {};
     }
     return stop;
   });

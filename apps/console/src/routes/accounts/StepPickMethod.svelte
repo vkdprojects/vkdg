@@ -108,7 +108,7 @@
     <Button variant="outline" onclick={oncancel}>{m.common_cancel()}</Button>
     <Button type="submit" disabled={busy || !method}>
       {#if busy}<Spinner size="sm" />{/if}
-      {m.acct_start()}
+      {method?.id === 'api_key' ? m.common_save() : m.acct_start()}
     </Button>
   </div>
 </form>

@@ -14,38 +14,46 @@ pub async fn run_conversation_pipeline(
     mut ctx: PipelineCtx,
     operation: Operation,
 ) -> Response {
-    let outcome = run_pipeline_inner(&pipeline, &mut ctx, operation.clone(), &[]).await;
-
-    // Transparent fallback: if the upstream rate-limits us, reports the account
-    // out of credits or overloaded (`fails_over`), and we have not yet committed
-    // any bytes to the client, retry with the failed connection excluded so the
-    // router picks a different candidate. One retry, as before.
-    let (ctx, outcome, final_attempt) = match &outcome {
-        Err(VkdgError::UpstreamError { code, .. })
-            if super::helpers::fails_over(*code)
-                && ctx.can_retry()
-                && ctx.pinned_connection.is_none() =>
-        {
-            let excluded: Vec<ConnectionId> = ctx.connection_id.clone().into_iter().collect();
-
-            let mut ctx2 = PipelineCtx::new(ctx.envelope.clone());
-            let outcome2 =
-                run_pipeline_inner(&pipeline, &mut ctx2, operation.clone(), &excluded).await;
-            if matches!(
-                outcome2,
-                Err(VkdgError::NoEligibleConnection | VkdgError::NoRouteMatched)
-            ) {
-                // No sibling to fall back to (the 429 just cooled the only
-                // candidate): the client needs the upstream's 429 and its
-                // `retry-after`, not a gateway 502 that hides why.
-                (ctx, outcome, 1u32)
-            } else {
-                emit_decision_record(&pipeline, &ctx, &outcome, 1);
-                (ctx2, outcome2, 2u32)
-            }
-        }
-        _ => (ctx, outcome, 1u32),
+    let mut excluded = Vec::<ConnectionId>::new();
+    let mut attempt = 1u32;
+    let mut outcome = run_pipeline_inner(&pipeline, &mut ctx, operation.clone(), &excluded).await;
+    // Try each connection at most once, and never replay committed bytes or
+    // an explicitly pinned admin probe. A chain may contain more than two accounts.
+    let max_attempts = if matches!(&outcome, Err(VkdgError::UpstreamError { code, .. }) if super::helpers::fails_over(*code))
+        && ctx.can_retry()
+        && ctx.pinned_connection.is_none()
+    {
+        pipeline.catalog.connection_ids().len().max(1)
+    } else {
+        1
     };
+    while matches!(&outcome, Err(VkdgError::UpstreamError { code, .. }) if super::helpers::fails_over(*code))
+        && ctx.can_retry()
+        && ctx.pinned_connection.is_none()
+        && (attempt as usize) < max_attempts
+    {
+        let Some(failed) = ctx.connection_id.clone() else {
+            break;
+        };
+        if excluded.contains(&failed) {
+            break;
+        }
+        excluded.push(failed);
+        let mut next = PipelineCtx::new(ctx.envelope.clone());
+        let next_outcome =
+            run_pipeline_inner(&pipeline, &mut next, operation.clone(), &excluded).await;
+        if matches!(
+            next_outcome,
+            Err(VkdgError::NoEligibleConnection | VkdgError::NoRouteMatched)
+        ) {
+            break;
+        }
+        emit_decision_record(&pipeline, &ctx, &outcome, attempt);
+        ctx = next;
+        outcome = next_outcome;
+        attempt += 1;
+    }
+    let final_attempt = attempt;
 
     // Every candidate is cooling down after upstream rate limits: that is a rate
     // limit for the client, with a time to wait, not a gateway outage.
@@ -66,7 +74,7 @@ pub async fn run_conversation_pipeline(
         other => other,
     };
 
-    // Emit DecisionRecord for the final attempt (1 on first-try success/failure, 2 after retry).
+    // Emit the final attempt, after any transparent failovers.
     emit_decision_record(&pipeline, &ctx, &outcome, final_attempt);
 
     let pending = pending_log(&pipeline, &ctx, &outcome, final_attempt, &operation);

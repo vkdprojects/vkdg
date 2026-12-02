@@ -270,7 +270,28 @@ pub fn ensure_account_connection(
     if let Some(existing) = connection_for_account(&conns, account_id) {
         return Ok(Some(existing));
     }
-    let models = provider.default_models();
+    let account = state
+        .logins
+        .as_ref()
+        .map(|svc| svc.store.get(account_id))
+        .transpose()
+        .map_err(store_error)?
+        .flatten();
+    let models = account
+        .as_ref()
+        .and_then(|a| a.extra.get("account_models"))
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_else(|| provider.default_models());
+    let base_url = account
+        .as_ref()
+        .and_then(|a| a.extra.get("account_base_url"))
+        .cloned();
     if models.is_empty() {
         return Ok(None);
     }
@@ -287,7 +308,7 @@ pub fn ensure_account_connection(
         .upsert_connection(&ConnectionDef {
             id: id.clone(),
             provider: provider.id().to_owned(),
-            base_url: None,
+            base_url,
             endpoint: None,
             auth: AuthDef::Account {
                 account: account_id.to_owned(),

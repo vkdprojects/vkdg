@@ -120,6 +120,10 @@ Any OpenAI-compatible endpoint also works as a connection — Ollama, vLLM, LM S
 
 ## Configuration
 
+In the console, **Connect account** and **Add connection** share the same registration flow. Select an API provider, paste its key into the masked field, name the account, and save. The account and its connection are persisted on the server; account listings never return the key. Compatible endpoints also require a base URL. Choose explicit model patterns so the new account only receives models it serves.
+
+For subscription-first routing, use `fallback_chain` with subscription connections first and an API-key account last. A limited account stays out until its cooldown expires, then regains its position. A request can try every target once before returning the last upstream error. Once response bytes have been sent, it cannot switch accounts.
+
 VKDG reads a YAML file if you pass one. Without it, it picks up `ANTHROPIC_API_KEY` from the environment and creates a passthrough connection.
 
 ```yaml

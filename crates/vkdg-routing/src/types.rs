@@ -126,6 +126,9 @@ pub struct RoutingHints {
 pub struct RouteResult {
     pub connection_id: ConnectionId,
     pub route_id: RouteId,
+    /// Whether a healthy session pin may override this decision. Ordered
+    /// fallback always prefers the first eligible target, even after recovery.
+    pub session_affinity: bool,
     pub excluded: Vec<ExcludedCandidate>,
     /// Non-empty only for Fusion routes. Contains all targets to dispatch in parallel.
     /// The pipeline races these and returns the first successful response.

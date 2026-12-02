@@ -342,8 +342,8 @@ fn provider_err(e: &ProviderError) -> Response {
 
 type Resolved = (Arc<LoginService>, Arc<dyn ProviderAdapter>);
 
-/// Session check + login service + OAuth-capable adapter.
-fn resolve(
+/// Session check + login service + registered provider.
+fn resolve_provider(
     state: &AdminState,
     headers: &HeaderMap,
     provider: &str,
@@ -361,18 +361,80 @@ fn resolve(
             "account store is not configured",
         ))
     })?;
-    let adapter = svc
-        .registry
-        .get(provider)
-        .filter(|a| a.oauth().is_some())
-        .ok_or_else(|| {
-            Box::new(err(
-                StatusCode::NOT_FOUND,
-                "not_found",
-                format!("no OAuth-capable provider '{provider}'"),
-            ))
-        })?;
+    let adapter = svc.registry.get(provider).ok_or_else(|| {
+        Box::new(err(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("no registered provider '{provider}'"),
+        ))
+    })?;
     Ok((svc, adapter))
+}
+
+fn resolve(
+    state: &AdminState,
+    headers: &HeaderMap,
+    provider: &str,
+) -> Result<Resolved, Box<Response>> {
+    let resolved = resolve_provider(state, headers, provider)?;
+    if resolved.1.oauth().is_none() {
+        return Err(Box::new(err(
+            StatusCode::BAD_REQUEST,
+            "unsupported",
+            "API key accounts use the import method, not an OAuth login",
+        )));
+    }
+    Ok(resolved)
+}
+
+fn api_key_method(adapter: &dyn ProviderAdapter) -> vkdg_provider_sdk::LoginMethod {
+    use vkdg_provider_sdk::{LoginField, LoginMethod};
+    LoginMethod {
+        id: "api_key".into(),
+        label: "API key".into(),
+        flow: OAuthFlow::ImportToken,
+        fields: vec![
+            LoginField {
+                id: "api_key".into(),
+                label: "API key".into(),
+                required: true,
+                secret: true,
+                default: None,
+                placeholder: None,
+            },
+            LoginField {
+                id: "label".into(),
+                label: "Account name".into(),
+                required: false,
+                secret: false,
+                default: None,
+                placeholder: None,
+            },
+            LoginField {
+                id: "models".into(),
+                label: "Models (comma-separated patterns)".into(),
+                required: true,
+                secret: false,
+                default: {
+                    let models = adapter.default_models();
+                    (models != ["*"] && !models.is_empty()).then(|| models.join(", "))
+                },
+                placeholder: Some("claude-*, gpt-*".into()),
+            },
+            LoginField {
+                id: "base_url".into(),
+                label: "Base URL (compatible endpoints only)".into(),
+                required: matches!(adapter.id(), "openai-compat" | "anthropic-compat"),
+                secret: false,
+                default: None,
+                placeholder: Some("https://your-provider.example/v1".into()),
+            },
+        ],
+        hint: Some(
+            "Saved on the server as a provider account; never returned to the browser.".into(),
+        ),
+        icon_char: None,
+    }
 }
 
 fn oauth(adapter: &dyn ProviderAdapter) -> &dyn OAuthProvider {
@@ -423,7 +485,6 @@ pub async fn list_oauth_providers(State(state): State<AdminState>, headers: Head
     let items: Vec<serde_json::Value> = ids
         .iter()
         .filter_map(|id| svc.registry.get(id))
-        .filter(|a| a.oauth().is_some())
         .map(|a| {
             let meta = a.meta();
             serde_json::json!({
@@ -445,11 +506,14 @@ pub async fn list_login_methods(
     headers: HeaderMap,
     Path(provider): Path<String>,
 ) -> Response {
-    let (_svc, adapter) = match resolve(&state, &headers, &provider) {
+    let (_svc, adapter) = match resolve_provider(&state, &headers, &provider) {
         Ok(v) => v,
         Err(r) => return *r,
     };
-    let items = oauth(adapter.as_ref()).login_methods();
+    let items = match adapter.oauth() {
+        Some(oauth) => oauth.login_methods(),
+        None => vec![api_key_method(adapter.as_ref())],
+    };
     Json(serde_json::json!({ "provider": provider, "items": items })).into_response()
 }
 
@@ -601,10 +665,91 @@ pub async fn import_token(
     Path(provider): Path<String>,
     Json(body): Json<StartBody>,
 ) -> Response {
-    let (svc, adapter) = match resolve(&state, &headers, &provider) {
+    let (svc, adapter) = match resolve_provider(&state, &headers, &provider) {
         Ok(v) => v,
         Err(r) => return *r,
     };
+    if adapter.oauth().is_none() {
+        if body.method.as_deref().is_some_and(|m| m != "api_key") {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                "unknown API key login method",
+            );
+        }
+        let method = api_key_method(adapter.as_ref());
+        let params = match resolve_login_params(&method, &body.params) {
+            Ok(p) => p,
+            Err(e) => return provider_err(&e),
+        };
+        let key = params["api_key"].trim();
+        if key.is_empty() || http::HeaderValue::from_str(key).is_err() {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                "API key must be a non-empty HTTP credential",
+            );
+        }
+        let models: Vec<_> = params["models"]
+            .split(',')
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .collect();
+        if models.is_empty() {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_input",
+                "at least one model pattern is required",
+            );
+        }
+        let mut extra = HashMap::from([
+            ("auth_method".into(), "api_key".into()),
+            ("account_models".into(), models.join(",")),
+        ]);
+        if let Some(url) = params.get("base_url").filter(|u| !u.trim().is_empty()) {
+            let url = url.trim();
+            if !matches!(adapter.id(), "openai-compat" | "anthropic-compat") {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_input",
+                    "base URL is only supported for compatible providers",
+                );
+            }
+            match url.parse::<http::Uri>() {
+                Ok(uri)
+                    if matches!(uri.scheme_str(), Some("http" | "https"))
+                        && uri.host().is_some() => {}
+                _ => {
+                    return err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_input",
+                        "base URL must be an absolute HTTP(S) URL",
+                    )
+                }
+            }
+            extra.insert("account_base_url".into(), url.to_owned());
+        }
+        let result = LoginResult {
+            label: params
+                .get("label")
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default(),
+            tokens: vkdg_connections::TokenPair {
+                access_token: key.to_owned(),
+                refresh_token: None,
+                expires_in_secs: None,
+                extra,
+            },
+        };
+        return match svc.save(&provider, result, body.account_id.as_deref()) {
+            Ok(account) => {
+                svc.evict(&account.id).await;
+                let connection = connect_account(&state, adapter.as_ref(), &account);
+                (StatusCode::CREATED, done(&account, connection)).into_response()
+            }
+            Err(r) => *r,
+        };
+    }
     let oauth = oauth(adapter.as_ref());
     let method = match find_login_method(oauth, body.method.as_deref()) {
         Ok(m) if m.flow == OAuthFlow::ImportToken => m,
@@ -1182,6 +1327,78 @@ mod tests {
         }
         fn usage(&self) -> Option<&dyn vkdg_provider_sdk::UsageProvider> {
             Some(self)
+        }
+    }
+
+    // Refutes: API-only providers are hidden, secrets leak in responses, or
+    // replacing an API key creates a different account and breaks its callers.
+    #[tokio::test]
+    async fn api_key_accounts_are_discoverable_private_and_reconnect_in_place() {
+        let (state, store) = state_with(Arc::new(FakeCredits::new(None)));
+        let h = authed(&state);
+        let (_, providers, _) =
+            body_json(list_oauth_providers(State(state.clone()), h.clone()).await).await;
+        assert_eq!(providers["items"][0]["id"], "credits");
+        let (_, methods, _) = body_json(
+            list_login_methods(State(state.clone()), h.clone(), Path("credits".into())).await,
+        )
+        .await;
+        assert_eq!(methods["items"][0]["id"], "api_key");
+        assert_eq!(methods["items"][0]["fields"][0]["secret"], true);
+        let mut id = None;
+        for key in ["first-private-key", "replacement-private-key"] {
+            let (status, result, raw) = body_json(
+                import_token(
+                    State(state.clone()),
+                    h.clone(),
+                    Path("credits".into()),
+                    Json(StartBody {
+                        method: Some("api_key".into()),
+                        params: HashMap::from([
+                            ("api_key".into(), key.into()),
+                            ("label".into(), "My API".into()),
+                            ("models".into(), "test-*".into()),
+                        ]),
+                        account_id: id.clone(),
+                    }),
+                )
+                .await,
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{raw}");
+            assert!(!raw.contains(key));
+            let saved_id = result["account"]["id"].as_str().unwrap().to_owned();
+            if let Some(old) = &id {
+                assert_eq!(old, &saved_id);
+            }
+            assert_eq!(store.get(&saved_id).unwrap().unwrap().access_token, key);
+            id = Some(saved_id);
+        }
+        let (status, list, raw) =
+            body_json(list_accounts(State(state.clone()), h.clone()).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(list["items"][0]["label"], "My API");
+        assert!(!raw.contains("private-key"));
+        for (headers, key, expected) in [
+            (HeaderMap::new(), "secret", StatusCode::UNAUTHORIZED),
+            (h.clone(), "  ", StatusCode::BAD_REQUEST),
+            (h, "bad\nkey", StatusCode::BAD_REQUEST),
+        ] {
+            let response = import_token(
+                State(state.clone()),
+                headers,
+                Path("credits".into()),
+                Json(StartBody {
+                    method: Some("api_key".into()),
+                    params: HashMap::from([
+                        ("api_key".into(), key.into()),
+                        ("models".into(), "test-*".into()),
+                    ]),
+                    account_id: None,
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), expected);
         }
     }
 

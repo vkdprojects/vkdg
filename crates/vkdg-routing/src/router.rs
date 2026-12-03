@@ -10,6 +10,7 @@ use crate::strategy::{
     FallbackChainStrategy, LowestLatencyStrategy, PowerOfTwoChoicesStrategy, RoundRobinStrategy,
     Strategy,
 };
+use crate::subscription_first::SubscriptionFirstStrategy;
 use crate::types::{EligibilityFilter, RouteConfig, RouteResult, RoutingHints, StrategyKind};
 
 // ── Router ────────────────────────────────────────────────────────────────────
@@ -52,6 +53,11 @@ impl Router {
         strategies.insert(
             "power_of_two_choices".into(),
             Arc::new(PowerOfTwoChoicesStrategy::new()),
+        );
+        // Kept across reloads like round-robin: its turn counter must not reset.
+        strategies.insert(
+            "subscription_first".into(),
+            Arc::new(SubscriptionFirstStrategy::new()),
         );
         let mut tables = Tables {
             config: Arc::new(routes),
@@ -188,6 +194,7 @@ impl Router {
             StrategyKind::FallbackChain => named("fallback_chain")?,
             StrategyKind::LowestLatency => named("lowest_latency")?,
             StrategyKind::PowerOfTwoChoices => named("power_of_two_choices")?,
+            StrategyKind::SubscriptionFirst => named("subscription_first")?,
             StrategyKind::Scored { mode_pack } => Arc::new(ScoredStrategy {
                 mode_pack: mode_pack.clone(),
             }),
@@ -221,7 +228,12 @@ impl Router {
         Ok(RouteResult {
             connection_id,
             route_id: route.id.clone(),
-            session_affinity: !matches!(&route.strategy, StrategyKind::FallbackChain),
+            // An ordered chain never yields to a pin, and `subscription_first` weighs
+            // the pin itself (it honours it only inside the best eligible tier).
+            session_affinity: !matches!(
+                &route.strategy,
+                StrategyKind::FallbackChain | StrategyKind::SubscriptionFirst
+            ),
             excluded,
             fusion_targets: vec![],
             chain_steps: vec![],

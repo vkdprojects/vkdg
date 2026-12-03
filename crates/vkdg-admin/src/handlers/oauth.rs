@@ -23,7 +23,7 @@ use vkdg_provider_sdk::{
 
 use crate::{
     error::{AdminError, AdminErrorResponse},
-    handlers::session::get_session,
+    handlers::{session::get_session, usage::LocalUsage},
     router::AdminState,
 };
 
@@ -243,6 +243,16 @@ pub struct AccountSummary {
     /// when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     usage_windows: Vec<WindowSummary>,
+    /// `api_key` for an account registered from an API key; omitted for logins.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auth_method: Option<&'static str>,
+    /// What this gateway itself counted for an API-key account: tokens and a
+    /// list-price cost estimate, from the responses it served. Not provider
+    /// billing and not a balance: an inference key cannot read the provider's
+    /// credit or spend limits, so none is reported here. Omitted for other
+    /// accounts and when the totals could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_usage: Option<LocalUsage>,
 }
 
 #[derive(Serialize)]
@@ -276,6 +286,9 @@ impl From<&Account> for AccountSummary {
             credits_checked_at: None,
             credits_user_ref: None,
             usage_windows: Vec::new(),
+            auth_method: (a.extra.get("auth_method").map(String::as_str) == Some("api_key"))
+                .then_some("api_key"),
+            local_usage: None,
         }
     }
 }
@@ -838,7 +851,7 @@ pub async fn list_accounts(State(state): State<AdminState>, headers: HeaderMap) 
             // Read every account's credit usage concurrently; each read uses only
             // that account's own credential and is memoised for USAGE_TTL.
             let svc = &svc;
-            let items: Vec<AccountSummary> =
+            let mut items: Vec<AccountSummary> =
                 futures::future::join_all(accounts.iter().map(|a| async move {
                     let summary = AccountSummary::from(a);
                     match svc.usage_for(a).await {
@@ -849,6 +862,28 @@ pub async fn list_accounts(State(state): State<AdminState>, headers: HeaderMap) 
                     }
                 }))
                 .await;
+            // An API-key account's local usage is the sum over the connections
+            // that authenticate with it: the data plane counts per connection.
+            let snapshot = state.config_rx.borrow().clone();
+            let now_ms = Utc::now().timestamp_millis();
+            for (item, account) in items.iter_mut().zip(&accounts) {
+                if item.auth_method.is_none() {
+                    continue;
+                }
+                let connections: Vec<&str> = snapshot
+                    .connections
+                    .iter()
+                    .filter(|c| {
+                        matches!(
+                            &c.auth,
+                            vkdg_connections::AuthKind::Account { account_id }
+                                if *account_id == account.id
+                        )
+                    })
+                    .map(|c| c.id.0.as_str())
+                    .collect();
+                item.local_usage = state.request_log.local_usage(&connections, now_ms);
+            }
             let total = items.len();
             Json(serde_json::json!({ "items": items, "total": total })).into_response()
         }
@@ -2357,5 +2392,186 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
         assert_eq!(v["code"], "no_default_models");
         assert!(gw.load().unwrap().0.is_empty());
+    }
+
+    /// An API-key provider that reports no credits.
+    struct FakeKeyed;
+
+    impl ProviderAdapter for FakeKeyed {
+        fn id(&self) -> &'static str {
+            "keyed"
+        }
+        fn display_name(&self) -> &'static str {
+            "Keyed"
+        }
+        fn prepare(
+            &self,
+            _: &Operation,
+            _: &ConnectionConfig,
+            _: &Credential,
+        ) -> Result<PreparedRequest, ProviderError> {
+            Err(ProviderError::UnsupportedOperation)
+        }
+    }
+
+    /// Like `make_state_with_gateway`, for a provider reached with an API key.
+    fn keyed_state_with_gateway() -> (AdminState, Arc<AccountStore>) {
+        let (tx, rx) = vkdg_config::config_channel(ConfigSnapshot::default_empty());
+        let mut registry = ProviderRegistry::empty();
+        registry.register(Arc::new(FakeKeyed));
+        let store = Arc::new(AccountStore::in_memory().unwrap());
+        let state = AdminState {
+            sessions: SessionStore::new("tok".into()),
+            config_rx: rx,
+            started_at: Arc::new(Instant::now()),
+            key_store: Arc::new(vkdg_governance::VirtualKeyStore::in_memory().unwrap()),
+            request_log: RequestLog::new(),
+            combos: None,
+            reload_plugins: None,
+            connection_tester: None,
+            catalog: None,
+            logins: Some(LoginService::new(
+                Arc::new(registry),
+                Arc::clone(&store),
+                None,
+            )),
+            gateway_store: Some(Arc::new(vkdg_config::GatewayStore::in_memory().unwrap())),
+            config_tx: Some(tx),
+        };
+        (state, store)
+    }
+
+    /// Register an API-key account; returns its id and its connection's id.
+    async fn add_api_key(state: &AdminState, h: &HeaderMap, key: &str) -> (String, String) {
+        let (status, done, raw) = body_json(
+            import_token(
+                State(state.clone()),
+                h.clone(),
+                Path("keyed".into()),
+                Json(StartBody {
+                    method: Some("api_key".into()),
+                    params: HashMap::from([
+                        ("api_key".into(), key.into()),
+                        ("models".into(), "keyed-*".into()),
+                    ]),
+                    account_id: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{raw}");
+        (
+            done["account"]["id"].as_str().unwrap().to_owned(),
+            done["connection_id"].as_str().expect(&raw).to_owned(),
+        )
+    }
+
+    /// One finished request on `connection`, as the data plane records it.
+    fn settle_request(
+        log: &RequestLog,
+        id: &str,
+        connection: &str,
+        status: &str,
+        (input, output): (u64, u64),
+        price: Option<&vkdg_core::pricing::ModelPrice>,
+    ) {
+        let record: crate::handlers::requests::RequestRecord =
+            serde_json::from_value(serde_json::json!({
+                "request_id": id,
+                "model": "keyed-1",
+                "api_type": "anthropic",
+                "status": crate::handlers::requests::STATUS_PENDING,
+                "connection_id": connection,
+                "started_at_ms": Utc::now().timestamp_millis(),
+                "state_transitions": [
+                    ["Received", 0],
+                    ["AccountReserved", 0],
+                    ["Prepared", 0],
+                    ["UpstreamOpen", 0]
+                ],
+            }))
+            .unwrap();
+        log.push(&record);
+        let billed = vkdg_core::pricing::BilledTokens {
+            input,
+            output,
+            ..Default::default()
+        };
+        log.finish(id, billed, Some(status), price, None, None);
+    }
+
+    // Refutes: usage shown on the wrong account or shared between accounts, a
+    // missing price turned into $0, or a local estimate on a login account
+    // (those have plan windows, not a local cost).
+    #[tokio::test]
+    async fn api_key_accounts_carry_their_own_local_usage_only() {
+        let (state, store) = keyed_state_with_gateway();
+        let h = authed(&state);
+        let (one, conn_one) = add_api_key(&state, &h, "key-one-secret").await;
+        let (two, conn_two) = add_api_key(&state, &h, "key-two-secret").await;
+        let login = Account::from_token_pair(
+            "keyed",
+            "me@example.com",
+            TokenPair {
+                access_token: "t".into(),
+                refresh_token: Some("r".into()),
+                expires_in_secs: Some(3600),
+                extra: HashMap::new(),
+            },
+        );
+        store.upsert(&login).unwrap();
+
+        let price = vkdg_core::pricing::ModelPrice::new("keyed-*", 3_000_000, 15_000_000);
+        let log = &state.request_log;
+        settle_request(log, "r1", &conn_one, "completed", (100, 10), Some(&price));
+        settle_request(log, "r2", &conn_one, "completed", (200, 20), Some(&price));
+        settle_request(log, "r3", &conn_one, "failed", (0, 0), None);
+        settle_request(log, "r4", &conn_two, "completed", (50, 5), None);
+
+        let (status, list, raw) = body_json(list_accounts(State(state.clone()), h).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!raw.contains("secret"), "{raw}");
+        let find = |id: &str| {
+            list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["id"] == id)
+                .unwrap()
+                .clone()
+        };
+
+        let first = find(&one);
+        assert_eq!(first["auth_method"], "api_key");
+        let usage = &first["local_usage"];
+        assert_eq!(usage["source"], "gateway_requests");
+        assert_eq!(
+            usage["all_time"]["requests"],
+            serde_json::json!({ "completed": 2, "failed": 1, "cancelled": 0 })
+        );
+        assert_eq!(usage["all_time"]["tokens"]["input"], 300);
+        assert_eq!(usage["all_time"]["tokens"]["output"], 30);
+        // 100 in + 10 out is 450 µ$ and 200 in + 20 out is 900 µ$ at $3/$15.
+        assert_eq!(usage["all_time"]["cost"]["estimated_microdollars"], 1350);
+        assert_eq!(usage["all_time"]["cost"]["unpriced_requests"], 0);
+        assert_eq!(usage["month"]["requests"]["completed"], 2);
+        assert!(usage["since_ms"].is_number(), "{usage}");
+
+        // The other account had no list price: unknown, not $0, and none of
+        // the first account's numbers.
+        let second = find(&two)["local_usage"].clone();
+        assert_eq!(second["all_time"]["requests"]["completed"], 1);
+        assert_eq!(second["all_time"]["tokens"]["input"], 50);
+        assert!(second["all_time"]["cost"]["estimated_microdollars"].is_null());
+        assert_eq!(second["all_time"]["cost"]["unpriced_requests"], 1);
+        assert_eq!(
+            second["all_time"]["cost"]["unpriced_models"],
+            serde_json::json!(["keyed-1"])
+        );
+
+        let third = find(&login.id);
+        assert!(third.get("local_usage").is_none(), "{third}");
+        assert!(third.get("auth_method").is_none(), "{third}");
     }
 }

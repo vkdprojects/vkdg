@@ -4,6 +4,7 @@
   import type { RouteSummary, RoutePreview } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
   import { Badge, Button, EmptyState, PageCount, SkeletonRows } from '$lib/components/index.js';
+  import { routeStrategyHint, routeStrategyLabel } from '$lib/status.js';
   import { toast } from 'svelte-sonner';
 
   let routes = $state<RouteSummary[]>([]);
@@ -115,7 +116,7 @@
             {#each routes as r (r.id)}
               <tr>
                 <td class="mono id">{r.id}</td>
-                <td><Badge status={r.strategy} /></td>
+                <td title={routeStrategyHint(r.strategy)}><Badge status={r.strategy} label={routeStrategyLabel(r.strategy)} /></td>
                 <td class="mono">{r.match_models.join(', ') || m.common_any()}</td>
                 <td class="mono">{r.targets.join(', ') || m.common_none()}</td>
               </tr>

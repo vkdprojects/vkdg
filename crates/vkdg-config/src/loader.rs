@@ -44,6 +44,7 @@ fn validate(cfg: &GatewayConfig) -> Result<(), ConfigError> {
         "lowest_latency",
         "power_of_two_choices",
         "fallback_chain",
+        "subscription_first",
     ]
     .into();
 

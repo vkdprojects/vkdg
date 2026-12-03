@@ -12,6 +12,7 @@ use http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use vkdg_config::schema::{AuthDef, ConnectionDef};
+use vkdg_routing::Tier;
 
 #[derive(Serialize)]
 pub struct ConnectionSummary {
@@ -24,6 +25,10 @@ pub struct ConnectionSummary {
     /// Model patterns this connection serves (`claude-*`, exact ids).
     models: Vec<String>,
     weight: u32,
+    /// `subscription` or `api`: the tier `subscription_first` routes spend this connection
+    /// in. Its `subscription` / `api` tag, else `subscription` for a login account on a
+    /// provider with an OAuth login, else `api`.
+    tier: Tier,
     active_requests: u32,
     max_concurrent: u32,
     /// Set while the connection is cooling down or its circuit is open.
@@ -57,6 +62,31 @@ fn account_outbound_ip(state: &AdminState, account_id: &str) -> Option<String> {
         .cloned()
 }
 
+/// The tier of a connection with these `tags`, credential kind and provider: the rule the
+/// data plane applies (`Tier::derive`), so the console shows what routing does.
+fn tier_for(state: &AdminState, tags: &[String], account_backed: bool, provider: &str) -> Tier {
+    let subscription_login = account_backed
+        && state
+            .logins
+            .as_ref()
+            .and_then(|svc| svc.registry.get(provider))
+            .is_some_and(|adapter| adapter.oauth().is_some());
+    Tier::derive(tags, subscription_login)
+}
+
+/// Where a connection of `tier` joins an ordered `fallback_chain`: a subscription goes after
+/// the last subscription already in the chain (at the front when there is none), so it is
+/// tried before the paid API; any other connection goes last, as before.
+fn chain_insert_index(targets: &[String], tier: Tier, tier_of: impl Fn(&str) -> Tier) -> usize {
+    match tier {
+        Tier::Subscription => targets
+            .iter()
+            .position(|target| tier_of(target) == Tier::Api)
+            .unwrap_or(targets.len()),
+        Tier::Api => targets.len(),
+    }
+}
+
 /// Summary with live state from the data plane's catalog when it has this id.
 async fn summarize(
     state: &AdminState,
@@ -77,6 +107,12 @@ async fn summarize(
         model_count: conn.models.len(),
         models: conn.models.clone(),
         weight: conn.weight,
+        tier: tier_for(
+            state,
+            &conn.tags,
+            account_id.is_some(),
+            conn.provider.adapter_id(),
+        ),
         active_requests: 0,
         max_concurrent: conn.max_concurrent,
         cooldown_until: None,
@@ -265,13 +301,22 @@ pub fn connection_id_for_account(
 /// traffic). An existing connection is never touched: a reconnect keeps the
 /// operator's models, weight and limits.
 ///
+/// A new connection is tagged `api` when its account is an API key (`auth_method`
+/// = `api_key`), since the data plane sees only the connection and an API key on a
+/// provider that also offers a login would otherwise read as a subscription. Any other
+/// account is untagged: a login account on a provider with an OAuth login is a
+/// subscription by itself.
+///
 /// When a new connection is created it is added to routing before the snapshot
 /// is rebuilt, so traffic reaches it immediately:
 /// - Every existing route whose `match_models` patterns overlap the new
 ///   connection's models (either side matches the other under glob) gets the
-///   connection appended to its targets.
+///   connection added to its targets: appended, except in a `fallback_chain`, which
+///   is read front to back, where a subscription goes before the first API target.
+///   Existing target order is preserved. Tiered routes
+///   (`subscription_first`) ignore order, so the connection joins its tier by itself.
 /// - If no route overlaps, a new route `<provider_id>-route` (with a numeric
-///   suffix to avoid collisions) is created with `power_of_two_choices` strategy,
+///   suffix to avoid collisions) is created with `subscription_first` strategy,
 ///   `match_models` = the connection's models, and the single new target.
 ///
 /// All route mutations happen before `rebuild_and_push`; on rebuild failure the
@@ -313,6 +358,18 @@ pub fn ensure_account_connection(
     if models.is_empty() {
         return Ok(None);
     }
+    // An API key kept as an account is metered even on a provider that also offers a
+    // login, and the data plane cannot see the account: the connection carries the tier.
+    let api_key_account = account
+        .as_ref()
+        .and_then(|a| a.extra.get("auth_method"))
+        .is_some_and(|method| method == "api_key");
+    let tags: Vec<String> = if api_key_account {
+        vec![Tier::Api.tag().to_owned()]
+    } else {
+        vec![]
+    };
+    let new_tier = Tier::derive(&tags, provider.oauth().is_some());
     // Account ids are unique, so their id is the natural connection id; fall
     // back to a suffix when the operator already used that name.
     let taken_conn = |id: &str| conns.iter().any(|c| c.id == id);
@@ -334,7 +391,7 @@ pub fn ensure_account_connection(
             models: models.clone(),
             max_concurrent: None,
             weight: None,
-            tags: vec![],
+            tags,
         })
         .map_err(store_error)?;
     // --- Route wiring -------------------------------------------------------
@@ -358,7 +415,26 @@ pub fn ensure_account_connection(
             found_overlap = true;
             if !route.targets.contains(&id) {
                 rollback_routes.push((route.id.clone(), Some(route.clone())));
-                route.targets.push(id.clone());
+                // A chain is read front to back, so a subscription joining it must not
+                // land behind the paid API; every other strategy ignores order.
+                let at = if route.strategy == "fallback_chain" {
+                    chain_insert_index(&route.targets, new_tier, |target| {
+                        conns
+                            .iter()
+                            .find(|c| c.id == target)
+                            .map_or(Tier::Api, |def| {
+                                tier_for(
+                                    state,
+                                    &def.tags,
+                                    matches!(def.auth, AuthDef::Account { .. }),
+                                    &def.provider,
+                                )
+                            })
+                    })
+                } else {
+                    route.targets.len()
+                };
+                route.targets.insert(at, id.clone());
                 store.upsert_route(&route).map_err(store_error)?;
             }
         }
@@ -379,7 +455,7 @@ pub fn ensure_account_connection(
             .upsert_route(&vkdg_config::schema::RouteDef {
                 id: route_id,
                 match_models: models.clone(),
-                strategy: "power_of_two_choices".to_owned(),
+                strategy: "subscription_first".to_owned(),
                 targets: vec![id.clone()],
                 hooks: Default::default(),
             })
@@ -1309,6 +1385,8 @@ mod tests {
     struct TestProvider {
         id: &'static str,
         models: Vec<String>,
+        /// Offers an OAuth login (a subscription provider); false = an API-key provider.
+        login: bool,
     }
 
     impl vkdg_provider_sdk::ProviderAdapter for TestProvider {
@@ -1329,12 +1407,54 @@ mod tests {
         ) -> Result<vkdg_provider_sdk::PreparedRequest, vkdg_provider_sdk::ProviderError> {
             Err(vkdg_provider_sdk::ProviderError::UnsupportedOperation)
         }
+        fn oauth(&self) -> Option<&dyn vkdg_provider_sdk::OAuthProvider> {
+            if self.login {
+                Some(self)
+            } else {
+                None
+            }
+        }
     }
 
+    impl vkdg_provider_sdk::OAuthProvider for TestProvider {
+        fn oauth_config(&self) -> vkdg_provider_sdk::OAuthConfig {
+            vkdg_provider_sdk::OAuthConfig {
+                flow: vkdg_provider_sdk::OAuthFlow::DeviceCode,
+                authorize_url: None,
+                token_url: String::new(),
+                client_id: String::new(),
+                scopes: vec![],
+                redirect_uri: None,
+                extra_auth_params: std::collections::HashMap::new(),
+            }
+        }
+        fn refresh_token<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a std::collections::HashMap<String, String>,
+        ) -> futures::future::BoxFuture<
+            'a,
+            Result<vkdg_provider_sdk::TokenPair, vkdg_provider_sdk::ProviderError>,
+        > {
+            Box::pin(async { Err(vkdg_provider_sdk::ProviderError::UnsupportedOperation) })
+        }
+    }
+
+    /// An API-key provider: no OAuth login.
     fn claude_provider() -> TestProvider {
         TestProvider {
             id: "test-prov",
             models: vec!["claude-*".to_owned()],
+            login: false,
+        }
+    }
+
+    /// A subscription provider: it offers an OAuth login.
+    fn login_provider() -> TestProvider {
+        TestProvider {
+            id: "login-prov",
+            models: vec!["claude-*".to_owned()],
+            login: true,
         }
     }
 
@@ -1404,7 +1524,7 @@ mod tests {
         let (_, routes) = store.load().unwrap();
         assert_eq!(routes.len(), 1, "route not created for new connection");
         let route = &routes[0];
-        assert_eq!(route.strategy, "power_of_two_choices");
+        assert_eq!(route.strategy, "subscription_first");
         assert_eq!(route.targets, vec![conn_id]);
         assert_eq!(route.match_models, provider.models);
         assert_eq!(route.id, "test-prov-route");
@@ -1518,5 +1638,182 @@ mod tests {
             anchor.targets, anchor_before.targets,
             "route mutated and not rolled back"
         );
+    }
+
+    /// The production shape: two subscription logins and the paid API key in one route
+    /// written `[subscriptions..., api]`, and the provider registry the console holds.
+    fn state_with_chain(strategy: &str) -> (AdminState, Arc<vkdg_config::GatewayStore>) {
+        let (mut state, _tx) = make_state_with_store();
+        let mut registry = vkdg_provider_sdk::ProviderRegistry::empty();
+        registry.register(Arc::new(login_provider()));
+        registry.register(Arc::new(claude_provider()));
+        state.logins = Some(crate::handlers::oauth::LoginService::new(
+            Arc::new(registry),
+            Arc::new(vkdg_connections::AccountStore::in_memory().unwrap()),
+            None,
+        ));
+        let store = state.gateway_store.clone().unwrap();
+        let login = |id: &str| ConnectionDef {
+            id: id.into(),
+            provider: "login-prov".into(),
+            base_url: None,
+            endpoint: None,
+            auth: AuthDef::Account { account: id.into() },
+            models: vec!["claude-*".into()],
+            max_concurrent: None,
+            weight: None,
+            tags: vec![],
+        };
+        store.upsert_connection(&login("old-sub-x")).unwrap();
+        store.upsert_connection(&login("old-sub-y")).unwrap();
+        store
+            .upsert_connection(&ConnectionDef {
+                id: "claude-api".into(),
+                provider: "test-prov".into(),
+                base_url: None,
+                endpoint: None,
+                auth: AuthDef::ApiKey {
+                    env_var: "ANTHROPIC_API_KEY".into(),
+                },
+                models: vec!["claude-*".into()],
+                max_concurrent: None,
+                weight: None,
+                tags: vec![],
+            })
+            .unwrap();
+        store
+            .upsert_route(&vkdg_config::schema::RouteDef {
+                id: "claude".into(),
+                match_models: vec!["claude-*".into()],
+                strategy: strategy.to_owned(),
+                targets: vec!["old-sub-x".into(), "old-sub-y".into(), "claude-api".into()],
+                hooks: Default::default(),
+            })
+            .unwrap();
+        rebuild_and_push(&state).unwrap();
+        (state, store)
+    }
+
+    // Production bug: the chain was [old-sub-x, old-sub-y, claude-api] and a newly
+    // registered subscription was appended behind the API key, so the paid API was spent
+    // while a healthy subscription sat unused. A new subscription joins the
+    // subscriptions; the API key stays last.
+    #[test]
+    fn a_new_subscription_joins_a_fallback_chain_ahead_of_the_api_key() {
+        let (state, store) = state_with_chain("fallback_chain");
+        let id = ensure_account_connection(&state, &login_provider(), "claude-new")
+            .unwrap()
+            .unwrap();
+        let (conns, routes) = store.load().unwrap();
+        assert_eq!(
+            routes[0].targets,
+            ["old-sub-x", "old-sub-y", id.as_str(), "claude-api"]
+        );
+        assert_eq!(
+            routes[0].strategy, "fallback_chain",
+            "the chain keeps its kind"
+        );
+        let def = conns.iter().find(|c| c.id == id).unwrap();
+        assert!(
+            def.tags.is_empty(),
+            "a login account is a subscription by itself"
+        );
+    }
+
+    // Plausible wrong impl: every non-chain route is reordered too, or an API key account
+    // is read as a subscription because its provider also offers a login (it would join
+    // ahead of the API key it duplicates, and be spent first). The key carries the tier.
+    #[test]
+    fn other_strategies_append_and_an_api_key_account_is_tagged_and_joins_last() {
+        let (state, store) = state_with_chain("round_robin");
+        let id = ensure_account_connection(&state, &login_provider(), "claude-new")
+            .unwrap()
+            .unwrap();
+        let (_, routes) = store.load().unwrap();
+        assert_eq!(
+            routes[0].targets,
+            ["old-sub-x", "old-sub-y", "claude-api", id.as_str()],
+            "order is irrelevant outside a chain: appended as before"
+        );
+
+        let (state, store) = state_with_chain("fallback_chain");
+        let logins = state.logins.clone().unwrap();
+        let accounts = &logins.store;
+        let key = vkdg_connections::Account::from_token_pair(
+            "login-prov",
+            "key",
+            vkdg_connections::TokenPair {
+                access_token: "k".into(),
+                refresh_token: None,
+                expires_in_secs: None,
+                extra: std::collections::HashMap::from([(
+                    "auth_method".to_owned(),
+                    "api_key".to_owned(),
+                )]),
+            },
+        );
+        accounts.upsert(&key).unwrap();
+        let id = ensure_account_connection(&state, &login_provider(), &key.id)
+            .unwrap()
+            .unwrap();
+        let (conns, routes) = store.load().unwrap();
+        assert_eq!(conns.iter().find(|c| c.id == id).unwrap().tags, ["api"]);
+        assert_eq!(
+            routes[0].targets.last(),
+            Some(&id),
+            "an API key joins behind the subscriptions"
+        );
+    }
+
+    // Plausible wrong impl: an off-by-one or an empty-chain case that lands a
+    // subscription behind the API, or an API key in front of the subscriptions.
+    #[test]
+    fn chain_insert_index_keeps_subscriptions_ahead_of_the_api() {
+        let tiers = |t: &str| {
+            if t.starts_with("sub") {
+                Tier::Subscription
+            } else {
+                Tier::Api
+            }
+        };
+        let at = |targets: &[&str], new: Tier| {
+            let targets: Vec<String> = targets.iter().map(|t| (*t).to_owned()).collect();
+            chain_insert_index(&targets, new, tiers)
+        };
+        assert_eq!(at(&["sub-x", "sub-y", "api"], Tier::Subscription), 2);
+        assert_eq!(
+            at(&["api"], Tier::Subscription),
+            0,
+            "no subscription yet: first"
+        );
+        assert_eq!(at(&[], Tier::Subscription), 0);
+        assert_eq!(
+            at(&["sub-x", "api-1", "sub-y", "api-2"], Tier::Subscription),
+            1,
+            "before the first API; existing targets keep their relative order"
+        );
+        assert_eq!(at(&["sub-x", "api"], Tier::Api), 2, "an API key goes last");
+    }
+
+    // The console shows the tier routing will use, from the same rule as the data plane.
+    #[tokio::test]
+    async fn list_reports_each_connections_tier() {
+        let (state, _store) = state_with_chain("subscription_first");
+        let resp = list_connections(State(state.clone()), authed_headers(&state)).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let tier = |id: &str| {
+            v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["id"] == id)
+                .unwrap()["tier"]
+                .clone()
+        };
+        assert_eq!(tier("old-sub-x"), "subscription");
+        assert_eq!(tier("claude-api"), "api");
     }
 }

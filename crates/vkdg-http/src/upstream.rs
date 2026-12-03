@@ -161,6 +161,10 @@ impl HttpClient {
             let body_bytes = resp.bytes().await.unwrap_or_default();
             let message =
                 String::from_utf8_lossy(&body_bytes[..body_bytes.len().min(4096)]).into_owned();
+            // Budget exhaustion is account capacity, not an invalid prompt.
+            // Normalize before dispatch-specific handling on every HTTP path.
+            let (status, retry_after) =
+                crate::upstream_budget::classify(status, &message, retry_after, chrono::Utc::now());
             return Err(VkdgError::UpstreamError {
                 code: status,
                 message,
@@ -365,6 +369,77 @@ mod tests {
              {elapsed:?} elapsed for a body that takes {:?} to fully arrive",
             chunk_delay * 3
         );
+    }
+
+    // Refutes a parser never wired into HTTP: a real budget 400 must become
+    // retryable capacity, while an invalid payload 400 stays a client error.
+    #[tokio::test]
+    async fn http_budget_refusals_are_capacity_errors_but_invalid_payloads_are_not() {
+        let reset = chrono::Utc::now() + chrono::Duration::days(29);
+        let budget = serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": format!(
+                    "You have reached your specified workspace API usage limits. You will regain access on {} UTC.",
+                    reset.format("%Y-%m-%d at %H:%M:%S")
+                )
+            }
+        });
+        let invalid = serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "messages.0.content: Input should be a valid list"
+            }
+        });
+        for (body, expected) in [(budget, 402), (invalid, 400)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body = body.to_string();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let service = hyper::service::service_fn(move |_| {
+                    let body = body.clone();
+                    async move {
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(400)
+                                .body(http_body_util::Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+            });
+            let before = chrono::Utc::now();
+            let error = HttpClient::new()
+                .send(request(&format!("http://{addr}/"), None), true)
+                .await;
+            let after = chrono::Utc::now();
+            match error {
+                Err(VkdgError::UpstreamError {
+                    code,
+                    message,
+                    retry_after,
+                }) => {
+                    assert_eq!(code, expected);
+                    if expected == 402 {
+                        let wait = retry_after.expect("the reported reset must survive");
+                        let duration = chrono::Duration::seconds(i64::from(wait));
+                        assert!(before + duration <= reset);
+                        assert!(after + duration + chrono::Duration::seconds(1) >= reset);
+                        assert!(message.contains("workspace API usage limits"));
+                    } else {
+                        assert_eq!(retry_after, None);
+                        assert!(message.contains("valid list"));
+                    }
+                }
+                _ => panic!("an upstream 400 must fail before opening a response stream"),
+            }
+        }
     }
 
     // ── Per-account egress ────────────────────────────────────────────────────────────────────

@@ -30,6 +30,23 @@ export function requestStatusLabel(status: string): string {
   return request[status]?.() ?? status;
 }
 
+const routeStrategy: Record<string, { label: () => string; hint: () => string }> = {
+  subscription_first: {
+    label: m.route_strategy_subscription_first,
+    hint: m.route_strategy_subscription_first_hint,
+  },
+};
+
+/** Label for a route strategy this console names; `undefined` keeps the wire name. */
+export function routeStrategyLabel(strategy: string): string | undefined {
+  return routeStrategy[strategy]?.label();
+}
+
+/** One-line description of a route strategy this console names. */
+export function routeStrategyHint(strategy: string): string | undefined {
+  return routeStrategy[strategy]?.hint();
+}
+
 /** Connection is not taking traffic right now. */
 export function isCooling(c: { status: ConnectionStatus; cooldown_until?: string }): boolean {
   return c.status === 'cooldown' || c.status === 'circuit_open' || !!c.cooldown_until;

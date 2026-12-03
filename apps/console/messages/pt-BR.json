@@ -501,8 +501,8 @@
   "local_usage_cost_estimate": "≈ {amount}",
   "local_usage_cost_unknown": "Preço desconhecido",
   "local_usage_cost_partial": "+ {n} sem preço",
-  "local_usage_unpriced_models": "Sem preço de tabela para {models}: o custo é desconhecido, não zero.",
+  "local_usage_unpriced_models": "Requisições registradas sem preço para {models}: esse custo permanece desconhecido, não zero.",
   "local_usage_provider_limits": "O provedor não expõe créditos nem limites de gasto para uma chave de API, então nenhum saldo é mostrado.",
-  "local_usage_basis": "Contado a partir das respostas servidas por este gateway, não da cobrança do provedor. Os custos são estimativas a preço de tabela; modo rápido, lote, residência de dados, taxas de ferramentas e gravações de cache de 1 hora não são refletidos. Acertos de cache do gateway, rotas com vários upstreams e chaves com log desativado não são contados.",
+  "local_usage_basis": "Contado a partir das respostas servidas por este gateway, não da cobrança do provedor. Os custos são estimativas a preço de tabela; modo rápido, lote, residência de dados, taxas de ferramentas e gravações de cache de 1 hora não são refletidos. Estimativas históricas mantêm os preços registrados. Acertos de cache do gateway, rotas com vários upstreams e chaves com log desativado não são contados.",
   "local_usage_compact_title": "Contado por este gateway desde {date}. Não é a cobrança do provedor: uma chave de API não lê créditos nem limites de gasto do workspace."
 }

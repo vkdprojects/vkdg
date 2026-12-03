@@ -516,8 +516,8 @@
   "local_usage_cost_estimate": "≈ {amount}",
   "local_usage_cost_unknown": "Price unknown",
   "local_usage_cost_partial": "+ {n} unpriced",
-  "local_usage_unpriced_models": "No list price for {models}: their cost is unknown, not zero.",
+  "local_usage_unpriced_models": "Requests recorded without a price for {models}: that cost remains unknown, not zero.",
   "local_usage_provider_limits": "The provider does not expose credit or spend limits to an API key, so no balance is shown.",
-  "local_usage_basis": "Counted from the responses this gateway served, not from your provider's billing. Costs are list-price estimates; fast mode, batch, data residency, tool fees and 1-hour cache writes are not reflected. Gateway cache hits, multi-upstream routes and keys with logging off are not counted.",
+  "local_usage_basis": "Counted from the responses this gateway served, not from your provider's billing. Costs are list-price estimates; fast mode, batch, data residency, tool fees and 1-hour cache writes are not reflected. Historical estimates keep their recorded prices. Gateway cache hits, multi-upstream routes and keys with logging off are not counted.",
   "local_usage_compact_title": "Counted by this gateway since {date}. Not provider billing: an API key cannot read workspace credit or spend limits."
 }

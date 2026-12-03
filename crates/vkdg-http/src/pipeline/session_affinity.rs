@@ -129,6 +129,25 @@ mod tests {
         assert_ne!(derive(&envelope("a"), &c), derive(&envelope("b"), &c));
     }
 
+    // Plausible wrong impl: the tenant is left out of the key, or an explicit session
+    // id (`x-session-id`, the same string two tenants may both send) is used globally.
+    // One tenant's conversation would then share a pin, and its load, with another's.
+    #[test]
+    fn key_differs_between_tenants_with_or_without_an_explicit_session_id() {
+        let mut other = envelope("omp");
+        other.tenant_id = TenantId("other".into());
+
+        let mut explicit = conv("sys", vec![msg(Role::User, "open")]);
+        let opening = explicit.clone();
+        assert_ne!(derive(&envelope("omp"), &opening), derive(&other, &opening));
+
+        explicit.session_id = Some("shared-id".into());
+        assert_ne!(
+            derive(&envelope("omp"), &explicit),
+            derive(&other, &explicit)
+        );
+    }
+
     // Plausible wrong impl: concatenating fields without a separator makes
     // ("ab","c") and ("a","bc") collide.
     #[test]

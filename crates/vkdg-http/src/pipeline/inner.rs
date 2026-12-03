@@ -175,6 +175,15 @@ pub(super) async fn run_pipeline_inner(
             }
         }
         hints.in_flight = pipeline.catalog.in_flight();
+        // `subscription_first` weighs the session's pin and the sessions each connection
+        // holds. Existing pins stay where they are while eligible, so this adds no
+        // routing churn to an established conversation.
+        super::tier_hints::add_subscription_first_inputs(
+            pipeline,
+            csr.session_preferred.as_ref(),
+            &mut hints,
+        )
+        .await;
         hints
     };
     let route_result = match &ctx.pinned_connection {
@@ -279,7 +288,9 @@ pub(super) async fn run_pipeline_inner(
     }
 
     // Session affinity may override balancing, but never an ordered fallback:
-    // a recovered subscription must regain priority over the paid API.
+    // a recovered subscription must regain priority over the paid API. A
+    // `subscription_first` route is not overridden either; it already weighed the
+    // pin (`RoutingHints::session_pin`) and keeps it only inside the best eligible tier.
     // Save the preferred connection before it is moved into the if-let so we
     // can detect rotation afterwards for context-relay.
     let session_preferred_saved = csr.session_preferred.clone();
@@ -1905,5 +1916,221 @@ mod tests {
 
         assert_eq!(resp.status(), http::StatusCode::OK);
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    // ── subscription_first ────────────────────────────────────────────────────────
+
+    /// A `subscription_first` route over `(id, tier tag, upstream url)`, targets in
+    /// that order, every one serving `claude-*`, with a session registry like
+    /// production's.
+    fn tiered_pipeline(conns: &[(&str, &str, String)]) -> Arc<PipelineState> {
+        std::env::set_var("VKDG_TEST_FAILOVER_KEY", "k");
+        let connections: Vec<_> = conns
+            .iter()
+            .map(|(id, tag, url)| vkdg_connections::ConnectionConfig {
+                id: ConnectionId((*id).into()),
+                provider: vkdg_connections::ProviderKind::Custom {
+                    base_url: url.clone(),
+                },
+                auth: vkdg_connections::AuthKind::ApiKey {
+                    env_var: "VKDG_TEST_FAILOVER_KEY".into(),
+                },
+                models: vec!["claude-*".into()],
+                max_concurrent: 10,
+                weight: 1,
+                tags: vec![(*tag).to_owned()],
+                endpoint: None,
+                capabilities: CapabilitySet::default(),
+            })
+            .collect();
+        let route = RouteConfig {
+            id: RouteId("claude".into()),
+            match_models: vec!["claude-*".into()],
+            strategy: StrategyKind::SubscriptionFirst,
+            targets: connections.iter().map(|c| c.id.clone()).collect(),
+            plugin_hooks: vkdg_routing::PluginHooks::default(),
+        };
+        let mut r = ProviderRegistry::empty();
+        r.register(Arc::new(ToBaseUrl));
+        let mut p = PipelineState::minimal(
+            Arc::new(AdmissionGuard::new(100)),
+            Arc::new(VkdgRouter::new(vec![route])),
+            Arc::new(ConnectionCatalog::new(connections)),
+            Arc::new(CredentialManager::new()),
+            Arc::new(HttpClient::new()),
+            Arc::new(DecisionRecordExporter::new()),
+            Arc::new(r),
+        );
+        p.session_registry = Some(vkdg_connections::SessionRegistry::new(3600));
+        Arc::new(p)
+    }
+
+    /// One turn of `session` through the pipeline; the status the client sees.
+    async fn turn(p: &Arc<PipelineState>, session: Option<&str>) -> http::StatusCode {
+        let mut ctx = make_ctx("claude-sonnet-4-6");
+        ctx.envelope.session_key = session.map(|s| vkdg_core::SessionKey(s.into()));
+        run_conversation_pipeline(Arc::clone(p), ctx, make_conv_op())
+            .await
+            .status()
+    }
+
+    fn hits(counter: &AtomicUsize) -> usize {
+        counter.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    // Production: the API key sat ahead of newer subscriptions in the route and the
+    // first healthy target took every session. Sessions must spread over the
+    // subscriptions in the order they arrive, stay where they are, and never reach the
+    // paid API while a subscription can serve.
+    #[tokio::test]
+    async fn sessions_spread_over_subscriptions_stay_put_and_leave_the_api_unspent() {
+        let (api, api_hits) = canned_upstream(200, None).await;
+        let (a, a_hits) = canned_upstream(200, None).await;
+        let (b, b_hits) = canned_upstream(200, None).await;
+        let p = tiered_pipeline(&[
+            ("claude-api", "api", api),
+            ("sub-a", "subscription", a),
+            ("sub-b", "subscription", b),
+        ]);
+        for session in ["A", "B", "A", "B", "A", "B"] {
+            assert_eq!(
+                turn(&p, Some(session)).await,
+                http::StatusCode::OK,
+                "session {session}"
+            );
+        }
+        assert_eq!(
+            (hits(&a_hits), hits(&b_hits), hits(&api_hits)),
+            (3, 3, 0),
+            "each session keeps its subscription (3 turns each); the API is untouched"
+        );
+    }
+
+    // Plausible wrong impl: balancing needs a session key, so keyless requests (nothing
+    // to anchor a conversation on) all land on the first subscription.
+    #[tokio::test]
+    async fn requests_without_a_session_alternate_over_the_subscriptions() {
+        let (a, a_hits) = canned_upstream(200, None).await;
+        let (b, b_hits) = canned_upstream(200, None).await;
+        let (api, api_hits) = canned_upstream(200, None).await;
+        let p = tiered_pipeline(&[
+            ("sub-a", "subscription", a),
+            ("sub-b", "subscription", b),
+            ("claude-api", "api", api),
+        ]);
+        for _ in 0..4 {
+            assert_eq!(turn(&p, None).await, http::StatusCode::OK);
+        }
+        assert_eq!((hits(&a_hits), hits(&b_hits), hits(&api_hits)), (2, 2, 0));
+    }
+
+    // Plausible wrong impl: a rate-limited subscription is retried on every session,
+    // or its sessions overflow to the paid API although a sibling subscription is
+    // healthy. Sessions that meet the limit move to the sibling inside the same
+    // request, and later sessions never see the limited account.
+    #[tokio::test]
+    async fn a_rate_limited_subscription_is_skipped_for_its_sibling_and_the_api_stays_unspent() {
+        let (a, a_hits) = canned_upstream(429, Some("18000")).await;
+        let (b, b_hits) = canned_upstream(200, None).await;
+        let (api, api_hits) = canned_upstream(200, None).await;
+        let p = tiered_pipeline(&[
+            ("sub-a", "subscription", a),
+            ("sub-b", "subscription", b),
+            ("claude-api", "api", api),
+        ]);
+        for session in ["A", "B", "C"] {
+            assert_eq!(turn(&p, Some(session)).await, http::StatusCode::OK);
+        }
+        assert_eq!(
+            (hits(&a_hits), hits(&b_hits), hits(&api_hits)),
+            (1, 3, 0),
+            "probed once, then out; every session ends on the sibling subscription"
+        );
+        let wait = p
+            .catalog
+            .secs_until_cooldown_ends("claude-sonnet-4-6")
+            .expect("the limited subscription is cooling");
+        assert!(
+            (17_900..=18_001).contains(&wait),
+            "cooldown follows retry-after: 18000, got {wait} s"
+        );
+    }
+
+    // Plausible wrong impl: the walk stops at the end of a tier (the retry ceiling or
+    // the first API refusal), so a spent API key fails the request while a second key
+    // could serve it; or cooled accounts are probed again by the next session.
+    #[tokio::test]
+    async fn one_request_walks_both_tiers_before_commit_and_cooled_accounts_stay_out() {
+        let (a, a_hits) = canned_upstream(429, Some("18000")).await;
+        let (b, b_hits) = canned_upstream(429, Some("18000")).await;
+        let (key1, key1_hits) = canned_upstream(402, None).await;
+        let (key2, key2_hits) = canned_upstream(200, None).await;
+        let p = tiered_pipeline(&[
+            ("sub-a", "subscription", a),
+            ("sub-b", "subscription", b),
+            ("key-1", "api", key1),
+            ("key-2", "api", key2),
+        ]);
+        assert_eq!(turn(&p, Some("A")).await, http::StatusCode::OK);
+        assert_eq!(turn(&p, Some("B")).await, http::StatusCode::OK);
+        assert_eq!(
+            (
+                hits(&a_hits),
+                hits(&b_hits),
+                hits(&key1_hits),
+                hits(&key2_hits)
+            ),
+            (1, 1, 1, 2),
+            "each cooled account is tried once; the second key serves both sessions"
+        );
+    }
+
+    // Plausible wrong impl: API affinity. The session that fell back to the API while
+    // the subscription was limited stays on the paid key after the subscription
+    // recovers; or it leaves the API while the subscription is still out.
+    #[tokio::test]
+    async fn a_session_on_the_api_returns_to_a_recovered_subscription() {
+        use vkdg_connections::ConnectionState;
+        let (a, a_hits) = canned_upstream(200, None).await;
+        let (api, api_hits) = canned_upstream(200, None).await;
+        let p = tiered_pipeline(&[("sub-a", "subscription", a), ("claude-api", "api", api)]);
+        let sub = p.catalog.get(&ConnectionId("sub-a".into())).unwrap();
+        sub.write().await.record_upstream_error(429, Some(18000));
+
+        for _ in 0..2 {
+            assert_eq!(turn(&p, Some("A")).await, http::StatusCode::OK);
+        }
+        assert_eq!(
+            (hits(&a_hits), hits(&api_hits)),
+            (0, 2),
+            "the subscription is out: the session sits on the API"
+        );
+
+        sub.write().await.state = ConnectionState::Cooldown {
+            until: chrono::Utc::now() - chrono::Duration::seconds(1),
+            failure_count: 1,
+        };
+        for _ in 0..2 {
+            assert_eq!(turn(&p, Some("A")).await, http::StatusCode::OK);
+        }
+        assert_eq!(
+            (hits(&a_hits), hits(&api_hits)),
+            (2, 2),
+            "the recovered subscription takes the session back"
+        );
+    }
+
+    // The admin "Test" button pins the request to the connection under test; tiering
+    // must not redirect it to a subscription.
+    #[tokio::test]
+    async fn a_pinned_connection_bypasses_subscription_first() {
+        let (a, a_hits) = canned_upstream(200, None).await;
+        let (api, api_hits) = canned_upstream(200, None).await;
+        let p = tiered_pipeline(&[("sub-a", "subscription", a), ("claude-api", "api", api)]);
+        let mut ctx = make_ctx("claude-sonnet-4-6");
+        ctx.pinned_connection = Some(ConnectionId("claude-api".into()));
+        let resp = run_conversation_pipeline(Arc::clone(&p), ctx, make_conv_op()).await;
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert_eq!((hits(&a_hits), hits(&api_hits)), (0, 1));
     }
 }

@@ -205,6 +205,28 @@ impl ConnectionCatalog {
             .collect()
     }
 
+    /// `f` applied to the config of every connection, keyed by id.
+    ///
+    /// Waits for a writer instead of skipping the connection: a connection missing
+    /// from the result reads as "unknown" to the caller, which for routing means the
+    /// wrong tier. Nothing is held across an await except one connection's lock.
+    pub async fn map_configs<T: Send>(
+        &self,
+        f: impl Fn(&ConnectionConfig) -> T + Send,
+    ) -> HashMap<ConnectionId, T> {
+        let all: Vec<(ConnectionId, Arc<RwLock<Connection>>)> = self
+            .connections
+            .read()
+            .iter()
+            .map(|(id, conn)| (id.clone(), Arc::clone(conn)))
+            .collect();
+        let mut out = HashMap::with_capacity(all.len());
+        for (id, conn) in all {
+            out.insert(id, f(&conn.read().await.config));
+        }
+        out
+    }
+
     /// Explicitly resets cooldown and restores a connection to `Healthy`.
     /// Returns `true` if the connection was found and reset, `false` otherwise.
     pub fn reset_cooldown(&self, id: &ConnectionId) -> bool {
@@ -497,5 +519,26 @@ mod reload_tests {
         assert_eq!((snap[&a], snap[&b]), (2, 0));
         drop((g1, g2));
         assert_eq!(catalog.in_flight()[&a], 0);
+    }
+
+    // Plausible wrong impl: the same `try_read` skip the other snapshots use. A
+    // connection being cooled at that instant would vanish from the map and be
+    // classified as unknown for that one request.
+    #[tokio::test]
+    async fn map_configs_waits_for_a_writer_instead_of_skipping() {
+        let catalog = ConnectionCatalog::new(vec![cfg("a", &["m"], 4), cfg("b", &["m"], 4)]);
+        let writer = catalog.get(&ConnectionId("a".into())).unwrap();
+        let held = writer.write().await;
+
+        let all = catalog.map_configs(|c| c.models.len());
+        tokio::pin!(all);
+        assert!(
+            futures::poll!(all.as_mut()).is_pending(),
+            "must wait for the writer, not skip the connection"
+        );
+        drop(held);
+        let all = all.await;
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[&ConnectionId("a".into())], 1);
     }
 }

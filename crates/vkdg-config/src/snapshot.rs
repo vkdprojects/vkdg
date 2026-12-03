@@ -5,7 +5,7 @@ use tokio::sync::watch;
 use vkdg_connections::{AuthKind, ConnectionConfig, ProviderKind};
 use vkdg_core::net::{parse_ip_list, IpRules};
 use vkdg_core::{CapabilitySet, ConnectionId};
-use vkdg_routing::{RouteConfig, RouteId, StrategyKind};
+use vkdg_routing::{RouteConfig, RouteId, StrategyKind, Tier};
 
 use crate::error::ConfigError;
 use crate::schema::{GatewayConfig, LimitsDef, ObserveDef};
@@ -284,6 +284,22 @@ fn build_routes(
                 route: def.id.clone(),
             })?;
 
+        // A connection tagged for both tiers has no place in `subscription_first`: the
+        // router would quietly read it as the paid tier, so say so at load time.
+        if matches!(strategy, StrategyKind::SubscriptionFirst) {
+            for target in &def.targets {
+                let contradictory = connections
+                    .iter()
+                    .any(|c| c.id.0 == *target && Tier::conflicting_tags(&c.tags));
+                if contradictory {
+                    return Err(ConfigError::Validation(format!(
+                        "route '{}': connection '{target}' is tagged both `subscription` and `api`; keep one",
+                        def.id
+                    )));
+                }
+            }
+        }
+
         out.push(RouteConfig {
             id: RouteId(def.id.clone()),
             match_models: def.match_models.clone(),
@@ -306,6 +322,7 @@ fn parse_strategy(s: &str) -> Option<StrategyKind> {
         "lowest_latency" => Some(StrategyKind::LowestLatency),
         "power_of_two_choices" => Some(StrategyKind::PowerOfTwoChoices),
         "fallback_chain" => Some(StrategyKind::FallbackChain),
+        "subscription_first" => Some(StrategyKind::SubscriptionFirst),
         _ => None,
     }
 }
@@ -422,6 +439,31 @@ mod tests {
         for conn in bad {
             assert!(load(&format!("{CONN}{conn}")).is_err(), "accepted:\n{conn}");
         }
+    }
+
+    // Plausible wrong impl: the strategy name parses only in the admin path (or not at
+    // all), or a connection tagged for both tiers loads and is silently spent last.
+    #[test]
+    fn subscription_first_builds_and_refuses_contradictory_tier_tags() {
+        let yaml = |tags: &str| {
+            format!(
+                "listen: 0.0.0.0:8080\nlimits: null\nobserve: null\nconnections:\n  - id: sub\n    provider: claude-code\n    auth: {{ type: account, account: a1 }}\n    models: [\"claude-*\"]\n    tags: {tags}\n  - id: key\n    provider: anthropic\n    auth: {{ type: api_key, env_var: K }}\n    models: [\"claude-*\"]\nroutes:\n  - id: claude\n    match_models: [\"claude-*\"]\n    strategy: subscription_first\n    targets: [key, sub]\n"
+            )
+        };
+        let snap = load(&yaml("[subscription]")).unwrap();
+        assert!(matches!(
+            snap.routes[0].strategy,
+            StrategyKind::SubscriptionFirst
+        ));
+
+        let refused = load(&yaml("[subscription, api]")).unwrap_err().to_string();
+        assert!(
+            refused.contains("claude") && refused.contains("sub"),
+            "names the route and the connection: {refused}"
+        );
+        // The same tags are inert on a route that does not read tiers.
+        let chain = yaml("[subscription, api]").replace("subscription_first", "fallback_chain");
+        assert!(load(&chain).is_ok());
     }
 
     // Refutes: pinning every Kiro connection to one host. The two planes keep

@@ -15,6 +15,10 @@ pub struct ModelPrice {
     pub pattern: Cow<'static, str>,
     pub input_per_mtok: u64,
     pub output_per_mtok: u64,
+    /// Prompt-cache read price, for a model whose provider does not bill reads
+    /// at the standard 0.1x of `input_per_mtok` (Claude Opus 5.5 reads at
+    /// 0.05x). `None` = the standard 0.1x.
+    pub cache_read_per_mtok: Option<u64>,
 }
 
 /// Tokens a response reported, as the usage meter reads them.
@@ -36,19 +40,44 @@ impl ModelPrice {
             pattern: Cow::Borrowed(pattern),
             input_per_mtok,
             output_per_mtok,
+            cache_read_per_mtok: None,
+        }
+    }
+
+    /// Like [`ModelPrice::new`], for a model whose cache reads bill at their
+    /// own price (microdollars per million tokens) instead of 0.1x its input
+    /// price. A constructor, not a builder: a `const fn` cannot take `self` and
+    /// move the pattern out.
+    pub const fn new_with_cache_read(
+        pattern: &'static str,
+        input_per_mtok: u64,
+        output_per_mtok: u64,
+        cache_read_per_mtok: u64,
+    ) -> Self {
+        Self {
+            pattern: Cow::Borrowed(pattern),
+            input_per_mtok,
+            output_per_mtok,
+            cache_read_per_mtok: Some(cache_read_per_mtok),
         }
     }
 
     /// Cost of a response in microdollars, rounded up so a tiny request is
-    /// never free. Cache reads bill at 0.1x and cache writes at 1.25x the
-    /// input price (Anthropic's rates). Providers that do not report cache
-    /// tokens separately are billed at the full input price: an upper bound.
+    /// never free. Cache reads bill at the model's own read price, else 0.1x
+    /// the input price, and cache writes at 1.25x (Anthropic's 5-minute rate;
+    /// the usage meter does not tell 1-hour writes apart). Providers that do
+    /// not report cache tokens separately are billed at the full input price:
+    /// an upper bound.
     pub fn cost_microdollars(&self, t: BilledTokens) -> u64 {
         let input = u128::from(self.input_per_mtok);
         let fresh = t.input.saturating_sub(t.cache_read + t.cache_write);
         // Scaled by 20 so 0.1x (2/20) and 1.25x (25/20) stay integers.
+        let reads = match self.cache_read_per_mtok {
+            Some(per_mtok) => u128::from(t.cache_read) * u128::from(per_mtok) * 20,
+            None => u128::from(t.cache_read) * input * 2,
+        };
         let scaled = u128::from(fresh) * input * 20
-            + u128::from(t.cache_read) * input * 2
+            + reads
             + u128::from(t.cache_write) * input * 25
             + u128::from(t.output) * u128::from(self.output_per_mtok) * 20;
         u64::try_from(scaled.div_ceil(20_000_000)).unwrap_or(u64::MAX)
@@ -121,5 +150,26 @@ mod tests {
         };
         // fresh $3 + read $0.30 + write $3.75.
         assert_eq!(p.cost_microdollars(t), 7_050_000);
+    }
+
+    // Opus 5.5 bills cache reads at 0.05x ($0.20 on a $4 input), not 0.1x.
+    #[test]
+    fn an_explicit_cache_read_price_replaces_the_standard_tenth() {
+        let standard = ModelPrice::new("m", 4_000_000, 20_000_000);
+        let opus = ModelPrice::new_with_cache_read("m", 4_000_000, 20_000_000, 200_000);
+        let reads = BilledTokens {
+            input: 1_000_000,
+            cache_read: 1_000_000,
+            ..BilledTokens::default()
+        };
+        assert_eq!(standard.cost_microdollars(reads), 400_000);
+        assert_eq!(opus.cost_microdollars(reads), 200_000);
+        // With no cache reads the two agree; the override touches nothing else.
+        let plain = tokens(1_000_000, 1_000_000);
+        assert_eq!(opus.cost_microdollars(plain), 24_000_000);
+        assert_eq!(
+            opus.cost_microdollars(plain),
+            standard.cost_microdollars(plain)
+        );
     }
 }

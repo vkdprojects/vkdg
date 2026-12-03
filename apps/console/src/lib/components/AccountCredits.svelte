@@ -5,11 +5,14 @@
   import Meter from './Meter.svelte';
   import Badge from './Badge.svelte';
   import UsageWindows from './UsageWindows.svelte';
+  import LocalUsage from './LocalUsage.svelte';
 
   /**
    * Renders an account's plan credits honestly: a real meter when the
    * upstream reported usage/limit, an explicit "unavailable" state when it
    * didn't, and nothing at all when the provider has no credits concept.
+   * An API-key account also gets what this gateway itself counted for it
+   * (LocalUsage), under the provider's own figures and never in their place.
    * Shared by the provider detail, overview and accounts pages so the three
    * screens agree on what "credits" means.
    */
@@ -77,8 +80,11 @@
       <Badge status="unknown" label={m.plan_limits_unavailable()} />
     {/if}
   </div>
-{:else if variant === 'compact'}
+{:else if variant === 'compact' && !account.local_usage}
   <span class="no-credits">—</span>
+{/if}
+{#if account.local_usage}
+  <LocalUsage {account} {variant} />
 {/if}
 
 <style>

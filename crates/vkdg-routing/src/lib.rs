@@ -8,6 +8,7 @@ pub mod router;
 pub mod scored;
 pub mod scorer;
 pub mod strategy;
+pub mod subscription_first;
 pub mod types;
 
 pub use router::Router;
@@ -17,9 +18,10 @@ pub use strategy::{
     FallbackChainStrategy, LowestLatencyStrategy, PowerOfTwoChoicesStrategy, RoundRobinStrategy,
     Strategy,
 };
+pub use subscription_first::SubscriptionFirstStrategy;
 pub use types::{
     ChainStep, ConnectionWeight, EligibilityFilter, InjectMode, PluginHooks, RouteConfig, RouteId,
-    RouteResult, RoutingHints, StrategyKind,
+    RouteResult, RoutingHints, StrategyKind, Tier,
 };
 
 #[cfg(test)]

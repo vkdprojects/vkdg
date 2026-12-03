@@ -57,3 +57,21 @@ export function formatRelativeFrom(iso: string, fallback: string, now = Date.now
   if (Math.abs(hours) < 24) return formatRelativeTime(hours, 'hour');
   return formatRelativeTime(Math.round(hours / 24), 'day');
 }
+
+/** Short count for a dense cell ("1.2M", "340K"); keep the exact figure in a title. */
+export function formatCompact(value: number): string {
+  return new Intl.NumberFormat(getLocale(), { notation: 'compact', maximumFractionDigits: 1 }).format(value);
+}
+
+/**
+ * US dollars from microdollars. A sub-cent amount keeps four decimals so a
+ * cheap request reads as its real size, not "$0.00".
+ */
+export function formatUsd(microdollars: number): string {
+  const dollars = microdollars / 1_000_000;
+  return new Intl.NumberFormat(getLocale(), {
+    style: 'currency',
+    currency: 'USD',
+    maximumFractionDigits: dollars > 0 && dollars < 0.01 ? 4 : 2,
+  }).format(dollars);
+}

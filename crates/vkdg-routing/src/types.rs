@@ -24,6 +24,59 @@ pub struct PluginHooks {
     pub auth: Vec<String>,
 }
 
+// ── Tiers ─────────────────────────────────────────────────────────────────────
+
+/// Which pool of capacity a connection draws on. `SubscriptionFirst` spends the
+/// lowest tier first, so declaration order is priority order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier {
+    /// A flat-rate account (an OAuth login with a usage window): spent first.
+    Subscription,
+    /// A metered API key: the paid fallback, spent only when no subscription can serve.
+    Api,
+}
+
+impl Tier {
+    /// The connection tag that pins a connection to this tier whatever its credentials say.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Tier::Subscription => "subscription",
+            Tier::Api => "api",
+        }
+    }
+
+    /// The tier of a connection from its `tags` and from whether it signs in with a
+    /// subscription login (`subscription_login`: a persisted account on a provider
+    /// that has an OAuth login).
+    ///
+    /// An explicit tag wins. Without one only a subscription login is a subscription;
+    /// every other credential (API key, `OAuth2` client credentials, an API key kept as
+    /// an account) is metered. Both tags at once is ambiguous and resolves to the tier
+    /// that is spent last, so a mistake never spends the paid API first.
+    pub fn derive(tags: &[String], subscription_login: bool) -> Self {
+        match (
+            Self::Subscription.is_tagged(tags),
+            Self::Api.is_tagged(tags),
+        ) {
+            (_, true) => Tier::Api,
+            (true, false) => Tier::Subscription,
+            (false, false) if subscription_login => Tier::Subscription,
+            (false, false) => Tier::Api,
+        }
+    }
+
+    /// True when `tags` carry both tier tags: the connection cannot be in two tiers.
+    pub fn conflicting_tags(tags: &[String]) -> bool {
+        Self::Subscription.is_tagged(tags) && Self::Api.is_tagged(tags)
+    }
+
+    fn is_tagged(self, tags: &[String]) -> bool {
+        tags.iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(self.tag()))
+    }
+}
+
 // ── Strategy kind ─────────────────────────────────────────────────────────────
 
 /// How the previous step's response is injected into the next step's messages.
@@ -59,6 +112,11 @@ pub enum StrategyKind {
     LowestLatency,
     PowerOfTwoChoices,
     FallbackChain,
+    /// Subscription accounts first, API keys last (see [`Tier`]). Within the winning
+    /// tier a session stays on its connection while that is eligible, and a new
+    /// session goes to the connection with the fewest sessions pinned to it. Unlike
+    /// `FallbackChain`, the order of `targets` does not matter.
+    SubscriptionFirst,
     /// Multi-factor scored strategy.
     /// `mode_pack`: "ship-fast" | "cost-saver" | "quality-first" | "offline-friendly" | "balanced"
     Scored {
@@ -116,6 +174,13 @@ pub struct RoutingHints {
     pub latency_p50_ms: HashMap<ConnectionId, u32>,
     /// Requests currently in flight per connection. Absent = 0.
     pub in_flight: HashMap<ConnectionId, u32>,
+    /// Tier of each connection, for `SubscriptionFirst`. Absent = `Tier::Api`, so a
+    /// connection nobody classified is spent last.
+    pub tier: HashMap<ConnectionId, Tier>,
+    /// The connection the requesting session is pinned to, if it has a live pin.
+    pub session_pin: Option<ConnectionId>,
+    /// Live sessions pinned to each connection. Absent = 0.
+    pub session_load: HashMap<ConnectionId, u32>,
     /// Request-level mode pack override (from X-VKDG-Mode header or combo)
     pub mode_pack: Option<String>,
 }
@@ -127,7 +192,8 @@ pub struct RouteResult {
     pub connection_id: ConnectionId,
     pub route_id: RouteId,
     /// Whether a healthy session pin may override this decision. Ordered
-    /// fallback always prefers the first eligible target, even after recovery.
+    /// fallback always prefers the first eligible target, even after recovery;
+    /// `subscription_first` weighs the pin itself, so it never needs the override.
     pub session_affinity: bool,
     pub excluded: Vec<ExcludedCandidate>,
     /// Non-empty only for Fusion routes. Contains all targets to dispatch in parallel.

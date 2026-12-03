@@ -168,6 +168,12 @@ impl ConnectionState {
 /// subscription window that resets in hours; anything larger is treated as noise.
 pub const MAX_RETRY_AFTER_COOLDOWN_SECS: i64 = 6 * 60 * 60;
 
+/// Furthest-away reset date a "budget spent" refusal can state and still be
+/// believed: 400 days. A provider's budget period is a month; a date beyond a
+/// year is noise (a sentinel, a wrong clock), and holding a connection out for
+/// it would park the account until somebody notices.
+pub const MAX_BUDGET_RESET_SECS: i64 = 400 * 24 * 60 * 60;
+
 /// `name` with every `.` replaced by `-`, borrowed when it has no dot.
 ///
 /// Providers spell the same model with dots or dashes between version digits
@@ -258,10 +264,10 @@ impl Connection {
     /// connection for days. A subscription limit that resets in hours is thereby
     /// not re-probed every five minutes.
     ///
-    /// A 402 means the account is out of credits. Credits do not come back
-    /// within minutes, so it holds the connection for the full
-    /// [`MAX_RETRY_AFTER_COOLDOWN_SECS`] whatever `retry_after` says: a shorter
-    /// backoff would only spend a request re-probing a dead account.
+    /// A 402 means the account's budget or credits are spent. Its reported
+    /// `retry_after` is a budget reset and is honored beyond the subscription
+    /// window cap. Without a usable reset it holds for 6 hours. An operator
+    /// can clear the cooldown after raising the upstream limit.
     ///
     /// Returns the new `cooldown_until` timestamp.
     pub fn record_upstream_error(
@@ -269,19 +275,18 @@ impl Connection {
         status_code: u16,
         retry_after: Option<u32>,
     ) -> DateTime<Utc> {
-        let failure_count = match &self.state {
-            ConnectionState::Cooldown { failure_count, .. } => *failure_count + 1,
-            _ => 1,
-        };
+        if status_code == 402 {
+            let reset =
+                retry_after.map(|secs| Utc::now() + chrono::Duration::seconds(i64::from(secs)));
+            return self.record_budget_exhausted(reset);
+        }
+        let failure_count = self.next_failure_count();
         // 2^(n-1) seconds, capped at 300 s.
         let base_secs = i64::from((2u32.pow(failure_count.saturating_sub(1).min(8))).min(300));
         let jitter = i64::from(failure_count % 5);
         let backoff_secs = base_secs + jitter;
-        let requested_secs = if status_code == 402 {
-            MAX_RETRY_AFTER_COOLDOWN_SECS
-        } else {
-            retry_after.map_or(0, |s| i64::from(s).min(MAX_RETRY_AFTER_COOLDOWN_SECS))
-        };
+        let requested_secs =
+            retry_after.map_or(0, |s| i64::from(s).min(MAX_RETRY_AFTER_COOLDOWN_SECS));
         let cooldown_secs = backoff_secs.max(requested_secs);
         let until = chrono::Utc::now() + chrono::Duration::seconds(cooldown_secs);
         self.state = ConnectionState::Cooldown {
@@ -297,6 +302,45 @@ impl Connection {
             "connection entering cooldown"
         );
         until
+    }
+
+    /// Record that the upstream refused because this account's budget or credits
+    /// are spent, and move to `Cooldown`.
+    ///
+    /// A spent budget does not come back with a backoff, so the connection stays
+    /// out until `reset`, the moment the upstream said access returns, even when
+    /// that is a month away; an operator who raises the limit sooner clears the
+    /// cooldown with the console's reset. Without a usable `reset` (absent,
+    /// already past, or beyond [`MAX_BUDGET_RESET_SECS`]) it holds for
+    /// [`MAX_RETRY_AFTER_COOLDOWN_SECS`], exactly like a 402.
+    ///
+    /// Returns the new `cooldown_until` timestamp.
+    pub fn record_budget_exhausted(&mut self, reset: Option<DateTime<Utc>>) -> DateTime<Utc> {
+        let failure_count = self.next_failure_count();
+        let now = chrono::Utc::now();
+        let until = reset
+            .filter(|at| *at > now && (*at - now).num_seconds() <= MAX_BUDGET_RESET_SECS)
+            .unwrap_or_else(|| now + chrono::Duration::seconds(MAX_RETRY_AFTER_COOLDOWN_SECS));
+        self.state = ConnectionState::Cooldown {
+            until,
+            failure_count,
+        };
+        tracing::info!(
+            connection_id = %self.config.id.0,
+            failure_count,
+            reset = ?reset,
+            until = %until,
+            "connection entering cooldown: budget spent"
+        );
+        until
+    }
+
+    /// Consecutive failures including the one being recorded.
+    fn next_failure_count(&self) -> u32 {
+        match &self.state {
+            ConnectionState::Cooldown { failure_count, .. } => *failure_count + 1,
+            _ => 1,
+        }
     }
 
     /// Check whether the cooldown window has elapsed and, if so, transition
@@ -400,6 +444,43 @@ mod tests {
         let now = chrono::Utc::now();
         let until = conn.record_upstream_error(429, None);
         assert!(until > now, "cooldown deadline must be in the future");
+    }
+
+    // Plausible wrong impl: a spent budget is cooled like a rate limit (backoff, or a
+    // retry-after capped at 6 h), so a budget that resets in a month is re-probed every
+    // few hours until then; or the stated reset is clamped to some shorter hold.
+    #[test]
+    fn budget_exhaustion_holds_the_connection_until_the_stated_reset() {
+        let mut conn = make_connection();
+        let reset = chrono::Utc::now() + chrono::Duration::days(29);
+        assert_eq!(conn.record_budget_exhausted(Some(reset)), reset);
+        assert!(!conn.state.is_healthy());
+        // A second refusal while it is still out counts, and keeps the reset.
+        assert_eq!(conn.record_budget_exhausted(Some(reset)), reset);
+        assert!(matches!(
+            conn.state,
+            ConnectionState::Cooldown { failure_count: 2, until } if until == reset
+        ));
+    }
+
+    // Plausible wrong impl: believing any date. A missing, past or absurd reset must
+    // fall back to the legacy 6 h hold: never no cooldown (a probe on every request),
+    // never years.
+    #[test]
+    fn an_unusable_reset_falls_back_to_the_six_hour_hold() {
+        let now = chrono::Utc::now();
+        for reset in [
+            None,
+            Some(now - chrono::Duration::days(1)),
+            Some(now + chrono::Duration::days(401)),
+        ] {
+            let mut conn = make_connection();
+            let held = conn.record_budget_exhausted(reset) - now;
+            assert!(
+                (held.num_seconds() - MAX_RETRY_AFTER_COOLDOWN_SECS).abs() <= 5,
+                "reset {reset:?} must hold about 6 h, held {held}"
+            );
+        }
     }
 
     // Plausible wrong impl: ConnectionCatalog.eligible() returns a connection
@@ -653,21 +734,19 @@ mod tests {
         assert!(secs_until(until, before) <= 5);
     }
 
-    // Plausible wrong impl: 402 (out of credits) treated like a transient 429, so a
-    // Kiro account with no credits left rejoins routing after seconds and every
-    // retry spends a request (and a failover hop) on a dead account.
+    // Refutes re-probing an unreset budget, or shortening a monthly reset
+    // to the rate-limit cap.
     #[test]
-    fn out_of_credits_holds_the_connection_for_the_maximum() {
-        for retry_after in [None, Some(30)] {
+    fn out_of_credits_honors_reported_resets_and_defaults_to_six_hours() {
+        for retry_after in [None, Some(30), Some(29 * 86400)] {
             let mut conn = make_connection();
             let before = chrono::Utc::now();
             let until = conn.record_upstream_error(402, retry_after);
             let after = chrono::Utc::now();
-            assert!(
-                secs_until(until, before) >= 21_600,
-                "402 with retry_after={retry_after:?} must cool for the full 6 h"
-            );
-            assert!(until <= after + chrono::Duration::seconds(21_600));
+            let expected = retry_after.map_or(21_600, i64::from);
+            assert!(until >= before + chrono::Duration::seconds(expected));
+            assert!(until <= after + chrono::Duration::seconds(expected));
+            assert!(!conn.state.is_healthy());
         }
     }
 

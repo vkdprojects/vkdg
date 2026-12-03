@@ -13,6 +13,10 @@
       desc: 'Tries targets left to right. If the first target fails (error or circuit open), the next is tried. Continues until one succeeds or all are exhausted. Best for primary/backup setups.',
     },
     {
+      id: 'subscription_first',
+      desc: m.route_strategy_subscription_first_hint(),
+    },
+    {
       id: 'scored',
       desc: "Ranks targets by a composite score derived from latency, error rate, and cost. The highest-scoring target wins each request. Score weights are controlled by the combo's mode_pack field — e.g. low_latency, low_cost, or balanced.",
     },

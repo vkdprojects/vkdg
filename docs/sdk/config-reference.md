@@ -114,7 +114,7 @@ auth:
 
 ### account
 
-A saved provider account created by `vkdg login <provider>` (device code, PKCE or token import). The provider plugin refreshes the token 5 minutes before it expires, and the refreshed tokens are written back to the account store.
+A saved provider account created in the console or by `vkdg login <provider>`. Accounts can hold an API key or OAuth credentials. Only OAuth accounts refresh expiring tokens; API-key accounts keep the key until it is replaced.
 
 ```yaml
 connections:
@@ -131,7 +131,7 @@ connections:
 | `type` | `"account"` | Selects this variant |
 | `account` | string | Account id printed by `vkdg login` / `vkdg accounts list` |
 
-`provider` must be a plugin id that implements OAuth (not `custom:<url>`). A blank `account` is rejected at config load. Accounts live in `$VKDG_ACCOUNTS_DB`, falling back to `~/.config/vkdg/accounts.db`. The file is created with mode `0600` inside a `0700` directory. Tokens never appear in logs, `Debug` output, `DecisionRecord`, or admin responses.
+`provider` must be a registered provider plugin, not `custom:<url>`. API-only providers such as `anthropic` support saved API-key accounts without an OAuth login. A blank `account` is rejected at config load. Accounts live in `$VKDG_ACCOUNTS_DB`, falling back to `~/.config/vkdg/accounts.db`. The file is created with mode `0600` inside a `0700` directory. Tokens never appear in logs, `Debug` output, `DecisionRecord`, or admin responses.
 
 ---
 
@@ -168,19 +168,38 @@ Routes are evaluated in declaration order; the first matching route wins.
 | `round_robin` | Cycles through eligible targets using an atomic counter |
 | `weighted` | Selects targets proportionally to their `weight` field |
 | `fallback_chain` | Tries targets in declaration order; moves to next on failure |
+| `subscription_first` | Balances new sessions across eligible subscription accounts, keeps healthy session assignments, and uses API connections only when no subscription can serve the request |
 | `lowest_latency` | Selects the target with the lowest observed p50 latency |
 | `power_of_two_choices` | Samples two eligible targets at random, routes to the one with fewer requests in flight (latency is ignored) |
 | `last_known_good` | Prefers the last target that returned a successful response |
 
 A target is skipped if it is over its `max_concurrent` limit, its circuit is open, or it does not support the required capability set.
 
+### Subscription-first routing
+
+Use `strategy: subscription_first` to share subscription accounts before spending on API calls. Include every subscription and API connection in `targets`. A new session goes to the subscription with the fewest live session assignments, then the fewest in-flight requests. Ties rotate. An existing session stays on its eligible subscription; a session using the API returns to the subscription tier when one becomes available.
+
+The gateway derives each target's tier from its authentication and provider. An explicit connection tag, `subscription` or `api`, overrides that classification. API-key imports belong to the API tier. Accounts added through the console join overlapping routes automatically; a subscription added to an ordered `fallback_chain` is inserted before its API fallback.
+
+Separate sessions do not imply separate quotas. If only 1 subscription is eligible, sessions share it. Two keys from the same Anthropic workspace can share the same budget. Source IP assignments do not raise account or workspace limits.
+
+An Anthropic workspace-budget rejection is an account-capacity failure, not an invalid prompt. Before response commitment, the gateway can try another eligible target and cool the exhausted connection until its reported reset. Other HTTP 400 errors remain client errors. Use the connection's reset action after raising an upstream budget if it should be tried before that reset.
+
 ### Conversation affinity
 
-The strategy picks a connection for the first request of a conversation only. Later requests of the same conversation stay on that connection, so the provider's per-account prompt cache keeps hitting. This applies to every strategy and needs no configuration.
+Most strategies pick a connection for the first request of a conversation only. Later requests stay on that eligible connection so the provider's per-account prompt cache keeps hitting. `fallback_chain` instead preserves target order on every request. `subscription_first` preserves affinity within the first eligible tier, never keeping an API pin ahead of an available subscription.
 
 - A conversation is identified by the client's session id (`x-claude-code-session-id` or `x-session-id`) when present. Otherwise by a SHA-256 hash of the tenant, the client, the system prompt and the first user message. Requests with neither are routed per request.
 - The pin lasts 3600 s after the last turn (fixed) and is set after streaming and non-streaming responses alike.
 - A pin is ignored, and the strategy picks again, when its connection is in cooldown, at capacity, unhealthy, does not serve the model, or already returned a 429 for this request.
+
+### API usage and cost in the console
+
+API-account cards and connection health show usage recorded by this gateway separately from provider-reported credits. Token counts come from upstream responses. USD costs are list-price estimates; a model without a known price is shown as unpriced, not free. Historical data is limited to records still available when accounting is enabled.
+
+Totals survive request-history pruning and gateway restarts. The console separates the current UTC month from usage since the earliest retained request included in the initial backfill. Requests using `no_log` keys, response-cache hits, fusion, and prompt-chain calls are excluded from these account totals. Estimates do not include batch discounts, fast-mode or data-residency premiums, tool charges, or the extra cost of 1-hour cache writes.
+
+These figures are not the Anthropic workspace's balance, monthly budget, or total bill. Usage outside VKDG is not included. Anthropic's [Usage and Cost Analytics API](https://platform.claude.com/docs/en/manage-claude/usage-cost-analytics-api) requires an Admin credential; an ordinary inference key does not grant access to those organization reports.
 
 ---
 

@@ -7,6 +7,13 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Subscription-first routing:** new sessions spread across eligible subscription accounts and
+  stay on their account while it remains eligible. API connections are fallbacks, including when
+  a session was previously using the API and a subscription recovers. `fallback_chain` keeps its
+  ordered behavior. Newly connected subscriptions enter an ordered route before its API fallback.
+- **API-account usage and cost:** account cards and connection health show gateway-recorded token
+  usage and estimated USD cost separately from provider credits. Missing model prices are explicit;
+  local estimates are not a workspace balance or an organization-wide bill.
 - **Per-account egress address:** an account can leave from its own local source address, so
   several accounts on one host reach the upstream from different IPs. Assign it with
   `PUT /admin/v1/accounts/{id}/outbound-ip` (`{"outbound_ip": "172.30.0.2"}`; `DELETE` clears it)
@@ -69,6 +76,9 @@ Versioning: [Semantic Versioning](https://semver.org/).
   from the source address assigned to the account.
 
 ### Fixed
+- **Anthropic workspace-budget failures:** recognized budget-exhaustion responses no longer stop
+  routing as generic HTTP 400 prompt errors. They can fall back before a response starts and hold
+  the exhausted connection until the reported reset. Unrelated HTTP 400 responses are unchanged.
 - **Connection test sent a retired model:** the test named the pattern `claude-*` and the Anthropic
   adapter turned it into a built-in `claude-3-5-sonnet-20241022`, which Anthropic has retired, so
   the Test button answered 404. A connection that lists only patterns is now tested with a model its

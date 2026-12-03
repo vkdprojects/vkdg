@@ -12,3 +12,4 @@ pub mod routes;
 pub mod session;
 pub mod stats;
 pub mod system;
+pub mod usage;

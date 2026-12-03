@@ -69,6 +69,8 @@ pub struct RouteDef {
     pub id: String,
     pub match_models: Vec<String>,
     /// `"round_robin"` | `"fallback_chain"` | `"lowest_latency"` | `"power_of_two_choices"`
+    /// | `"subscription_first"` (subscription accounts first, API keys last; tier comes
+    /// from the connection's `subscription` / `api` tag, else from its credentials).
     pub strategy: String,
     /// Connection ids.
     pub targets: Vec<String>,

@@ -12,6 +12,7 @@ pub mod provider;
 pub mod server;
 pub mod sse;
 pub mod upstream;
+mod upstream_budget;
 
 // Re-exports for stable public API
 pub use admission::AdmissionGuard;

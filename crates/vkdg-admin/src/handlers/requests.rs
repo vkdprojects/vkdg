@@ -1,3 +1,4 @@
+use super::usage;
 use crate::{
     error::{AdminError, AdminErrorResponse},
     handlers::session::get_session,
@@ -109,7 +110,7 @@ impl RequestLog {
         Self::init(conn, retain).map(Arc::new)
     }
 
-    fn init(conn: rusqlite::Connection, retain: usize) -> Result<Self, String> {
+    fn init(mut conn: rusqlite::Connection, retain: usize) -> Result<Self, String> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA busy_timeout = 2000;
@@ -123,12 +124,17 @@ impl RequestLog {
              CREATE INDEX IF NOT EXISTS requests_status ON requests (status, seq);",
         )
         .map_err(|e| format!("request log init: {e}"))?;
+        // Per-connection usage totals live beside the history but outlive its pruning.
+        usage::init(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             retain: retain.max(1),
         })
     }
 
+    /// Write (or rewrite) a row. A request id written again keeps its place
+    /// and its `usage_settled` marker: replacing the row would clear the
+    /// marker and let the usage totals count the request a second time.
     pub fn push(&self, r: &RequestRecord) {
         let Ok(json) = serde_json::to_string(r) else {
             return;
@@ -136,8 +142,12 @@ impl RequestLog {
         let conn = self.conn.lock();
         let written = conn
             .execute(
-                "INSERT OR REPLACE INTO requests (request_id, status, started_at, record)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO requests (request_id, status, started_at, record)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (request_id) DO UPDATE SET
+                     status = excluded.status,
+                     started_at = excluded.started_at,
+                     record = excluded.record",
                 rusqlite::params![r.request_id, r.status, r.started_at_ms, json],
             )
             .and_then(|_| {
@@ -160,6 +170,11 @@ impl RequestLog {
     /// errors, `failed` when an error frame arrived or the stream was truncated
     /// before a terminal event, and `cancelled` when the client disconnected
     /// before a completed response.
+    ///
+    /// The first `finish` of a row whose status is final also adds it to the
+    /// per-connection usage totals (see [`usage`]). A row settled that way is
+    /// final: a later `finish` changes neither it nor the totals, so the two
+    /// cannot drift apart.
     pub fn finish(
         &self,
         id: &str,
@@ -169,14 +184,17 @@ impl RequestLog {
         stop_reason: Option<String>,
         context_usage_pct: Option<f64>,
     ) {
-        let conn = self.conn.lock();
-        let Ok(json) = conn.query_row(
-            "SELECT record FROM requests WHERE request_id = ?1",
+        let mut conn = self.conn.lock();
+        let Ok((json, settled)) = conn.query_row(
+            "SELECT record, usage_settled FROM requests WHERE request_id = ?1",
             [id],
-            |r| r.get::<_, String>(0),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? != 0)),
         ) else {
             return;
         };
+        if settled {
+            return;
+        }
         let Ok(mut r) = serde_json::from_str::<RequestRecord>(&json) else {
             return;
         };
@@ -211,6 +229,17 @@ impl RequestLog {
             rusqlite::params![id, r.status, json],
         ) {
             eprintln!("request log update failed: {e}");
+            return;
+        }
+        if r.status != STATUS_PENDING {
+            // A failure leaves the row unsettled; the next start counts it.
+            let counted = conn.transaction().and_then(|tx| {
+                usage::settle_once(&tx, &r)?;
+                tx.commit()
+            });
+            if let Err(e) = counted {
+                eprintln!("usage totals update failed: {e}");
+            }
         }
     }
 
@@ -249,6 +278,15 @@ impl RequestLog {
             )
             .ok()?;
         serde_json::from_str(&json).ok()
+    }
+
+    /// What this gateway has counted for the connections that make up one
+    /// account (see [`usage`]); `None` when the totals could not be read.
+    pub fn local_usage(&self, connection_ids: &[&str], now_ms: i64) -> Option<usage::LocalUsage> {
+        let conn = self.conn.lock();
+        usage::local_usage(&conn, connection_ids, now_ms)
+            .map_err(|e| eprintln!("usage totals read failed: {e}"))
+            .ok()
     }
 }
 

@@ -19,14 +19,30 @@ const ANTHROPIC_VERSION: &str = "2023-06-01";
 /// Anthropic list prices (USD per million tokens, as microdollars), specific
 /// patterns first. Opus 4 and 4.1 are $15/$75, later Opus 4.x $5/$25. Names
 /// are matched with `.` read as `-`, so `claude-opus-4.5` is `claude-opus-4-5`.
+///
+/// The Claude 5 family is listed by exact id, never by prefix: a model the
+/// price list does not name stays unpriced (unknown, not guessed) until it is
+/// added here. Source: <https://platform.claude.com/docs/en/about-claude/pricing>
+/// (model pricing, and the prompt-caching table for the cache-hit rates).
+/// Haiku 5.5 is left out on purpose: it is priced by prompt length (up to 100k
+/// tokens $0.10/$0.50, above $0.50/$2.50) and `ModelPrice` has no tiers.
+/// Fable and Mythos are not listed either, so they stay unknown too.
 const PRICES: &[ModelPrice] = &[
+    // Cache hits bill at 0.05x of input on Opus 5.5 and Sonnet 5.5 and at the
+    // standard 0.1x on every other model listed here.
+    ModelPrice::new_with_cache_read("claude-opus-5-5", 4_000_000, 20_000_000, 200_000),
+    ModelPrice::new("claude-opus-5", 5_000_000, 25_000_000),
+    ModelPrice::new_with_cache_read("claude-sonnet-5-5", 2_000_000, 10_000_000, 100_000),
+    ModelPrice::new("claude-sonnet-5", 2_000_000, 10_000_000),
     ModelPrice::new("claude-opus-4-1*", 15_000_000, 75_000_000),
     // Dated Opus 4 ids (`claude-opus-4-20250514`), not an "Opus 4.2".
     ModelPrice::new("claude-opus-4-2025*", 15_000_000, 75_000_000),
     ModelPrice::new("claude-opus-4-*", 5_000_000, 25_000_000),
     ModelPrice::new("claude-opus-4*", 15_000_000, 75_000_000),
     ModelPrice::new("claude-3-opus*", 15_000_000, 75_000_000),
-    ModelPrice::new("claude-sonnet-*", 3_000_000, 15_000_000),
+    // Sonnet 4.x only: Sonnet 5 and 5.5 are $2/$10 and listed above, and a
+    // later Sonnet 5.x must not inherit the 4.x $3/$15.
+    ModelPrice::new("claude-sonnet-4*", 3_000_000, 15_000_000),
     ModelPrice::new("claude-3-7-sonnet*", 3_000_000, 15_000_000),
     ModelPrice::new("claude-3-5-sonnet*", 3_000_000, 15_000_000),
     ModelPrice::new("claude-haiku-4*", 1_000_000, 5_000_000),
@@ -316,6 +332,55 @@ mod price_tests {
         assert_eq!(p("claude-haiku-4.5"), Some((1_000, 5_000)));
         assert_eq!(p("claude-3-5-haiku-20241022"), Some((800, 4_000)));
         assert_eq!(p("gpt-4o"), None);
+    }
+
+    // Opus 5.5 had no entry, so every request to it was recorded without a
+    // cost; Sonnet 5 and 5.5 fell through to the $3/$15 Sonnet 4 catch-all.
+    #[test]
+    fn claude_5_models_use_their_documented_prices() {
+        let p = |m: &str| vkdg_core::pricing::price_for(PRICES, m).cloned();
+        let rates = |m: &str| {
+            p(m).map(|p| {
+                (
+                    p.input_per_mtok / 1_000,
+                    p.output_per_mtok / 1_000,
+                    p.cache_read_per_mtok,
+                )
+            })
+        };
+        assert_eq!(
+            rates("claude-opus-5-5"),
+            Some((4_000, 20_000, Some(200_000)))
+        );
+        assert_eq!(p("claude-opus-5.5"), p("claude-opus-5-5"));
+        assert_eq!(rates("claude-opus-5"), Some((5_000, 25_000, None)));
+        assert_eq!(
+            rates("claude-sonnet-5-5"),
+            Some((2_000, 10_000, Some(100_000)))
+        );
+        assert_eq!(rates("claude-sonnet-5"), Some((2_000, 10_000, None)));
+        assert_eq!(rates("claude-sonnet-4-6"), Some((3_000, 15_000, None)));
+        // Not on the price list: unknown, never a neighbour's price. Haiku 5.5
+        // is priced by prompt length, Fable and Mythos are not listed, and a
+        // later 5.x model is not named yet.
+        assert_eq!(p("claude-fable-5-2"), None);
+        assert_eq!(p("claude-haiku-5-5"), None);
+        assert_eq!(p("claude-opus-5-6"), None);
+        assert_eq!(p("claude-sonnet-5-6"), None);
+    }
+
+    // Opus 5.5 reads from the cache at $0.20/M, half of what the standard
+    // 0.1x of its $4 input price would charge.
+    #[test]
+    fn opus_5_5_cache_reads_bill_at_five_percent_of_input() {
+        let price = vkdg_core::pricing::price_for(PRICES, "claude-opus-5-5").unwrap();
+        let tokens = vkdg_core::pricing::BilledTokens {
+            input: 1_000_000,
+            cache_read: 1_000_000,
+            cache_write: 0,
+            output: 0,
+        };
+        assert_eq!(price.cost_microdollars(tokens), 200_000);
     }
 }
 

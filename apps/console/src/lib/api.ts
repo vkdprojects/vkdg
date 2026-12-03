@@ -56,6 +56,12 @@ export interface ConnectionSummary {
   cooldown_until?: string;
   /** The provider account backing this connection; omitted for API-key/OAuth2. */
   account_id?: string;
+  /**
+   * Which tier routing treats this connection as: `subscription` (a login on
+   * an OAuth provider, or tagged `subscription`) or `api` (an API key, or
+   * tagged `api`). `subscription_first` routes use API connections last.
+   */
+  tier?: 'subscription' | 'api';
   /** Set only while cooling down. */
   failure_count?: number;
 }
@@ -169,6 +175,60 @@ export interface Account {
    * weekly limit has no `weekly` entry. Absent when none were reported.
    */
   usage_windows?: UsageWindow[];
+  /** `api_key` for an account registered from an API key; absent for logins. */
+  auth_method?: 'api_key';
+  /**
+   * What this gateway counted for an API-key account from the responses it
+   * served. Not provider billing and not a balance: an inference key cannot
+   * read the provider's credit or spend limits. Absent for other accounts.
+   */
+  local_usage?: LocalUsage;
+}
+
+/** Requests by how they ended. */
+export interface LocalUsageRequests {
+  completed: number;
+  failed: number;
+  cancelled: number;
+}
+
+/** Tokens the responses reported. `input` includes the cached tokens. */
+export interface LocalUsageTokens {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+}
+
+export interface LocalUsageCost {
+  currency: 'USD';
+  /**
+   * List-price estimate over the priced requests only. `null` (never 0) when
+   * none was priced: the cost of the rest is unknown.
+   */
+  estimated_microdollars: number | null;
+  priced_requests: number;
+  /** Reported tokens for a model with no list price: their cost is unknown. */
+  unpriced_requests: number;
+  /** The models behind `unpriced_requests`, most requests first (at most 5). */
+  unpriced_models: string[];
+}
+
+export interface LocalUsagePeriod {
+  requests: LocalUsageRequests;
+  tokens: LocalUsageTokens;
+  cost: LocalUsageCost;
+}
+
+export interface LocalUsage {
+  /** Counted from this gateway's own responses, not read from the provider. */
+  source: 'gateway_requests';
+  /** UTC ms the earliest counted request began; `null` while none was counted. */
+  since_ms: number | null;
+  /** UTC ms of the start of the calendar month `month` covers. */
+  month_start_ms: number;
+  all_time: LocalUsagePeriod;
+  month: LocalUsagePeriod;
 }
 
 export type OAuthFlow = 'authorization_code_pkce' | 'device_code' | 'import_token';
@@ -227,10 +287,22 @@ export type LoginPoll =
   | { status: 'failed'; message: string }
   | ({ status: 'done'; account: Account } & ConnectionOutcome);
 
+/**
+ * Strategy names a route reports. `subscription_first` balances subscription
+ * accounts per session and uses API keys last.
+ */
+export type RouteStrategy =
+  | 'round_robin'
+  | 'lowest_latency'
+  | 'power_of_two_choices'
+  | 'fallback_chain'
+  | 'subscription_first';
+
 export interface RouteSummary {
   id: string;
   match_models: string[];
-  strategy: string;
+  /** A `RouteStrategy`, or another name a newer gateway reports. */
+  strategy: RouteStrategy | (string & {});
   targets: string[];
 }
 

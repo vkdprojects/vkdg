@@ -12,6 +12,7 @@ pub mod egress;
 pub mod latency;
 pub mod quota;
 pub mod session;
+pub mod spend;
 
 pub use accounts::{Account, AccountStore, Credential, TokenPair};
 pub use catalog::ConnectionCatalog;
@@ -24,3 +25,4 @@ pub use egress::{error_chain, outbound_ip, parse_outbound_ip, SourceClients, OUT
 pub use latency::{EwmaLatency, LatencyTracker};
 pub use quota::{QuotaTracker, QuotaWindow};
 pub use session::{SessionPin, SessionRegistry};
+pub use spend::{SpendLimit, SpendStatus, SpendTracker, SPEND_CAP};

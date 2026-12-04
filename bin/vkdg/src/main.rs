@@ -539,6 +539,17 @@ async fn serve(
     );
     pipeline.hooks = Arc::clone(&hooks);
     efficiency.bind_routing(Arc::clone(&pipeline.router), Arc::clone(&pipeline.catalog));
+    // A restart must not hand a capped connection a fresh allowance: count what the
+    // request history says each connection has spent, before anything is served.
+    let refilled = vkdg_http::spend::warm_from_history(pipeline.catalog.spend(), &request_log);
+    if refilled.counted > 0 {
+        tracing::info!(
+            rows = refilled.rows,
+            spends = refilled.counted,
+            oldest_ms = ?refilled.oldest_ms,
+            "spend window refilled from the request history; spend older than that is not counted"
+        );
+    }
     spawn_session_purge(&pipeline);
     spawn_config_applier(
         config_rx.clone(),
@@ -830,6 +841,10 @@ fn build_pipeline_from_snapshot(
     ));
     let router = Arc::new(VkdgRouter::new(snap.routes.as_ref().clone()));
     let catalog = Arc::new(ConnectionCatalog::new(snap.connections.as_ref().clone()));
+    // Caps are checked here; applied on every reload next to the connections they belong to.
+    catalog
+        .spend()
+        .set_limits(snap.spend_limits.as_ref().clone());
     PipelineState {
         admission,
         router,
@@ -878,6 +893,7 @@ fn env_snapshot(max_concurrent: usize) -> Result<ConfigSnapshot> {
             max_concurrent: u32::try_from(max_concurrent).ok(),
             weight: Some(1),
             tags: vec![],
+            spend_limit: None,
         }],
         routes: vec![RouteDef {
             id: "default".into(),
@@ -1256,6 +1272,10 @@ impl LiveConfig {
         // Holds the efficiency control lock until `commit`, so a console save
         // cannot land between building the policy and installing it.
         let efficiency = self.efficiency.begin_reload(snap).await?;
+        // Before the catalog: a connection added with a cap must never be routable uncapped.
+        self.catalog
+            .spend()
+            .set_limits(snap.spend_limits.as_ref().clone());
         self.catalog.apply(snap.connections.as_ref().clone()).await;
         self.router.replace_routes(snap.routes.as_ref().clone());
         if let Some(policy) = &self.ip_policy {
@@ -2410,6 +2430,7 @@ mod tests {
             max_concurrent: None,
             weight: None,
             tags: vec![],
+            spend_limit: None,
         }
     }
 
@@ -2674,5 +2695,84 @@ mod tests {
             (after.revision, &after.config),
             (before.revision + 1, &dedup)
         );
+    }
+
+    /// A config file with connection `file-c`, capped at `usd` dollars a day when given.
+    fn capped_file(usd: Option<u32>) -> ConfigSnapshot {
+        let cap = usd.map_or_else(String::new, |usd| {
+            format!("    spend_limit: {{ usd: {usd} }}\n")
+        });
+        loads(&format!(
+            "listen: 0.0.0.0:8080\nconnections:\n  - id: file-c\n    provider: anthropic\n    auth: {{ type: api_key, env_var: K }}\n    models: [\"claude-*\"]\n{cap}routes: []\n"
+        ))
+        .unwrap()
+    }
+
+    // Refutes: caps read only at startup (an edit of the config file would wait for a restart),
+    // a reload that resets what was spent (every edit hands out a fresh allowance), and a
+    // reload refused for its efficiency policy that changed the caps anyway.
+    #[tokio::test]
+    async fn reload_applies_caps_keeps_spend_and_a_refused_reload_changes_nothing() {
+        use vkdg_core::efficiency::{EfficiencyConfig, ResponseCacheConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let unopenable = EfficiencyConfig {
+            response_cache: ResponseCacheConfig {
+                enabled: true,
+                path: Some(blocker.join("cache.db").to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let efficiency = Arc::new(
+            EfficiencyController::open(
+                Arc::new(GatewayStore::in_memory().unwrap()),
+                &EfficiencyConfig::default(),
+            )
+            .unwrap(),
+        );
+        let live = LiveConfig {
+            hooks: Arc::default(),
+            providers: build_provider_registry(),
+            router: Arc::new(VkdgRouter::new(vec![])),
+            catalog: Arc::new(ConnectionCatalog::new(vec![])),
+            ip_policy: None,
+            efficiency,
+        };
+        let id = vkdg_core::ConnectionId("file-c".into());
+        let cap = |live: &LiveConfig| {
+            live.catalog
+                .spend()
+                .limit(&id)
+                .map(|limit| limit.limit_microdollars())
+        };
+        let held_out = |live: &LiveConfig| live.catalog.unroutable("claude-sonnet-5");
+
+        live.apply(&capped_file(Some(10))).await.unwrap();
+        assert_eq!(cap(&live), Some(10_000_000));
+
+        // $12 spent: over the cap, so out of routing.
+        let now = vkdg_connections::spend::now_ms();
+        live.catalog.spend().record(&id, 12_000_000, now);
+        assert_eq!(held_out(&live), vec![(id.clone(), "spend_cap")]);
+
+        // Raising the cap in the file frees the connection at once; the spend is still counted.
+        live.apply(&capped_file(Some(50))).await.unwrap();
+        assert_eq!(cap(&live), Some(50_000_000));
+        assert!(matches!(held_out(&live).as_slice(), []));
+
+        // A reload refused for its policy leaves the caps as they were.
+        let refused = live
+            .apply(&with_policy(&capped_file(Some(1)), unopenable))
+            .await;
+        assert!(refused.is_err());
+        assert_eq!(cap(&live), Some(50_000_000));
+
+        // Dropping the cap removes it; putting a low one back sees the spend that was kept.
+        live.apply(&capped_file(None)).await.unwrap();
+        assert_eq!(cap(&live), None);
+        live.apply(&capped_file(Some(10))).await.unwrap();
+        assert_eq!(held_out(&live), vec![(id.clone(), "spend_cap")]);
     }
 }

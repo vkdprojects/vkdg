@@ -5,16 +5,20 @@
   import type { EfficiencyView } from '$lib/api.js';
   import { Badge, Button, ConfirmDeleteDialog, Input, Select, SurfaceCard } from '$lib/components/index.js';
   import {
+    MAX_PATTERNS,
+    compressionMode,
     draftChanged,
     draftIssues,
     draftToConfig,
     enabledFeatures,
+    parsePatternList,
     settingsFromConflict,
     toDraft,
   } from '$lib/efficiency.js';
   import type { EfficiencyDraft, FeatureId, FieldIssue } from '$lib/efficiency.js';
   import { formatNumber } from '$lib/format.js';
   import { m } from '$lib/paraglide/messages.js';
+  import PatternList from './PatternList.svelte';
 
   interface Props {
     view: EfficiencyView;
@@ -40,6 +44,15 @@
   const locked = $derived(!view.editable || busy);
   const noneOn = $derived(enabledFeatures(view.config).length === 0);
 
+  const patternCount = $derived(parsePatternList(draft.response_cache.unset_temperature_models).length);
+  const patternErrors = $derived(
+    issues.filter((i) => i.path === 'response_cache.unset_temperature_models').flatMap((i) => issueText(i) ?? []),
+  );
+  // The list only matters to what replays an answer: the response cache and deduplication.
+  const patternsInactive = $derived(patternCount > 0 && !draft.response_cache.enabled && !draft.dedup.enabled);
+  const dedupeError = $derived(issueText(issueAt.get('compression.dedupe_results')));
+  const dedupeInactive = $derived(draft.compression.dedupe_results && !draft.compression.enabled);
+
   const features: { id: FeatureId; title: () => string; hint: () => string; fields: string[] }[] = [
     {
       id: 'response_cache',
@@ -57,6 +70,12 @@
       title: m.eff_dedup_title,
       hint: m.eff_dedup_hint,
       fields: ['dedup.wait_timeout_ms', 'dedup.max_in_flight', 'dedup.max_response_bytes'],
+    },
+    {
+      id: 'prefix_warmup',
+      title: m.eff_warmup_title,
+      hint: m.eff_warmup_hint,
+      fields: ['prefix_warmup.min_tokens', 'prefix_warmup.max_wait_ms', 'prefix_warmup.max_in_flight'],
     },
     {
       id: 'compression',
@@ -92,10 +111,14 @@
     'dedup.wait_timeout_ms': m.eff_f_dedup_wait,
     'dedup.max_in_flight': m.eff_f_dedup_inflight,
     'dedup.max_response_bytes': m.eff_f_dedup_response,
+    'prefix_warmup.min_tokens': m.eff_f_warmup_tokens,
+    'prefix_warmup.max_wait_ms': m.eff_f_warmup_wait,
+    'prefix_warmup.max_in_flight': m.eff_f_warmup_tracked,
     'compression.min_chars': m.eff_f_comp_chars,
     'compression.max_state_entries': m.eff_f_comp_entries,
     'compression.max_state_bytes': m.eff_f_comp_bytes,
     'compression.state_ttl_secs': m.eff_f_comp_ttl,
+    'compression.dedupe_min_chars': m.eff_f_dedupe_chars,
     'compaction.trigger_tokens': m.eff_f_compaction_trigger,
     'compaction.target_tokens': m.eff_f_compaction_target,
     'compaction.keep_recent_turns': m.eff_f_compaction_keep,
@@ -124,9 +147,27 @@
         return issue.path.startsWith('compaction') ? m.eff_err_target() : m.eff_err_body();
       case 'model':
         return m.eff_err_model();
+      case 'too_many':
+        return m.eff_err_patterns_count({ max: formatNumber(issue.max ?? MAX_PATTERNS) });
+      case 'too_long':
+        return m.eff_err_pattern_long({ max: formatNumber(issue.max ?? 0) });
+      case 'wildcard':
+        return m.eff_err_pattern_wild();
+      case 'conflict':
+        return m.eff_err_dedupe_compaction();
       default:
         return undefined;
     }
+  }
+
+  /** The state badge of a card: what the draft would do, so measuring without compressing is not shown as plain Off. */
+  function stateOf(id: FeatureId): { status: string; label: string } {
+    if (id === 'compression' && compressionMode(draft.compression) === 'measuring') {
+      return { status: 'pending', label: m.eff_measuring() };
+    }
+    return draft[id].enabled
+      ? { status: 'healthy', label: m.eff_on() }
+      : { status: 'cancelled', label: m.eff_off() };
   }
 
   /** Shows why a change did not go through, in the user's language where the cause is known. */
@@ -197,6 +238,13 @@
   />
 {/snippet}
 
+{#snippet flag(key: 'shadow' | 'dedupe_results', label: string)}
+  <label class="check-row">
+    <input type="checkbox" bind:checked={draft.compression[key]} disabled={locked} />
+    <span>{label}</span>
+  </label>
+{/snippet}
+
 <section class="panel" aria-labelledby="policy-heading">
   <div class="panel-head">
     <div>
@@ -214,13 +262,11 @@
 
     <div class="grid-auto features">
       {#each features as f (f.id)}
+        {@const badge = stateOf(f.id)}
         <SurfaceCard>
           <header>
             <h3>{f.title()}</h3>
-            <Badge
-              status={draft[f.id].enabled ? 'healthy' : 'cancelled'}
-              label={draft[f.id].enabled ? m.eff_on() : m.eff_off()}
-            />
+            <Badge status={badge.status} label={badge.label} />
           </header>
           <p class="note">{f.hint()}</p>
           <label class="check-row">
@@ -240,9 +286,34 @@
               disabled={locked}
             />
           {/if}
+          {#if f.id === 'compression'}
+            {@render flag('shadow', m.eff_shadow_label())}
+            <p class="note">{draft.compression.enabled && draft.compression.shadow ? m.eff_shadow_ignored() : m.eff_shadow_hint()}</p>
+            {@render flag('dedupe_results', m.eff_dedupe_label())}
+            <p class="note">{m.eff_dedupe_hint()}</p>
+            {#if dedupeError}
+              <p class="error-msg" role="alert">{dedupeError}</p>
+            {:else if dedupeInactive}
+              <p class="note">{m.eff_dedupe_inactive()}</p>
+            {/if}
+            {@render number('compression.dedupe_min_chars')}
+          {/if}
           <div class="fields">
             {#each f.fields as path (path)}{@render number(path)}{/each}
           </div>
+          {#if f.id === 'response_cache'}
+            <PatternList
+              id="eff-unset-temperature-models"
+              label={m.eff_f_unset_models()}
+              hint={m.eff_unset_hint()}
+              bind:value={draft.response_cache.unset_temperature_models}
+              count={patternCount}
+              max={MAX_PATTERNS}
+              errors={patternErrors}
+              inactive={patternsInactive ? m.eff_unset_inactive() : undefined}
+              disabled={locked}
+            />
+          {/if}
           {#if f.id === 'compaction'}
             <Input
               id="eff-summary-model"

@@ -57,11 +57,17 @@ fn map(err: &VkdgError) -> Mapped {
         VkdgError::BodyTooLarge { .. } => {
             Mapped::new(413, "request_too_large", "invalid_request_error")
         }
+        VkdgError::UnsupportedContentEncoding { .. } => {
+            Mapped::new(415, "invalid_request_error", "invalid_request_error")
+        }
         VkdgError::CredentialRevoked { .. } => {
             Mapped::new(401, "authentication_error", "authentication_error")
         }
         VkdgError::BudgetExceeded { .. } => {
             Mapped::new(402, "budget_exceeded_error", "budget_exceeded")
+        }
+        VkdgError::SpendCapReached { .. } => {
+            Mapped::new(402, "spend_cap_exceeded_error", "spend_cap_exceeded")
         }
         VkdgError::UpstreamError {
             code: 400, message, ..

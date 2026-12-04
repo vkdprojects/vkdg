@@ -17,6 +17,7 @@ vkdg-connections = { workspace = true }
 vkdg-ingress-anthropic = { workspace = true }
 vkdg-ingress-openai = { workspace = true }
 vkdg-observe = { workspace = true }
+vkdg-admin = { workspace = true }
 tokio = { workspace = true }
 chrono = { workspace = true }
 serde_yaml = { workspace = true }

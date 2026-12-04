@@ -480,6 +480,7 @@ mod tests {
             max_concurrent: Some(4),
             weight: Some(1),
             tags: vec!["primary".to_string()],
+            spend_limit: None,
         }
     }
 
@@ -589,5 +590,34 @@ mod tests {
         assert!(store.needs_seed().unwrap(), "empty again, never seeded");
         store.mark_seeded().unwrap();
         assert!(!store.needs_seed().unwrap());
+    }
+
+    // Refutes a new default-valued field leaking into the saved policy: a binary that
+    // predates it rejects unknown fields and refuses to start after a rollback.
+    #[test]
+    fn untouched_new_fields_are_not_written_so_older_binaries_can_still_read_the_policy() {
+        let json =
+            serde_json::to_value(vkdg_core::efficiency::EfficiencyConfig::default()).unwrap();
+        let text = json.to_string();
+        for field in [
+            "prefix_warmup",
+            "unset_temperature_models",
+            "shadow",
+            "dedupe_results",
+            "dedupe_min_chars",
+        ] {
+            assert!(
+                !text.contains(field),
+                "{field} written while at its default"
+            );
+        }
+        let mut config = vkdg_core::efficiency::EfficiencyConfig::default();
+        config.prefix_warmup.enabled = true;
+        assert!(serde_json::to_string(&config)
+            .unwrap()
+            .contains("prefix_warmup"));
+        let round: vkdg_core::efficiency::EfficiencyConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(round, config);
     }
 }

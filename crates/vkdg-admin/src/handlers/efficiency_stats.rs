@@ -14,6 +14,14 @@
 //!   derived from them.
 //! - Summaries are extra spend, counted from the calls that were made and never
 //!   netted against a saving.
+//! - A shadow measurement (a compression outcome that was not applied) describes
+//!   a request that was sent unchanged. It never enters the compression figures
+//!   above, and its own figures are labelled as estimates that were not applied.
+//! - Prefix warm-up compares what the provider reported for the requests the
+//!   gate held with the ones it did not hold. That shows a difference, not its
+//!   cause, and no dollar saving is derived from it.
+//! - Request bodies count what the clients sent encoded. That saves bandwidth
+//!   and transfer time, never tokens or cost.
 //! - A latency figure covers the completed requests that measured it. A
 //!   response that was not streamed has no first-token time; it is left out of
 //!   that figure, not counted as zero.
@@ -26,6 +34,18 @@ use std::collections::HashMap;
 use vkdg_core::efficiency::{
     CacheOutcome, CompressionOutcome, DedupOutcome, DeliverySource, SummaryOutcome,
 };
+
+mod bodies;
+#[cfg(test)]
+mod fixtures;
+mod shadow;
+mod warmup;
+
+use self::{bodies::BodiesAcc, shadow::ShadowAcc, warmup::WarmupAcc};
+
+pub use self::bodies::RequestBodyStats;
+pub use self::shadow::{ClassStats, ShadowStats};
+pub use self::warmup::{CacheUse, WarmupComparison, WarmupStats};
 
 /// Where every figure comes from: the history rows this gateway wrote.
 pub const SOURCE: &str = "gateway_requests";
@@ -148,6 +168,9 @@ pub struct ProviderStats {
 
 /// Compression and compaction, as the gateway measured them. Bytes are
 /// counted; tokens are the compressor's estimate, not the provider's count.
+///
+/// Only compression that was applied counts here. A shadow measurement is kept
+/// apart, in [`EfficiencyStats::shadow_compression`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CompressionStats {
     pub requests: u64,
@@ -162,6 +185,10 @@ pub struct CompressionStats {
     pub estimated_tokens_saved: u64,
     pub messages_removed: u64,
     pub elapsed_us_total: u64,
+    /// New tool results replaced by a pointer to a byte-identical earlier one.
+    pub duplicate_results: u64,
+    /// Bytes of those duplicate results.
+    pub duplicate_bytes: u64,
 }
 
 /// Summarisation calls: extra spend, kept apart from the requests' own usage.
@@ -278,6 +305,14 @@ pub struct EfficiencyStats {
     pub compression_strategies: Vec<StrategyStats>,
     pub by_model: Groups,
     pub by_session: Groups,
+    /// Prefix warm-up: what the gate did and what the provider reported for the
+    /// requests it held.
+    pub warmup: WarmupStats,
+    /// What compression would have removed from requests sent unchanged.
+    /// Estimates, never applied; apart from `totals.compression`.
+    pub shadow_compression: ShadowStats,
+    /// Request bodies the clients sent encoded.
+    pub request_bodies: RequestBodyStats,
 }
 
 // ── Accumulation ──────────────────────────────────────────────────────────────
@@ -338,7 +373,9 @@ impl Acc {
         if let Some(report) = &r.optimization {
             self.add_cache(report.cache);
             self.add_dedup(report.dedup, report.dedup_wait_ms);
-            if let Some(outcome) = &report.compression {
+            // A shadow measurement describes a request sent unchanged: it is not
+            // compression that happened.
+            if let Some(outcome) = report.compression.as_ref().filter(|c| c.applied) {
                 self.add_compression(outcome);
             }
             if let Some(outcome) = &report.summary {
@@ -404,6 +441,10 @@ impl Acc {
             .messages_removed
             .saturating_add(count(c.messages_before.saturating_sub(c.messages_after)));
         s.elapsed_us_total = s.elapsed_us_total.saturating_add(c.elapsed_us);
+        s.duplicate_results = s
+            .duplicate_results
+            .saturating_add(u64::from(c.duplicate_results));
+        s.duplicate_bytes = s.duplicate_bytes.saturating_add(c.duplicate_bytes);
     }
 
     fn add_summary(&mut self, c: &SummaryOutcome) {
@@ -577,6 +618,9 @@ pub fn summarize(
     let mut bypass_reasons: HashMap<String, u64> = HashMap::new();
     let mut strategies: HashMap<String, StrategyAcc> = HashMap::new();
     let mut by_delivery: [Vec<i64>; 3] = Default::default();
+    let mut warmup = WarmupAcc::default();
+    let mut shadow = ShadowAcc::default();
+    let mut bodies = BodiesAcc::default();
     let (mut since, mut until): (Option<i64>, Option<i64>) = (None, None);
 
     for r in rows {
@@ -588,6 +632,9 @@ pub fn summarize(
         }
         since = Some(since.map_or(r.started_at_ms, |s| s.min(r.started_at_ms)));
         until = Some(until.map_or(r.started_at_ms, |u| u.max(r.started_at_ms)));
+        warmup.add(r);
+        shadow.add(r);
+        bodies.add(r);
 
         let Some(report) = &r.optimization else {
             if let Some(ms) = completed_duration(r) {
@@ -606,7 +653,7 @@ pub fn summarize(
         if let Some(reason) = report.cache_bypass_reason.as_deref() {
             *bypass_reasons.entry(clip(reason)).or_insert(0) += 1;
         }
-        if let Some(c) = &report.compression {
+        if let Some(c) = report.compression.as_ref().filter(|c| c.applied) {
             let s = strategies.entry(clip(&c.strategy)).or_default();
             s.requests += 1;
             s.bytes_saved = s
@@ -655,6 +702,9 @@ pub fn summarize(
         compression_strategies: strategy_rows,
         by_model: rank(by_model, 0, group_limit),
         by_session: rank(by_session, unassigned_sessions, group_limit),
+        warmup: warmup.finish(),
+        shadow_compression: shadow.finish(group_limit),
+        request_bodies: bodies.finish(group_limit),
     }
 }
 
@@ -669,33 +719,9 @@ fn completed_duration(r: &RequestRecord) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    use super::fixtures::{self, row, stats, with};
     use super::*;
     use serde_json::{json, Value};
-
-    /// A finished upstream row, with `extra` fields laid over it. Built from
-    /// JSON so the fixtures exercise the same wire the history stores.
-    fn row(extra: Value) -> RequestRecord {
-        let mut base = json!({
-            "request_id": "r",
-            "model": "m",
-            "api_type": "anthropic",
-            "status": "completed",
-            "started_at_ms": 1_000
-        });
-        if let (Some(base), Value::Object(extra)) = (base.as_object_mut(), extra) {
-            base.extend(extra);
-        }
-        serde_json::from_value(base).expect("fixture row")
-    }
-
-    fn with(report: Value) -> RequestRecord {
-        let fields = std::iter::once(("optimization".to_owned(), report)).collect();
-        row(Value::Object(fields))
-    }
-
-    fn stats(rows: &[RequestRecord]) -> EfficiencyStats {
-        summarize(rows, 100, false, 10)
-    }
 
     // Refutes a hit rate that counts bypassed requests as misses (they never
     // looked), a follower rate over all traffic, and a wait that drops timeouts.
@@ -1038,5 +1064,58 @@ mod tests {
         assert_eq!(v["by_model"]["items"][0]["key"], "m");
         assert_eq!(v["by_model"]["items"][0]["requests"], 1);
         assert_eq!(v["by_session"]["unassigned_requests"], 1);
+    }
+
+    // The console reads the round-two sections by these keys, and an empty window
+    // must show unknown as `null`, never as a zero that looks measured.
+    #[test]
+    fn the_warm_up_shadow_and_body_sections_have_the_shape_the_console_reads() {
+        let empty = serde_json::to_value(summarize(&[], 10, false, 10)).unwrap();
+        assert_eq!(empty["warmup"]["requests"], 0);
+        assert_eq!(empty["warmup"]["comparison"]["large_input_tokens"], 30_000);
+        assert!(empty["warmup"]["wait_ms"]["p50"].is_null());
+        let followers = &empty["warmup"]["comparison"]["followers"];
+        assert!(followers["avg_cache_write_tokens"].is_null());
+        assert!(followers["written_share"].is_null());
+        assert_eq!(empty["shadow_compression"]["by_class"], json!([]));
+        assert!(empty["shadow_compression"]["estimated_removal_share"].is_null());
+        assert_eq!(empty["request_bodies"]["encoded"], 0);
+        assert!(empty["request_bodies"]["wire_ratio"].is_null());
+        assert_eq!(empty["totals"]["compression"]["duplicate_results"], 0);
+
+        let classes = json!({"by_class": [
+            {"class": "log", "results": 2, "bytes_before": 800, "bytes_after": 400}
+        ]});
+        let rows = [
+            with(json!({"warmup": "follower", "warmup_wait_ms": 40})),
+            with(json!({"compression": fixtures::outcome(
+                (1_000, 600),
+                (250, 150),
+                json!({"applied": false, "by_class": classes["by_class"]}),
+            )})),
+            with(json!({
+                "request_encoding": "gzip",
+                "request_wire_bytes": 10,
+                "request_decoded_bytes": 40
+            })),
+        ];
+        let v = serde_json::to_value(stats(&rows)).unwrap();
+        assert_eq!(v["warmup"]["followers"], 1);
+        assert_eq!(v["warmup"]["wait_ms"]["p50"], 40);
+        assert_eq!(
+            v["shadow_compression"]["estimated_tokens_would_remove"],
+            100
+        );
+        assert_eq!(v["shadow_compression"]["by_class"][0]["class"], "log");
+        assert_eq!(
+            v["shadow_compression"]["by_class"][0]["bytes_would_remove"],
+            400
+        );
+        assert_eq!(
+            v["totals"]["compression"]["requests"], 0,
+            "shadow is not applied"
+        );
+        assert_eq!(v["request_bodies"]["by_encoding"][0]["label"], "gzip");
+        assert_eq!(v["request_bodies"]["wire_ratio"], 0.25);
     }
 }

@@ -93,7 +93,8 @@ impl Flow {
         let Operation::Conversation(request) = operation else {
             return bypass(ctx, cache_on, dedup_on, "not_a_conversation");
         };
-        if let Some(reason) = skip_reason(&ctx.envelope, request) {
+        let unset_temperature_models = &efficiency.config.response_cache.unset_temperature_models;
+        if let Some(reason) = skip_reason(&ctx.envelope, request, unset_temperature_models) {
             return bypass(ctx, cache_on, dedup_on, reason);
         }
         let key = match request_key(&ctx.envelope, request) {

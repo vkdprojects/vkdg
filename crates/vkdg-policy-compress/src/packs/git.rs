@@ -2,17 +2,19 @@
 //!
 //! Two packs cover the two most common git output classes:
 //! - `GitStatusPack` — `git status` verbose output.
-//! - `GitLogPack`    — `git log --oneline` output.
+//! - `GitLogPack`    — `git log`, both the default format and `--oneline`.
 //!
-//! Both keep what an agent needs (branch, section headers, the first entries) and annotate the
-//! bytes they cut.
+//! Both keep what an agent needs (branch, section headers, the newest entries) and annotate the
+//! bytes they cut. A diff, with or without a log around it (`git diff`, `git log -p`), is a
+//! protected class and never reaches these packs.
 
-use crate::class::ContentClass;
+use crate::class::{is_commit_line, ContentClass};
 use crate::mark::{head_tail, render, Gaps};
 use crate::FilterPack;
 
 const MAX_ENTRIES: usize = 10;
 const MAX_COMMITS: usize = 20;
+const TAIL_COMMITS: usize = 3;
 
 /// A changed-file line of `git status`: tab-indented, or `modified:`/`new file:`/... .
 fn is_entry(line: &str) -> bool {
@@ -71,7 +73,10 @@ impl FilterPack for GitStatusPack {
     }
 }
 
-/// Shortens `git log --oneline` output to its first 20 commits.
+/// Shortens `git log` output to its newest 20 commits and the oldest 3.
+///
+/// In the default format a commit is its `commit <hash>` line and everything up to the next one;
+/// in `--oneline` format it is one line.
 pub struct GitLogPack;
 
 impl FilterPack for GitLogPack {
@@ -84,7 +89,7 @@ impl FilterPack for GitLogPack {
     }
 
     fn description(&self) -> &'static str {
-        "Shortens git log; keeps the first 20 commits"
+        "Shortens git log; keeps the newest 20 commits and the oldest 3"
     }
 
     fn estimated_reduction_pct(&self) -> u8 {
@@ -92,6 +97,25 @@ impl FilterPack for GitLogPack {
     }
 
     fn apply(&self, text: &str) -> String {
-        head_tail(text, MAX_COMMITS, 0, 0)
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let starts: Vec<usize> = lines
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, line)| is_commit_line(line))
+            .map(|(index, _)| index)
+            .collect();
+        if starts.is_empty() {
+            return head_tail(text, MAX_COMMITS, TAIL_COMMITS, false);
+        }
+        if starts.len() <= MAX_COMMITS + TAIL_COMMITS {
+            return text.to_owned();
+        }
+        let cut_from = starts[MAX_COMMITS];
+        let cut_to = starts[starts.len() - TAIL_COMMITS];
+        let keep: Vec<bool> = (0..lines.len())
+            .map(|index| index < cut_from || index >= cut_to)
+            .collect();
+        render(&lines, &keep, Gaps::InPlace)
     }
 }

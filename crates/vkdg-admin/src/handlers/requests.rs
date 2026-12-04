@@ -80,8 +80,10 @@ pub struct RequestRecord {
     pub context_usage_pct: Option<f64>,
     /// What the gateway did with this request besides forwarding it: where the
     /// response came from (upstream, response cache, deduplicated), the cache
-    /// and dedup outcomes, compression and summarisation. Content-free. Absent
-    /// for a plain upstream request and for rows written by an older build.
+    /// and dedup outcomes, prefix warm-up, compression (applied, or measured
+    /// only), summarisation, and the encoding of the request body when the
+    /// client sent it compressed. Content-free. Absent for a plain upstream
+    /// request and for rows written by an older build.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optimization: Option<OptimizationReport>,
     /// Short reference to the conversation: the first 16 hex digits of the
@@ -907,6 +909,72 @@ mod tests {
 
         let round = serde_json::to_value(replayed_record("hit")).unwrap();
         assert_eq!(round["optimization"]["delivery"], "response_cache");
+    }
+
+    // Plausible wrong impl refuted: a history that re-projects rows into a fixed
+    // view (dropping what a newer build records), or one that serves a row
+    // written before shadow mode as a measurement instead of compression that
+    // happened.
+    #[test]
+    fn warm_up_shadow_and_body_provenance_survive_storage_and_old_rows_read_as_applied() {
+        use serde_json::{json, Value};
+        let outcome = |extra: Value| {
+            let mut c = json!({
+                "strategy": "tool_result",
+                "input_bytes_before": 8_000, "input_bytes_after": 5_000,
+                "estimated_tokens_before": 2_000, "estimated_tokens_after": 1_250,
+                "messages_before": 4, "messages_after": 4,
+                "lossless": false, "elapsed_us": 90
+            });
+            c.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            c
+        };
+        let stored = |id: &str, report: Value| -> RequestRecord {
+            serde_json::from_value(json!({
+                "request_id": id, "model": "m", "api_type": "anthropic",
+                "status": "completed", "started_at_ms": 1, "optimization": report
+            }))
+            .unwrap()
+        };
+        let log = RequestLog::new();
+        log.push(&stored(
+            "held",
+            json!({
+                "warmup": "follower", "warmup_wait_ms": 1_200,
+                "request_encoding": "zstd",
+                "request_wire_bytes": 100, "request_decoded_bytes": 900,
+                "compression": outcome(json!({
+                    "applied": false, "duplicate_results": 2, "duplicate_bytes": 3_000,
+                    "by_class": [{
+                        "class": "log", "results": 3,
+                        "bytes_before": 8_000, "bytes_after": 5_000
+                    }]
+                }))
+            }),
+        ));
+        log.push(&stored("old", json!({"compression": outcome(json!({}))})));
+
+        let held = serde_json::to_value(log.get("held").unwrap()).unwrap();
+        let report = &held["optimization"];
+        assert_eq!(report["warmup"], "follower");
+        assert_eq!(report["warmup_wait_ms"], 1_200);
+        assert_eq!(report["request_encoding"], "zstd");
+        assert_eq!(report["request_wire_bytes"], 100);
+        assert_eq!(report["request_decoded_bytes"], 900);
+        assert_eq!(report["compression"]["applied"], false);
+        assert_eq!(report["compression"]["duplicate_results"], 2);
+        assert_eq!(report["compression"]["by_class"][0]["class"], "log");
+
+        let old = serde_json::to_value(log.get("old").unwrap()).unwrap();
+        let compression = &old["optimization"]["compression"];
+        assert_eq!(
+            compression["applied"], true,
+            "it was applied, before the field existed"
+        );
+        assert_eq!(compression["by_class"], json!([]));
+        assert!(old["optimization"]["warmup"].is_null());
     }
 
     // Statistics must not count a response that is still being sent.

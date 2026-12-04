@@ -1,9 +1,15 @@
 <script lang="ts">
   import type { RequestSummary } from '$lib/api.js';
   import { Badge, Spinner } from '$lib/components/index.js';
-  import { cacheOutcomeLabel, dedupOutcomeLabel, deliveryLabel, summaryStatusLabel } from '$lib/efficiency-labels.js';
+  import {
+    cacheOutcomeLabel,
+    dedupOutcomeLabel,
+    deliveryLabel,
+    summaryStatusLabel,
+    warmupOutcomeLabel,
+  } from '$lib/efficiency-labels.js';
   import { provenance } from '$lib/efficiency.js';
-  import { formatDateTime, formatNumber } from '$lib/format.js';
+  import { formatBytes, formatDateTime, formatNumber } from '$lib/format.js';
   import { formatDuration, requestStatusLabel } from '$lib/status.js';
   import { m } from '$lib/paraglide/messages.js';
   import { Dialog } from 'bits-ui';
@@ -112,14 +118,30 @@
                   <dt>{m.eff_prov_wait()}</dt><dd class="mono">{formatDuration(prov.dedup.waitMs)}</dd>
                 {/if}
               {/if}
+              {#if prov.warmup}
+                <dt>{m.eff_prov_warmup()}</dt><dd>{warmupOutcomeLabel(prov.warmup.outcome)}</dd>
+                {#if prov.warmup.waitMs != null && prov.warmup.outcome !== 'leader'}
+                  <dt>{m.eff_prov_wait()}</dt><dd class="mono">{formatDuration(prov.warmup.waitMs)}</dd>
+                {/if}
+              {/if}
               {#if prov.compression}
                 {@const c = prov.compression.outcome}
-                <dt>{m.eff_prov_compression()}</dt>
+                {@const applied = prov.compression.applied}
+                <dt>{applied ? m.eff_prov_compression() : m.eff_prov_shadow()}</dt>
                 <dd class="stacked">
-                  <span>{c.strategy} · {c.lossless ? m.eff_prov_lossless() : m.eff_prov_lossy()}</span>
-                  <span class="mono">{m.eff_prov_comp_bytes({ before: formatNumber(c.input_bytes_before), after: formatNumber(c.input_bytes_after) })}</span>
-                  <span class="mono">{m.eff_prov_comp_tokens({ before: formatNumber(c.estimated_tokens_before), after: formatNumber(c.estimated_tokens_after) })}</span>
-                  <span class="mono">{m.eff_prov_comp_messages({ before: formatNumber(c.messages_before), after: formatNumber(c.messages_after) })}</span>
+                  {#if !applied}<Badge status="pending" label={m.eff_shadow_badge()} />{/if}
+                  <span>{applied ? `${c.strategy} · ${c.lossless ? m.eff_prov_lossless() : m.eff_prov_lossy()}` : c.strategy}</span>
+                  {#if applied}
+                    <span class="mono">{m.eff_prov_comp_bytes({ before: formatNumber(c.input_bytes_before), after: formatNumber(c.input_bytes_after) })}</span>
+                    <span class="mono">{m.eff_prov_comp_tokens({ before: formatNumber(c.estimated_tokens_before), after: formatNumber(c.estimated_tokens_after) })}</span>
+                    <span class="mono">{m.eff_prov_comp_messages({ before: formatNumber(c.messages_before), after: formatNumber(c.messages_after) })}</span>
+                  {:else}
+                    <span class="mono">{m.eff_prov_shadow_bytes({ before: formatNumber(c.input_bytes_before), after: formatNumber(c.input_bytes_after) })}</span>
+                    <span class="mono">{m.eff_prov_shadow_tokens({ before: formatNumber(c.estimated_tokens_before), after: formatNumber(c.estimated_tokens_after) })}</span>
+                  {/if}
+                  {#if prov.compression.duplicateResults > 0}
+                    <span class="mono">{m.eff_prov_duplicates({ n: formatNumber(prov.compression.duplicateResults), bytes: formatNumber(prov.compression.duplicateBytes) })}</span>
+                  {/if}
                 </dd>
               {/if}
               {#if prov.summary}
@@ -136,6 +158,16 @@
                 {#if prov.summary.spent}
                   <dt>{m.eff_prov_summary_latency()}</dt><dd class="mono">{formatDuration(s.latency_ms)}</dd>
                 {/if}
+              {/if}
+              {#if prov.requestBody}
+                {@const body = prov.requestBody}
+                <dt>{m.eff_prov_body()}</dt>
+                <dd class="stacked">
+                  <span class="mono">{body.encoding}</span>
+                  {#if body.wireBytes != null && body.decodedBytes != null}
+                    <span class="mono">{m.eff_prov_body_sizes({ wire: formatBytes(body.wireBytes), decoded: formatBytes(body.decodedBytes) })}</span>
+                  {/if}
+                </dd>
               {/if}
               {#if prov.ttfbMs != null}
                 <dt>{m.eff_ttfb()}</dt><dd class="mono">{formatDuration(prov.ttfbMs)}</dd>

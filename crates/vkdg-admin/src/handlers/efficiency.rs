@@ -343,7 +343,7 @@ mod tests {
     use std::time::Instant;
     use tower::ServiceExt;
     use vkdg_config::ConfigSnapshot;
-    use vkdg_core::efficiency::ResponseCacheConfig;
+    use vkdg_core::efficiency::{CompressionConfig, PrefixWarmupConfig, ResponseCacheConfig};
 
     type Writes = Arc<Mutex<Vec<(u64, EfficiencyChange)>>>;
     type Invalidations = Arc<Mutex<Vec<String>>>;
@@ -859,5 +859,254 @@ mod tests {
         )
         .await;
         assert_eq!(clamped["window"]["limit"], 10_000);
+    }
+
+    // Plausible wrong impl refuted: a handler (or a request type copied from it)
+    // that knows only the first-round sections, so a save from the console would
+    // silently drop the warm-up, shadow, duplicate and replay-list settings.
+    #[tokio::test]
+    async fn the_round_two_settings_reach_the_data_plane_unchanged() {
+        let saved = EfficiencyConfig {
+            response_cache: ResponseCacheConfig {
+                enabled: true,
+                unset_temperature_models: vec!["claude-sonnet-5-*".into(), "gpt-5*".into()],
+                ..ResponseCacheConfig::default()
+            },
+            compression: CompressionConfig {
+                enabled: true,
+                dedupe_results: true,
+                dedupe_min_chars: 4_000,
+                ..CompressionConfig::default()
+            },
+            prefix_warmup: PrefixWarmupConfig {
+                enabled: true,
+                min_tokens: 50_000,
+                max_wait_ms: 8_000,
+                max_in_flight: 64,
+            },
+            ..EfficiencyConfig::default()
+        };
+        let live = settings(3, EfficiencySource::File, EfficiencyConfig::default());
+        let activated = settings(4, EfficiencySource::Admin, saved.clone());
+        let (control, writes, _) = control(live, Ok(activated), Ok(0));
+        let s = state(Some(control));
+        let cookie = cookie(&s);
+        let app = build_admin_router(s);
+        let body = r#"{"expected_revision":3,"config":{
+            "response_cache":{"enabled":true,"unset_temperature_models":["claude-sonnet-5-*","gpt-5*"]},
+            "compression":{"enabled":true,"dedupe_results":true,"dedupe_min_chars":4000},
+            "prefix_warmup":{"enabled":true,"min_tokens":50000,"max_wait_ms":8000,"max_in_flight":64}
+        }}"#;
+        let (status, view) = call(
+            &app,
+            Some(&cookie),
+            Method::PUT,
+            "/admin/v1/efficiency/config",
+            body,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(view["config"]["prefix_warmup"]["min_tokens"], 50_000);
+        assert_eq!(view["config"]["compression"]["dedupe_results"], true);
+        assert_eq!(
+            view["config"]["response_cache"]["unset_temperature_models"],
+            json!(["claude-sonnet-5-*", "gpt-5*"])
+        );
+        assert_eq!(*writes.lock(), [(3, EfficiencyChange::Save(saved))]);
+    }
+
+    // Plausible wrong impl refuted: validation that stops at the first-round
+    // sections, which would activate a warm-up that never waits, a pattern that
+    // replays every model, or a duplicate pointer next to compaction.
+    #[tokio::test]
+    async fn bad_round_two_settings_are_refused_before_the_data_plane_hears_of_them() {
+        let (control, writes, _) = quiet_control();
+        let s = state(Some(control));
+        let cookie = cookie(&s);
+        let app = build_admin_router(s);
+        let patterns = |models: Vec<String>| {
+            json!({
+                "expected_revision": 1,
+                "config": {"response_cache": {"unset_temperature_models": models}}
+            })
+            .to_string()
+        };
+        let too_many = patterns(vec!["m".to_owned(); 33]);
+        let too_long = patterns(vec!["m".repeat(129)]);
+        let bare_wildcard = patterns(vec!["*".to_owned()]);
+        let blank = patterns(vec!["  ".to_owned()]);
+        let cases = [
+            (r#"{"prefix_warmup":{"max_wait_ms":99}}"#, "prefix_warmup"),
+            (
+                r#"{"prefix_warmup":{"max_wait_ms":120001}}"#,
+                "prefix_warmup",
+            ),
+            (r#"{"prefix_warmup":{"min_tokens":999}}"#, "prefix_warmup"),
+            (r#"{"prefix_warmup":{"max_in_flight":0}}"#, "prefix_warmup"),
+            (
+                r#"{"compression":{"dedupe_min_chars":499}}"#,
+                "dedupe_min_chars",
+            ),
+            (
+                r#"{"compression":{"dedupe_min_chars":1000001}}"#,
+                "dedupe_min_chars",
+            ),
+            (
+                r#"{"compression":{"enabled":true,"dedupe_results":true},"compaction":{"enabled":true}}"#,
+                "dedupe_results",
+            ),
+        ];
+        let mut bodies: Vec<(String, &str)> = cases
+            .iter()
+            .map(|(config, field)| {
+                (
+                    format!(r#"{{"expected_revision":1,"config":{config}}}"#),
+                    *field,
+                )
+            })
+            .collect();
+        for body in [too_many, too_long, bare_wildcard, blank] {
+            bodies.push((body, "unset_temperature_models"));
+        }
+        for (body, field) in &bodies {
+            let (status, error) = call(
+                &app,
+                Some(&cookie),
+                Method::PUT,
+                "/admin/v1/efficiency/config",
+                body,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(error["code"], "validation_error", "{body}");
+            let message = error["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains(field),
+                "{body} refused for the wrong reason: {message}"
+            );
+        }
+        assert!(writes.lock().is_empty(), "nothing reached the data plane");
+    }
+
+    // Plausible wrong impl refuted: a view that always writes the round-two keys,
+    // so a console that sends the view back would persist keys a binary from
+    // before this round refuses, and rolling back would lose the saved policy.
+    #[tokio::test]
+    async fn the_view_leaves_round_two_fields_out_while_they_hold_their_default() {
+        let mut changed = EfficiencyConfig::default();
+        changed.compression.shadow = true;
+        changed.prefix_warmup.enabled = true;
+        changed.response_cache.unset_temperature_models = vec!["claude-*".into()];
+        for (config, set) in [(EfficiencyConfig::default(), false), (changed, true)] {
+            let live = settings(1, EfficiencySource::File, config);
+            let (control, _, _) = control(live.clone(), Ok(live), Ok(0));
+            let s = state(Some(control));
+            let cookie = cookie(&s);
+            let app = build_admin_router(s);
+            let (_, view) = call(
+                &app,
+                Some(&cookie),
+                Method::GET,
+                "/admin/v1/efficiency/config",
+                "",
+            )
+            .await;
+            let c = &view["config"];
+            assert_eq!(c.get("prefix_warmup").is_some(), set);
+            assert_eq!(c["compression"].get("shadow").is_some(), set);
+            assert_eq!(
+                c["response_cache"]
+                    .get("unset_temperature_models")
+                    .is_some(),
+                set
+            );
+            assert!(c["compression"].get("dedupe_results").is_none());
+            assert!(c["compression"].get("dedupe_min_chars").is_none());
+            if set {
+                assert_eq!(c["prefix_warmup"]["enabled"], true);
+                assert_eq!(c["compression"]["shadow"], true);
+                assert_eq!(
+                    c["response_cache"]["unset_temperature_models"],
+                    json!(["claude-*"])
+                );
+            }
+        }
+    }
+
+    // Plausible wrong impl refuted: a handler that rebuilds its own subset of the
+    // report, dropping the new sections, or a shadow measurement (a request sent
+    // unchanged) counted as applied compression.
+    #[tokio::test]
+    async fn stats_carry_the_round_two_sections_and_keep_shadow_out_of_applied() {
+        let s = state(None);
+        let log = Arc::clone(&s.request_log);
+        log.push(&history_row(
+            "lead",
+            "m",
+            json!({
+                "optimization": {"warmup": "leader"},
+                "input_tokens": 100_000, "output_tokens": 5, "cache_write_tokens": 90_000
+            }),
+        ));
+        log.push(&history_row(
+            "follow",
+            "m",
+            json!({
+                "optimization": {"warmup": "follower", "warmup_wait_ms": 800},
+                "input_tokens": 100_000, "output_tokens": 5, "cache_read_tokens": 90_000
+            }),
+        ));
+        log.push(&history_row(
+            "shadow",
+            "m",
+            json!({"optimization": {"compression": {
+                "strategy": "tool_result",
+                "input_bytes_before": 8_000, "input_bytes_after": 5_000,
+                "estimated_tokens_before": 2_000, "estimated_tokens_after": 1_250,
+                "messages_before": 4, "messages_after": 4,
+                "lossless": false, "elapsed_us": 90,
+                "applied": false, "duplicate_results": 1, "duplicate_bytes": 3_000,
+                "by_class": [
+                    {"class": "log", "results": 2, "bytes_before": 8_000, "bytes_after": 5_000}
+                ]
+            }}}),
+        ));
+        log.push(&history_row(
+            "gzip",
+            "m",
+            json!({"optimization": {
+                "request_encoding": "gzip",
+                "request_wire_bytes": 100, "request_decoded_bytes": 800
+            }}),
+        ));
+        let cookie = cookie(&s);
+        let app = build_admin_router(s);
+
+        let (status, body) = call(
+            &app,
+            Some(&cookie),
+            Method::GET,
+            "/admin/v1/efficiency/stats",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["warmup"]["leaders"], 1);
+        assert_eq!(body["warmup"]["followers"], 1);
+        assert_eq!(body["warmup"]["wait_ms"]["p50"], 800);
+        let followers = &body["warmup"]["comparison"]["followers"];
+        assert_eq!(followers["avg_cache_read_tokens"], 90_000.0);
+        assert_eq!(followers["avg_cache_write_tokens"], 0.0);
+        assert_eq!(body["shadow_compression"]["requests"], 1);
+        assert_eq!(
+            body["shadow_compression"]["estimated_tokens_would_remove"],
+            750
+        );
+        assert_eq!(body["shadow_compression"]["duplicate_results"], 1);
+        assert_eq!(body["shadow_compression"]["by_class"][0]["class"], "log");
+        assert_eq!(body["totals"]["compression"]["requests"], 0);
+        assert_eq!(body["compression_strategies"], json!([]));
+        assert_eq!(body["request_bodies"]["encoded"], 1);
+        assert_eq!(body["request_bodies"]["wire_ratio"], 0.125);
     }
 }

@@ -7,6 +7,45 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Compressed request bodies:** the data plane decodes `Content-Encoding: gzip` (also `x-gzip`),
+  `deflate` (zlib framing, as RFC 9110 defines it) and `zstd` on request bodies, in any case.
+  `identity` or no header is unchanged. Any other coding, or a list of codings, is `415` naming the
+  supported list; a truncated or corrupt stream is `400`. `max_body_bytes` caps the bytes on the
+  wire and again the bytes after decoding, so a few KB that expand without bound end in `413`
+  after at most one limit of memory. Bodies over 64 KiB decode on the blocking pool. Request
+  history records `request_encoding`, `request_wire_bytes` and `request_decoded_bytes` for
+  requests that arrived encoded. This saves upload bandwidth and latency only: providers bill
+  tokens, so a request costs the same compressed or not. The gateway does not compress what it
+  sends to providers, or SSE responses.
+- **Per-connection spend cap (opt-in):** `spend_limit: { usd, window_hours }` on a connection stops
+  routing to it once the priced spend counted for it in a trailing window (1 to 720 hours, default
+  24) reaches `usd`. Routing falls through to the next target; when every target is capped the
+  client gets HTTP 402 (`spend_cap_exceeded_error`) naming the connection and when capacity
+  returns. Spend is the gateway's own list-price count (models with no price count as 0), kept in
+  memory and refilled from the request history at startup; a request in flight is never cut, so a
+  burst can overshoot. `GET /admin/v1/connections` and `GET /admin/v1/accounts` report
+  `spend_cap`, and the console shows it on connection and account cards.
+- **Spend cap per connection:** `spend_limit: { usd, window_hours }` on a connection stops routing to
+  it once its priced spend in a trailing window reaches the limit, falls through to the next target,
+  and answers HTTP 402 (`spend_cap_exceeded_error`) when every target is capped. The count is refilled
+  from request history at startup, shows in `GET /admin/v1/connections` and on the account card, and
+  ignores unpriced models. A burst can overshoot by what was already in flight.
+- **Prefix warm-up (opt-in):** parallel requests that share a long prompt prefix on one account wait for
+  the first to start, so they read the provider's prompt cache instead of each rewriting the prefix. In
+  the production history 65 of 2584 requests (2.5%) rewrote nearly the whole prompt and cost 30% of the
+  spend; 60 of them had a similar request in flight within 15 seconds. The console reports measured
+  cache writes and reads for waiters; no saving is claimed in advance.
+- **Compression shadow mode and duplicate elision (opt-in):** `compression.shadow` records what
+  compression would remove, by content class, without changing any request. `dedupe_results` replaces
+  a new tool result that is byte-identical to an earlier one with a pointer to it. The tool-output
+  rules were reviewed against realistic build, test, git and listing output; errors, failures, changed
+  hunks and source code stay untouched.
+- **Cache for models without `temperature`:** `response_cache.unset_temperature_models` lets listed
+  models (Claude 5.x reject `temperature`) use the exact cache and dedup without it. Opt-in per model;
+  it replays one sampled answer.
+- **Compressed request bodies:** the data-plane endpoints decode `Content-Encoding` gzip, deflate (zlib)
+  and zstd with limits on both the wire and the decoded size. This saves upload bandwidth and time,
+  not tokens or cost; request history records wire and decoded sizes when a client sends one.
 - **Efficiency policies (opt-in, off by default):** an `efficiency` config block, editable from
   the console Efficiency page, with four independent policies.
   - *Exact response cache:* replays a stored answer for a byte-identical, deterministic

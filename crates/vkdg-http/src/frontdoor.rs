@@ -4,9 +4,13 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use vkdg_core::net::IpNet;
-use vkdg_core::{ApiType, RequestEnvelope, RequestId, VkdgError};
+use vkdg_core::{ApiType, RequestEnvelope, RequestId};
 
 use crate::admission::AdmissionGuard;
+
+mod request_body;
+
+pub use request_body::{read_body, RequestBody, WireEncoding};
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -24,25 +28,6 @@ impl Default for ServerConfig {
             max_body_bytes: 32 * 1024 * 1024,
             max_concurrent_requests: 1000,
         }
-    }
-}
-
-/// Read a request body, capped at `limit` bytes.
-///
-/// Over the cap is [`VkdgError::BodyTooLarge`] (413), so a client can tell
-/// "too big" from "malformed"; any other read failure is `ConfigInvalid` (400).
-pub async fn read_body(body: axum::body::Body, limit: u64) -> Result<bytes::Bytes, VkdgError> {
-    use http_body_util::BodyExt;
-    let cap = usize::try_from(limit).unwrap_or(usize::MAX);
-    match http_body_util::Limited::new(body, cap).collect().await {
-        Ok(collected) => Ok(collected.to_bytes()),
-        Err(e) if e.is::<http_body_util::LengthLimitError>() => {
-            Err(VkdgError::BodyTooLarge { limit_bytes: limit })
-        }
-        Err(e) => Err(VkdgError::ConfigInvalid {
-            field: "body".into(),
-            message: format!("unreadable body: {e}"),
-        }),
     }
 }
 

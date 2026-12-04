@@ -24,6 +24,9 @@ connections:
     max_concurrent: 50
     weight: 1
     tags: [primary]
+    # spend_limit:                     # optional: stop routing here once priced spend reaches this
+    #   usd: 25                        # dollars inside the trailing window, greater than 0
+    #   window_hours: 24               # 1 to 720, default 24; models with no list price count as 0
 
   # OpenAI — GPT + o-series models
   - id: openai-default
@@ -125,12 +128,19 @@ limits:
 #     max_entries: 1000
 #     max_body_bytes: 1048576
 #     max_bytes: 16777216
+#     unset_temperature_models: []   # e.g. ["claude-sonnet-5-*"]: replay one sampled answer for these models
 #   dedup:                     # identical requests in flight share one upstream call
 #     enabled: false
 #     wait_timeout_ms: 30000
 #   compression:               # lossless-intent shortening of new, long, plain tool output
 #     enabled: false
 #     min_chars: 500
+#     shadow: false            # measure what it would remove, send requests unchanged
+#     dedupe_results: false    # point repeated identical tool results at the first one (not with compaction)
+#   prefix_warmup:             # parallel requests sharing a long prefix wait for the first to start
+#     enabled: false
+#     min_tokens: 30000
+#     max_wait_ms: 20000
 #   compaction:                # lossy; drops or summarizes old history once it passes trigger_tokens
 #     enabled: false
 #     trigger_tokens: 24000

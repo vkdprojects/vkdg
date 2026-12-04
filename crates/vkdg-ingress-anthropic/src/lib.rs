@@ -29,17 +29,18 @@ use vkdg_operations::Operation;
 /// is not configured on `AppState`.
 pub async fn handle_messages(State(state): State<AppState>, req: Request) -> Response {
     // Split request into parts so we can read headers before consuming the body.
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
 
-    // 1. Read body, capped at `limits.max_body_bytes`.
+    // 1. Read body, capped at `limits.max_body_bytes` on the wire and again once decoded
+    // (`Content-Encoding`: gzip, deflate or zstd; see `vkdg_http::read_body`).
     let limit = state.front_door.server_config.max_body_bytes;
-    let bytes = match vkdg_http::read_body(body, limit).await {
+    let payload = match vkdg_http::read_body(&mut parts.headers, body, limit).await {
         Ok(b) => b,
         Err(e) => return vkdg_error_to_anthropic_response(&e),
     };
 
     // 2. Decode Anthropic JSON → (model, Operation).
-    let (model, mut operation) = match decode_request(&bytes) {
+    let (model, mut operation) = match decode_request(&payload.bytes) {
         Ok(v) => v,
         Err(e) => return vkdg_error_to_anthropic_response(&e),
     };
@@ -82,7 +83,7 @@ pub async fn handle_messages(State(state): State<AppState>, req: Request) -> Res
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.eq_ignore_ascii_case("none"))
             || vkdg_http::replay_contract::requires_bypass(
-                &bytes,
+                &payload.bytes,
                 &ApiType::AnthropicMessages,
                 &operation,
             ),
@@ -98,7 +99,8 @@ pub async fn handle_messages(State(state): State<AppState>, req: Request) -> Res
     // Pipeline absent means the server is not yet configured, which is 501.
     match state.pipeline {
         Some(pipeline) => {
-            let ctx = PipelineCtx::new(envelope);
+            let mut ctx = PipelineCtx::new(envelope);
+            payload.record_into(&mut ctx.optimization);
             run_conversation_pipeline(pipeline, ctx, operation).await
         }
         None => {

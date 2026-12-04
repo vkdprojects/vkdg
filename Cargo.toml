@@ -67,6 +67,11 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 console   = "0.15"
 indicatif = "0.17"
 
+# request body decoding (`Content-Encoding`: gzip, deflate, zstd)
+flate2 = "1.1.10"
+# no legacy-format decoders, no dictionary builder: request bodies are plain zstd frames
+zstd = { version = "0.13.3", default-features = false }
+
 # tower middleware
 tower = { version = "0.5", features = ["full"] }
 tower-http = { version = "0.6", features = ["trace", "timeout", "limit"] }

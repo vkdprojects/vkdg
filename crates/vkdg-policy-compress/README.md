@@ -2,7 +2,7 @@
 
 Context compression for conversation requests, written in Rust, with no knowledge of HTTP, credentials, routing or configuration. Every function is pure: the same request always produces the same bytes, which is what keeps a provider's prompt cache valid across turns.
 
-It does two jobs. RTK shortens the text of single tool results (test logs, stack traces, file listings). Compaction drops or summarizes the oldest whole turns of a conversation. Nothing here runs unless the caller asks, and nothing here makes a network call.
+It does three jobs. RTK shortens the text of single tool results (test logs, build logs, stack traces, file listings, search output). Compaction drops or summarizes the oldest whole turns of a conversation. Accounting says what the tool results of a request are made of. Nothing here runs unless the caller asks, and nothing here makes a network call.
 
 ## RTK: per tool result
 
@@ -19,17 +19,45 @@ The decision is per result: where it sits in the conversation, how long the conv
 Left alone, always:
 
 - results flagged `is_error`, and anything shorter than `min_chars` characters (default 500)
-- JSON, source code and unified diffs. Whitespace-only JSON minification is an explicit opt-in (`with_json_minification(true)`); keys, numbers and strings keep their exact text
-- text that matches no known class, and text that already carries an `[rtk: N bytes removed]` marker, which is what makes a second pass a no-op
+- JSON, source code and unified diffs (`git diff`, `git log -p`). Whitespace-only JSON minification is an explicit opt-in (`with_json_minification(true)`); keys, numbers and strings keep their exact text
+- text that already carries an `[rtk: N bytes removed]` marker, which is what makes a second pass a no-op
 - anything a pack cannot shrink by at least 10%; a rewrite never grows a result
 
-Every cut says how many bytes it removed, in the place it cut: `[rtk: 2240 bytes removed]`. Only `ToolResult` text is rewritten. User, assistant and system text, tool call inputs, images, ids and cache markers are never touched.
+Before a result is classified, ANSI colour codes are removed and a line that redraws itself with carriage returns (a progress bar) is reduced to its last frame, so coloured test output is still recognised and a coloured diff is still protected. A line longer than 16 KiB keeps its first 8 KiB and last 2 KiB. Text that matches no known class is only tidied this way, plus runs of ten or more identical lines collapse to the first of them; nothing else about it changes.
 
-Packs keep what an agent acts on. The test-output pack drops only the lines of passing tests, so failures and panics stay verbatim. Stack traces keep the header, every `Caused by` line and the first and last frames of each run. Log-like packs keep lines that look like failures even from the middle of a cut. How much any of this saves depends on the output; `tests/fixtures.rs` prints a before and after table for synthetic fixtures:
+Every cut says how many bytes it removed, in the place it cut: `[rtk: 2240 bytes removed]`, and the figures add up: what is kept plus what the markers claim is exactly the original length. Only `ToolResult` text is rewritten. User, assistant and system text, tool call inputs, images, ids and cache markers are never touched.
+
+Packs keep what an agent acts on, and the first and last lines of every output:
+
+| Class | What goes |
+| --- | --- |
+| test output (`cargo test`, `go test`, `pytest`, `jest`) | the lines of passing tests and the build progress before them; failures, panics and summaries stay verbatim |
+| build and install logs (`cargo build`, `npm install`, `pip install`, `go build`) | progress lines (`Compiling`, `Downloaded`, a deprecation warning per package); warnings, errors and summaries stay verbatim |
+| command output (`$ cmd` transcripts) | the middle, except every line that looks like a failure; a failure repeated six times in a row is kept once |
+| search output (`grep -rn`, `rg -n`) | hits beyond the first 25 lines and the last 10, except three hits per file up to 40 lines, so each early file still shows up; grep's own failure messages stay |
+| file listings (`find`, `tree`) | paths beyond the first 30 and the last 10; a `Permission denied` line stays |
+| `git log` (default and `--oneline`) | all but the newest 20 and the oldest 3 commits |
+| stack traces, `tsc`, ESLint, docker logs, `git status`, `npm audit`, hex dumps | see each pack; `tsc` and ESLint also keep the first error of every other code or rule |
+
+How much any of this saves depends on the output. `tests/fixtures.rs` and `tests/agent_output.rs` print a before and after table for synthetic fixtures (generated output of that shape, not real traffic):
 
 ```bash
-cargo test -p vkdg-policy-compress --test fixtures -- --nocapture
+cargo test -p vkdg-policy-compress --test fixtures --test agent_output -- --nocapture
 ```
+
+## Accounting: what a result is made of
+
+```rust
+// A bounded sample (the first 4 KiB and the last 1 KiB), one pass over its lines. Never reads the middle of a long text.
+let class: ResultClass = classify_result(&content);
+let name: &str = class.as_str(); // log, test_output, source_code, json, diff, error, text, other
+```
+
+An estimate for reporting: it need not agree with what RTK decides about the same text. `estimate_text_tokens(bytes)` prices one result with the same `ceil(bytes / 4)` the request estimators use.
+
+## Not used by the gateway: Caveman
+
+`CavemanCompressor` strips filler phrases from user and assistant prose. No efficiency policy calls it: prose is a small share of an agent prompt, so there is little to gain, and rewriting what a person or a model said risks changing its meaning. It stays available for a caller that chooses it.
 
 ## Compaction: oldest turns
 
@@ -59,6 +87,9 @@ A summary enters the conversation as one user message framed as untrusted data (
 - Plain truncation cannot cut inside a single long agent loop: with one user message and 200 tool calls there is no valid tail. Use a summary, which can cut between tool exchanges.
 - A summary is model output. It can be wrong, and the crate can only refuse an empty or oversized one.
 - Source-code detection is a line heuristic. It errs toward "code, leave it alone", so some compressible output goes unshortened.
+- Class detection reads line signatures, so output from a tool it does not know (`ls -R`, a custom CLI) is only tidied, not shortened. A line that starts with a build status word (`Compiling ...`) counts as progress wherever it appears in a build log.
+- A cut is lossy even when it is annotated. A model that needs a hit RTK dropped from a long search has to run the search again, narrower; the marker only says how many bytes are missing.
+- Lines over 16 KiB are cut whatever they hold: a minified bundle read in one line keeps its ends only.
 
 ## Focal test
 

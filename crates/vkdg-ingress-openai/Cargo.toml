@@ -11,7 +11,6 @@ vkdg-operations  = { workspace = true }
 vkdg-http        = { workspace = true }
 serde            = { workspace = true }
 serde_json       = { workspace = true }
-bytes            = { workspace = true }
 futures          = { workspace = true }
 http             = { workspace = true }
 axum             = { workspace = true }

@@ -140,6 +140,10 @@ pub(super) async fn prepare_operation(
                                     // is a sub-measurement in summary, never added a second time.
                                     elapsed_us: u64::try_from(started.elapsed().as_micros())
                                         .unwrap_or(u64::MAX),
+                                    applied: true,
+                                    duplicate_results: 0,
+                                    duplicate_bytes: 0,
+                                    by_class: Vec::new(),
                                 }),
                             );
                         }
@@ -155,11 +159,21 @@ pub(super) async fn prepare_operation(
                     CompactionStrategy::Summarize => {}
                 }
             }
+            // Shadow mode: when no stage above changed the request, measure what the RTK stage
+            // would have removed and keep it as a not-applied outcome. The request goes out
+            // exactly as it is. A request that compaction did change keeps that outcome: a
+            // measurement of the original cannot be added to a change that really happened.
+            if report.compression.is_none() && matches!(profile, "auto" | "rtk") {
+                report.compression = snapshot.compression.measure(request, envelope);
+            }
         }
     }
+    // `x-vkdg-tokens-saved` is built from these metrics, so only what was really removed counts:
+    // a shadow measurement (`applied: false`) stays in the report and never reaches them.
     let compression_metrics = report
         .compression
         .as_ref()
+        .filter(|outcome| outcome.applied)
         .map(|outcome| CompressionMetrics {
             original_message_count: outcome.messages_before,
             compressed_message_count: outcome.messages_after,
@@ -199,6 +213,10 @@ pub(super) async fn prepare_operation(
     Ok((operation, compression_metrics))
 }
 
+/// Folds the outcome of a later stage into the one already recorded. Both are applied: a
+/// measurement (`applied: false`) is only recorded when no stage changed the request, so it is
+/// never merged. The class and duplicate figures stay those of the first stage, which saw the
+/// tool results before compaction dropped any turn.
 fn merge_compression(current: &mut Option<CompressionOutcome>, next: Option<CompressionOutcome>) {
     let Some(next) = next else { return };
     if let Some(current) = current {
@@ -378,4 +396,171 @@ pub fn relay_on_rotation(
     );
 
     conv_req.prepend_system(&relay_block);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+    use vkdg_connections::{ConnectionCatalog, CredentialManager};
+    use vkdg_core::efficiency::{CompressionConfig, EfficiencyConfig};
+    use vkdg_core::{ApiType, ClientId, RequestId, SessionKey, TenantId};
+    use vkdg_observe::DecisionRecordExporter;
+    use vkdg_operations::{ContentBlock, ConversationRequest, Message};
+    use vkdg_provider_sdk::ProviderRegistry;
+    use vkdg_routing::Router;
+
+    use super::*;
+    use crate::efficiency::EfficiencyRuntime;
+
+    fn pipeline_with(compression: CompressionConfig) -> PipelineState {
+        let mut pipeline = PipelineState::minimal(
+            Arc::new(crate::AdmissionGuard::new(1)),
+            Arc::new(Router::new(vec![])),
+            Arc::new(ConnectionCatalog::new(vec![])),
+            Arc::new(CredentialManager::new()),
+            Arc::new(crate::HttpClient::new()),
+            Arc::new(DecisionRecordExporter::new()),
+            Arc::new(ProviderRegistry::empty()),
+        );
+        let config = EfficiencyConfig {
+            compression,
+            ..EfficiencyConfig::default()
+        };
+        pipeline.efficiency = Arc::new(EfficiencyRuntime::new(config).expect("a valid policy"));
+        pipeline
+    }
+
+    fn envelope() -> RequestEnvelope {
+        RequestEnvelope {
+            request_id: RequestId::new(),
+            client_id: ClientId("client".into()),
+            tenant_id: TenantId("tenant".into()),
+            session_key: Some(SessionKey("opaque".into())),
+            api_type: ApiType::AnthropicMessages,
+            model_requested: "model".into(),
+            deadline: None,
+            mode_pack_override: None,
+            compression_override: None,
+            cache_bypass: false,
+            content_storage_bypass: false,
+            include_think_tags: false,
+            client_ip: None,
+        }
+    }
+
+    /// One tool result: 120 passing tests and a summary, which RTK cuts to a few lines.
+    fn request() -> ConversationRequest {
+        let passing = (0..120).fold(String::new(), |mut acc, i| {
+            let _ = writeln!(acc, "test suite::case_{i:03} ... ok");
+            acc
+        });
+        ConversationRequest {
+            messages: vec![Message {
+                role: Role::User,
+                content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                    tool_use_id: "toolu_1".into(),
+                    content: format!(
+                        "running tests\n{passing}\ntest result: ok. 120 passed; 0 failed; 0 ignored\n"
+                    ),
+                    images: vec![],
+                    is_error: false,
+                    cache_control: None,
+                }]),
+            }],
+            ..Default::default()
+        }
+    }
+
+    async fn prepare(
+        pipeline: &PipelineState,
+        original: &ConversationRequest,
+    ) -> (
+        ConversationRequest,
+        OptimizationReport,
+        Option<CompressionMetrics>,
+    ) {
+        let mut report = OptimizationReport::default();
+        let (operation, metrics) = prepare_operation(
+            pipeline,
+            Operation::Conversation(original.clone()),
+            &envelope(),
+            0,
+            None,
+            &mut report,
+        )
+        .await
+        .expect("the operation is prepared");
+        let Operation::Conversation(prepared) = operation else {
+            panic!("a conversation stays a conversation");
+        };
+        (prepared, report, metrics)
+    }
+
+    fn json(request: &ConversationRequest) -> String {
+        serde_json::to_string(request).unwrap()
+    }
+
+    // Plausible wrong impl refuted: a shadow run that hands the pipeline a changed request,
+    // loses its outcome, records it as applied, or lets the `x-vkdg-tokens-saved` header claim
+    // tokens that were never removed.
+    #[tokio::test]
+    async fn shadow_mode_records_what_would_be_removed_and_sends_the_request_unchanged() {
+        let pipeline = pipeline_with(CompressionConfig {
+            shadow: true,
+            ..CompressionConfig::default()
+        });
+        let original = request();
+        let (sent, report, metrics) = prepare(&pipeline, &original).await;
+        assert_eq!(json(&sent), json(&original));
+        let outcome = report.compression.expect("a shadow outcome is recorded");
+        assert!(!outcome.applied);
+        assert!(outcome.input_bytes_after < outcome.input_bytes_before);
+        assert!(outcome.estimated_tokens_after < outcome.estimated_tokens_before);
+        assert_eq!(outcome.by_class.len(), 1);
+        assert_eq!(outcome.by_class[0].class, "test_output");
+        assert!(
+            metrics.is_none(),
+            "nothing was saved, so nothing is advertised"
+        );
+    }
+
+    // Plausible wrong impl refuted: a shadow flag that keeps measuring once compression is
+    // enabled (the savings would be recorded as not applied), or applied compression that no
+    // longer reports the tokens it removed.
+    #[tokio::test]
+    async fn enabled_compression_changes_the_request_and_reports_the_tokens_removed() {
+        let pipeline = pipeline_with(CompressionConfig {
+            enabled: true,
+            shadow: true,
+            ..CompressionConfig::default()
+        });
+        let original = request();
+        let (sent, report, metrics) = prepare(&pipeline, &original).await;
+        assert_ne!(json(&sent), json(&original));
+        let outcome = report.compression.expect("an applied outcome is recorded");
+        assert!(outcome.applied);
+        assert_eq!(
+            json(&sent).len() as u64,
+            outcome.input_bytes_after,
+            "the outcome describes the request that is sent"
+        );
+        let metrics = metrics.expect("a real change is advertised");
+        assert!(metrics.estimated_tokens_removed > 0);
+        assert_eq!(
+            metrics.estimated_tokens_removed,
+            outcome.estimated_tokens_before - outcome.estimated_tokens_after
+        );
+    }
+
+    // Plausible wrong impl refuted: measuring by default, which would put a compression outcome
+    // on every history row of a deployment that never asked for one.
+    #[tokio::test]
+    async fn the_default_policy_neither_changes_nor_measures_a_request() {
+        let pipeline = pipeline_with(CompressionConfig::default());
+        let original = request();
+        let (sent, report, metrics) = prepare(&pipeline, &original).await;
+        assert_eq!(json(&sent), json(&original));
+        assert!(report.compression.is_none());
+        assert!(metrics.is_none());
+    }
 }

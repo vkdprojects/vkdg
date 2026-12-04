@@ -50,6 +50,7 @@ connections:
 | `max_concurrent` | integer | no | `u32::MAX` | Maximum simultaneous in-flight requests |
 | `weight` | integer | no | `1` | Relative weight for `weighted` strategy |
 | `endpoint` | string | no | — | Which endpoint of the provider to use, when it has more than one. Only `kiro` today: `runtime` or `codewhisperer`. Refused for every other provider. |
+| `spend_limit` | object | no | none | Stops routing to this connection once its priced spend in a trailing window reaches a limit. See [spend_limit](#spend_limit). |
 
 ### provider values
 
@@ -68,6 +69,40 @@ Any registered provider plugin id is also accepted — see [providers.md](../plu
 - Exact match: `"gpt-4o"` matches only that model name.
 - Prefix match: `"claude-*"` matches any model name starting with `claude-`.
 - Multiple patterns are OR-ed: a request matches the connection if any pattern matches.
+
+### spend_limit
+
+A cap on what one connection may cost. Off unless set. It exists for an API-key connection that an unattended agent loop can drain while nobody is watching.
+
+```yaml
+connections:
+  - id: claude-api
+    provider: anthropic
+    auth:
+      type: api_key
+      env_var: ANTHROPIC_API_KEY
+    models: ["claude-*"]
+    spend_limit:
+      usd: 25            # stop at $25 of priced spend...
+      window_hours: 24   # ...inside any trailing 24 hours (1 to 720, default 24)
+```
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `usd` | number | yes | none | Dollars of priced spend at which the connection stops taking requests. Greater than 0. |
+| `window_hours` | integer | no | `24` | Length of the trailing window, 1 to 720 (30 days). |
+
+- Spend is the list-price cost the request history records for each finished response, plus the gateway's own summary calls made on that connection. A model with no list price counts as 0. Only the `anthropic` and `openai` providers declare prices, so subscription connections and compatible endpoints never trip a cap, and neither does an unpriced model of those two (Haiku 5.5 today).
+- Once the window holds `usd` or more, routing skips the connection and falls through to the next target. It returns when old spend leaves the window; spend is kept in one-minute steps and counted until its minute has fully aged out, so a cap never frees capacity early.
+- When every target for a request is capped, the client gets HTTP 402 with `error.type` `spend_cap_exceeded_error` (`spend_cap_exceeded` for OpenAI clients). The message names the connection that frees first, what it spent and how long until capacity returns. Anthropic and OpenAI SDKs do not retry a 402, unlike 429 and 5xx. A connection test from the console ignores the cap.
+- A cap changed in the file applies on reload without forgetting what was spent. `GET /admin/v1/connections` reports `spend_cap` (`limit_usd`, `window_hours`, `spent_usd`, `capped`, `resets_in_secs`; `null` without a cap) and `GET /admin/v1/accounts` reports the tightest one per API-key account. `PUT` and `PATCH` on `/admin/v1/connections/{id}` keep an existing cap. Set or change it in the config file; a gateway started from environment variables alone has no file and no cap.
+
+Limits you should know about:
+
+- A request already in flight is never cut, and the cap is checked when a request is routed, not while it runs. A burst can overshoot by the cost of whatever was in flight when the cap was reached.
+- Spend is the gateway's own count at list price, not the provider's bill. Fast mode, batch discounts and 1-hour cache writes are not reflected.
+- The count lives in memory. At startup it is refilled from the request history (the newest 10,000 finished rows by default), so spend older than that history is not counted after a restart. Live traffic from API keys with logging off (`no_log`) is counted, but their spend from before a restart is not, because they leave no history.
+- Fusion and prompt-chain routes are not priced, so they add nothing to the count; a prompt-chain step that names a capped connection is refused.
 
 ---
 
@@ -218,13 +253,32 @@ limits:
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `max_concurrent_requests` | integer | unlimited | Total concurrent requests gateway-wide; excess requests receive `429` |
-| `max_body_bytes` | integer | `33554432` (32 MiB) | Maximum request body size in bytes; larger bodies receive `413`. Read at startup; a reload does not change it |
+| `max_body_bytes` | integer | `33554432` (32 MiB) | Maximum request body size in bytes; larger bodies receive `413`. A compressed body is checked on the wire and again after decoding. Read at startup; a reload does not change it |
 
 Per-request timeouts are not configurable here: this gateway forwards SSE
 streams that can legitimately run for minutes, so no blanket request
 deadline is applied. The upstream client bounds only the connect phase
 (TCP + TLS + DNS) to fail fast on a dead or unreachable provider; once a
 response starts streaming, it runs to completion.
+
+### Compressed request bodies
+
+The data-plane `POST` endpoints decode `Content-Encoding: gzip` (also `x-gzip`), `deflate` and `zstd`, in any case. `deflate` means zlib framing, as RFC 9110 defines it; a bare deflate stream is refused. Concatenated gzip members and zstd frames count as one body. `identity`, or no header, leaves the body as sent. Any other coding (`br`, `compress`) and any list of codings (`gzip, zstd`) gets `415` with a message that names the supported list. A truncated or corrupt stream gets `400`.
+
+`max_body_bytes` applies twice, to the bytes on the wire and to the bytes after decoding. Decoding stops at the first byte over the limit, so a few kilobytes of zeros that expand without bound end in `413` after holding at most one limit of memory. A zstd frame that declares a window over 8 MiB, the limit RFC 9659 sets, gets `400`. Bodies over 64 KiB, on the wire or decoded, decode on the blocking thread pool.
+
+```bash
+# curl sends the gzipped bytes as they are; the header tells the gateway how to read them
+gzip -c request.json | curl -sS http://localhost:8080/v1/messages \
+  -H 'content-type: application/json' -H 'content-encoding: gzip' \
+  -H "x-api-key: $VKDG_KEY" --data-binary @-
+```
+
+This saves upload bandwidth and latency. It does not change what a provider bills: providers charge for tokens, so a compressed request costs what the same request costs uncompressed. The gateway does not compress what it sends to providers, or the SSE responses it streams back.
+
+Request history records `request_encoding`, `request_wire_bytes` and `request_decoded_bytes` for a request that arrived encoded. The gateway counts both sizes from the bytes it read and decoded; neither comes from a client header.
+
+Limitation: a client with a valid key can still send a few kilobytes that decode to the full `max_body_bytes` (32 MiB by default), and each such request holds that memory while it is decoded. Lower `max_body_bytes` if that matters.
 
 ---
 
@@ -265,6 +319,15 @@ efficiency:
 | `dedup` | Identical requests that arrive while one is in flight wait for it instead of calling upstream again. A leader that disconnects or fails with a retryable error hands the work to a follower. | A definitive upstream 4xx reaches the followers as that error, never as a success. Followers hold no connection slot. |
 | `compression` | Shortens new tool results (logs, long text) that are 500 characters or more. Skips errors, JSON, code, diffs and images. Each cut states how many bytes it removed. Earlier results are replayed byte for byte so the provider's prompt cache keeps matching. | Never touches the system prompt, `cache_control` blocks or the newest user message. |
 | `compaction` | Lossy. Once the request passes `trigger_tokens`, drops (`truncate`) or summarizes (`summarize`) the oldest turns down to `target_tokens`. Tool calls and their results are removed together. | Never splits a tool call from its result. A failed summary leaves the request unchanged. |
+
+Additions that target agent loops (large prompts, many parallel requests):
+
+| Setting | What it does | Cost and limits |
+|---|---|---|
+| `prefix_warmup` | When several requests on one account share a long prompt prefix (parallel agents forking one context), the first goes ahead and the others wait until its response starts, so they read the provider's prompt cache instead of each writing the whole prefix at 1.25x. `min_tokens` (default 30000) is the shared prefix size below which nothing is held; `max_wait_ms` (default 20000) bounds the wait. | Followers wait up to the first request's time to first byte. A follower keeps the connection it was routed to, so give `max_concurrent` room for the parallel forks. The console shows measured cache writes and reads for waiters; no saving is assumed. |
+| `compression.shadow` | Measures what compression would remove and records it as "not applied". The request is sent unchanged. Ignored once `compression.enabled` is on. | Costs CPU only. Shows what your traffic is made of (by class) before you decide to enable anything. |
+| `compression.dedupe_results` | Replaces a new tool result that is byte-identical to an earlier one (at least `dedupe_min_chars`, default 2000) with a pointer to the first occurrence. Needs `compression.enabled`; refused together with compaction. | Earlier results are never changed, so the provider's prompt cache keeps matching. |
+| `response_cache.unset_temperature_models` | Model patterns whose requests may be replayed or deduplicated when they carry no `temperature`. Needed for models that reject the parameter (Claude 5.x). | Every caller with the same request receives one sampled answer. Never applies to an explicit non-zero temperature. Agent traffic with tools or several turns is still never replayed. |
 
 Summaries (`strategy: summarize`) call a real model through the normal routing and credentials, so they cost tokens. The summary is sent as untrusted user content, its spend is recorded separately, and it is skipped for no-store requests. `summary.model` must be an explicit model id that one of your connections serves.
 

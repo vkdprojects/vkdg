@@ -142,6 +142,21 @@ pub enum VkdgError {
     #[error("budget exceeded: request estimated cost {estimated_usd} exceeds limit {limit_usd}")]
     BudgetExceeded { estimated_usd: f64, limit_usd: f64 },
 
+    /// Every connection that could have served the request has spent its
+    /// `spend_limit` for the trailing window. A cap is the operator's decision,
+    /// so the gateway refuses instead of routing around it, and the answer does
+    /// not change until old spend leaves the window (`resets_in_secs`). Mapped
+    /// to 402, which clients do not retry, unlike 429 and 5xx.
+    #[error("spend cap reached on connection {connection}: {detail}")]
+    SpendCapReached {
+        /// The capped connection that frees capacity first.
+        connection: String,
+        /// What was spent against the cap and when capacity returns, in words.
+        detail: String,
+        /// Seconds until that connection is under its cap again.
+        resets_in_secs: u64,
+    },
+
     #[error("no eligible connection")]
     NoEligibleConnection,
 
@@ -170,6 +185,12 @@ pub enum VkdgError {
     #[error("request body exceeds {limit_bytes} bytes")]
     BodyTooLarge { limit_bytes: u64 },
 
+    /// The request body carries a `Content-Encoding` the gateway does not decode:
+    /// an unknown coding, or several stacked. `supported` lists the codings it does
+    /// decode so a client can fix the request; the client's own value is never echoed.
+    #[error("unsupported content-encoding; supported: {supported}")]
+    UnsupportedContentEncoding { supported: String },
+
     /// The upstream rejected the stored refresh token outright (revoked, rotated
     /// by another client, or expired). Retrying cannot help; the account needs a
     /// fresh login. Carries the upstream status and message so logs say why.
@@ -191,11 +212,14 @@ impl VkdgError {
             VkdgError::AdmissionRejected { .. } => 429,
             VkdgError::CapabilityUnsupported { .. } => 400,
             VkdgError::BudgetExceeded { .. } => 402,
+            // 402: clients do not retry it, unlike 429 and 5xx.
+            VkdgError::SpendCapReached { .. } => 402,
             VkdgError::NoEligibleConnection | VkdgError::NoRouteMatched => 502,
             VkdgError::UpstreamError { code, .. } => *code,
             VkdgError::PluginError { .. } => 500,
             VkdgError::ConfigInvalid { .. } => 400,
             VkdgError::BodyTooLarge { .. } => 413,
+            VkdgError::UnsupportedContentEncoding { .. } => 415,
             // The client's request is fine; the gateway's stored login is dead.
             // 401 tells the operator to re-authenticate the account.
             VkdgError::CredentialRevoked { .. } => 401,

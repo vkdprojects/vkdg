@@ -153,25 +153,25 @@ pub fn assert_well_formed(messages: &[Message]) {
     assert_eq!(calls, answered, "every tool call needs its result");
 }
 
-fn marker_bytes(line: &str) -> Option<usize> {
-    line.trim_end()
-        .strip_prefix("[rtk: ")?
-        .strip_suffix(" bytes removed]")?
-        .parse()
-        .ok()
-}
-
-/// True when the kept lines of `output` plus the bytes its markers claim were removed add up to
-/// the length of `original`: every cut is stated exactly.
+/// True when the kept text of `output` plus the bytes its markers claim were removed add up to
+/// the length of `original`: every cut is stated exactly. A marker standing on its own line goes
+/// together with its line break; one inside a line goes alone.
+///
+/// Read with a regular expression, on purpose: it must not share code with the accounting the
+/// compressor does for itself.
 pub fn accounted(original: &str, output: &str) -> bool {
-    let (mut kept, mut removed) = (0_usize, 0_usize);
-    for line in output.split_inclusive('\n') {
-        match marker_bytes(line) {
-            Some(bytes) => removed += bytes,
-            None => kept += line.len(),
-        }
-    }
-    kept + removed == original.len()
+    let own_line = regex::Regex::new(r"(?m)^\[rtk: (\d+) bytes removed\](?:\n|\z)").unwrap();
+    let inline = regex::Regex::new(r"\[rtk: (\d+) bytes removed\]").unwrap();
+    let claim = |text: &str, pattern: &regex::Regex| -> usize {
+        pattern
+            .captures_iter(text)
+            .map(|found| found[1].parse::<usize>().unwrap())
+            .sum()
+    };
+    let after_own_lines = own_line.replace_all(output, "");
+    let claimed = claim(output, &own_line) + claim(&after_own_lines, &inline);
+    let kept = inline.replace_all(&after_own_lines, "").len();
+    kept + claimed == original.len()
 }
 
 /// `f(0)`, `f(1)`, ... `f(count - 1)` concatenated.

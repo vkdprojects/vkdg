@@ -23,7 +23,11 @@ use vkdg_provider_sdk::{
 
 use crate::{
     error::{AdminError, AdminErrorResponse},
-    handlers::{session::get_session, usage::LocalUsage},
+    handlers::{
+        session::get_session,
+        spend::{spend_cap_view, tightest, SpendCapView},
+        usage::LocalUsage,
+    },
     router::AdminState,
 };
 
@@ -253,6 +257,11 @@ pub struct AccountSummary {
     /// accounts and when the totals could not be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     local_usage: Option<LocalUsage>,
+    /// The spend cap of the connection an API-key account is served by, with what
+    /// has been spent against it; when several connections serve the account, the
+    /// one that is capped or closest to its cap. Omitted when none has a cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spend_cap: Option<SpendCapView>,
 }
 
 #[derive(Serialize)]
@@ -289,6 +298,7 @@ impl From<&Account> for AccountSummary {
             auth_method: (a.extra.get("auth_method").map(String::as_str) == Some("api_key"))
                 .then_some("api_key"),
             local_usage: None,
+            spend_cap: None,
         }
     }
 }
@@ -883,6 +893,9 @@ pub async fn list_accounts(State(state): State<AdminState>, headers: HeaderMap) 
                     .map(|c| c.id.0.as_str())
                     .collect();
                 item.local_usage = state.request_log.local_usage(&connections, now_ms);
+                item.spend_cap = tightest(connections.iter().filter_map(|id| {
+                    spend_cap_view(&state, &vkdg_core::ConnectionId((*id).to_owned()))
+                }));
             }
             let total = items.len();
             Json(serde_json::json!({ "items": items, "total": total })).into_response()
@@ -2261,6 +2274,7 @@ mod tests {
             max_concurrent: None,
             weight: None,
             tags: vec![],
+            spend_limit: None,
         })
         .unwrap();
         let done = login(&state, &h, Some(&other.id)).await;
@@ -2585,5 +2599,65 @@ mod tests {
         let third = find(&login.id);
         assert!(third.get("local_usage").is_none(), "{third}");
         assert!(third.get("auth_method").is_none(), "{third}");
+    }
+
+    // Refutes: the cap missing from the account card (the spend line the card shows would then
+    // sit beside no limit), shown on an account whose connection has none, or built from a
+    // connection that belongs to another account.
+    #[tokio::test]
+    async fn api_key_accounts_carry_their_connections_spend_cap() {
+        let (mut state, _store) = keyed_state_with_gateway();
+        let h = authed(&state);
+        let (capped, conn_capped) = add_api_key(&state, &h, "key-one-secret").await;
+        let (plain, conn_plain) = add_api_key(&state, &h, "key-two-secret").await;
+
+        // The config file gives the first account's connection a cap.
+        let gateway = state.gateway_store.clone().unwrap();
+        let mut def = gateway
+            .load()
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|c| c.id == conn_capped)
+            .unwrap();
+        def.spend_limit = Some(vkdg_config::SpendLimitDef {
+            usd: 5.0,
+            window_hours: 24,
+        });
+        gateway.upsert_connection(&def).unwrap();
+        crate::handlers::connections::rebuild_and_push(&state).unwrap();
+
+        // The data plane has spent more than that on it, and on the other connection too.
+        let catalog = Arc::new(vkdg_connections::ConnectionCatalog::new(vec![]));
+        let now = vkdg_connections::spend::now_ms();
+        for (connection, microdollars) in [(&conn_capped, 6_000_000), (&conn_plain, 90_000_000)] {
+            catalog.spend().record(
+                &vkdg_core::ConnectionId(connection.clone()),
+                microdollars,
+                now,
+            );
+        }
+        state.catalog = Some(catalog);
+
+        let (status, list, raw) = body_json(list_accounts(State(state.clone()), h).await).await;
+        assert_eq!(status, StatusCode::OK, "{raw}");
+        let find = |id: &str| {
+            list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        let cap = find(&capped)["spend_cap"].clone();
+        assert_eq!(cap["limit_usd"], 5.0);
+        assert_eq!(cap["window_hours"], 24);
+        assert_eq!(cap["spent_usd"], 6.0);
+        assert_eq!(cap["capped"], true);
+        assert!(cap["resets_in_secs"].is_u64(), "{cap}");
+
+        let other = find(&plain);
+        assert!(other.get("spend_cap").is_none(), "{other}");
     }
 }

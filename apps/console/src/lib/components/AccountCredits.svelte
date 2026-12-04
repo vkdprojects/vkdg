@@ -6,6 +6,7 @@
   import Badge from './Badge.svelte';
   import UsageWindows from './UsageWindows.svelte';
   import LocalUsage from './LocalUsage.svelte';
+  import SpendCapLine from './SpendCapLine.svelte';
 
   /**
    * Renders an account's plan credits honestly: a real meter when the
@@ -13,6 +14,7 @@
    * didn't, and nothing at all when the provider has no credits concept.
    * An API-key account also gets what this gateway itself counted for it
    * (LocalUsage), under the provider's own figures and never in their place.
+   * A spend cap on its connection shows below that (SpendCapLine), counted the same way.
    * Shared by the provider detail, overview and accounts pages so the three
    * screens agree on what "credits" means.
    */
@@ -80,11 +82,14 @@
       <Badge status="unknown" label={m.plan_limits_unavailable()} />
     {/if}
   </div>
-{:else if variant === 'compact' && !account.local_usage}
+{:else if variant === 'compact' && !account.local_usage && !account.spend_cap}
   <span class="no-credits">—</span>
 {/if}
 {#if account.local_usage}
   <LocalUsage {account} {variant} />
+{/if}
+{#if account.spend_cap}
+  <SpendCapLine cap={account.spend_cap} {variant} />
 {/if}
 
 <style>

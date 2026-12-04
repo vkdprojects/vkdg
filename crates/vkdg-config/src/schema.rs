@@ -45,6 +45,29 @@ pub struct ConnectionDef {
     /// Free-form labels, e.g. `[primary]`, `[fast, cheap]`.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Stops routing to this connection once the priced spend counted for it in
+    /// a trailing window reaches `usd`. Omitted = no cap. Written to the store
+    /// only when set, so a binary that predates the field still reads the store
+    /// after a rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_limit: Option<SpendLimitDef>,
+}
+
+/// The `spend_limit:` of a connection. The numbers are checked when the config
+/// snapshot is built (`vkdg_connections::SpendLimit::new`), not when parsed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendLimitDef {
+    /// Dollars of priced spend at which the connection stops taking requests.
+    /// Greater than 0.
+    pub usd: f64,
+    /// Length of the trailing window in hours, 1 to 720. Defaults to 24.
+    #[serde(default = "default_window_hours")]
+    pub window_hours: u32,
+}
+
+fn default_window_hours() -> u32 {
+    vkdg_connections::spend::DEFAULT_WINDOW_HOURS
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

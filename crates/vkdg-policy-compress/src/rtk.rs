@@ -10,11 +10,15 @@
 //! - results flagged `is_error`, results shorter than `min_chars` (default 500) and results that
 //!   already carry an `[rtk: N bytes removed]` marker are left alone (the last one makes RTK
 //!   idempotent);
+//! - ANSI colour codes and redrawn progress lines are removed before the text is classified, so
+//!   coloured test output is still recognised and a coloured diff is still protected;
 //! - structured data (JSON), unified diffs and source code are protected: never rewritten by
 //!   default. Whitespace-only JSON minification is available as an explicit opt-in;
-//! - text that matches no known tool-output class is left alone;
+//! - text that matches no known tool-output class is only tidied: it loses terminal noise, the
+//!   middle of lines longer than 16 KiB and runs of ten or more identical lines, and nothing else;
 //! - a rewrite is kept only when it is at least 10% smaller than the original, so it never
-//!   grows, and every cut says how many bytes it removed.
+//!   grows, and every cut says how many bytes it removed: the figures in its markers add up to
+//!   exactly the bytes that are missing.
 //!
 //! How much a pack saves depends entirely on the output it meets; no figure is promised.
 
@@ -24,10 +28,11 @@ use vkdg_operations::{ContentBlock, ConversationRequest, MessageContent, Role};
 use crate::{
     class::{detect_class, ContentClass},
     estimate::estimate_request_tokens,
-    mark::{is_marked, marker},
+    mark::{is_marked, reconcile},
     metrics::CompressionMetrics,
     packs,
     registry::PackRegistry,
+    tidy::{cap_long_lines, strip_terminal_noise},
     CompressionError, Compressor,
 };
 
@@ -90,21 +95,18 @@ impl RtkCompressor {
         content.len() < self.min_chars || content.chars().count() < self.min_chars
     }
 
-    /// Runs the pack registered for `class`; a cut the pack did not annotate gets a marker.
-    fn cut(&self, class: &ContentClass, content: &str) -> Option<String> {
+    /// Runs the pack registered for `class` on `cleaned` (the result without terminal noise,
+    /// lines over 16 KiB capped) and makes the rewrite state every byte it dropped from
+    /// `content`: a cut the pack did not annotate, or the noise stripped before it, gets a
+    /// marker. `None` when nothing changed or the pack cannot account for what it removed.
+    fn cut(&self, class: &ContentClass, content: &str, cleaned: &str) -> Option<String> {
         let pack = self.registry.find_for_class(class)?;
-        let mut out = pack.apply(content);
+        let capped = cap_long_lines(cleaned);
+        let out = pack.apply(&capped);
         if out == content {
             return None;
         }
-        if !is_marked(&out) {
-            let removed = content.len().checked_sub(out.len())?;
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push_str(&marker(removed));
-        }
-        Some(out)
+        reconcile(content, out)
     }
 
     /// The rewrite of one tool result, or `None` to send it unchanged.
@@ -117,16 +119,18 @@ impl RtkCompressor {
         if is_error || self.is_short(content) || is_marked(content) {
             return None;
         }
-        let class = detect_class(content);
+        // Terminal noise goes first, so coloured output is still recognised for what it is.
+        let cleaned = strip_terminal_noise(content);
+        let class = detect_class(&cleaned);
         let rewritten = if class == ContentClass::JsonOutput {
             if !self.minify_json {
                 return None;
             }
             packs::json::minify(content)?
-        } else if class.is_protected() || class == ContentClass::Generic {
+        } else if class.is_protected() {
             return None;
         } else {
-            self.cut(&class, content)?
+            self.cut(&class, content, &cleaned)?
         };
         let saved = content.len().checked_sub(rewritten.len())?;
         (saved > 0 && saved * 100 >= content.len() * MIN_SAVING_PERCENT).then_some(rewritten)
@@ -675,5 +679,113 @@ mod tests {
         let (_, untouched) = c.compress(request(vec![user("hello")]), 0).unwrap();
         assert!(untouched.lossless);
         assert_eq!(untouched.estimated_tokens_removed, 0);
+    }
+
+    fn coloured_cargo_tests(n: usize) -> String {
+        let mut out = String::from("running tests\n");
+        for i in 0..n {
+            let _ = writeln!(out, "test suite::case_{i:03} ... \u{1b}[32mok\u{1b}[0m");
+        }
+        let _ = write!(
+            out,
+            "\ntest result: \u{1b}[32mok\u{1b}[0m. {n} passed; 0 failed; 0 ignored\n"
+        );
+        out
+    }
+
+    // Plausible wrong impl refuted: classifying before the colour codes are stripped, so coloured
+    // test output (every line ends in an escape sequence) is never recognised and never
+    // shortened; or stripping them without saying so, so the markers stop adding up.
+    #[test]
+    fn coloured_test_output_is_recognised_and_every_removed_byte_is_accounted() {
+        let c = RtkCompressor::default();
+        let text = coloured_cargo_tests(80);
+        let out = c
+            .compress_tool_result(&text, false)
+            .expect("coloured test output shrinks");
+        assert!(!out.contains('\u{1b}'), "colour codes are gone");
+        assert!(out.contains("test result: ok. 80 passed; 0 failed; 0 ignored"));
+        assert!(!out.contains(" ... ok"));
+        assert!(accounted(&text, &out), "{out}");
+        assert!(c.compress_tool_result(&out, false).is_none(), "idempotent");
+    }
+
+    // Plausible wrong impl refuted: tidying colour codes only after the class is known, so a
+    // coloured diff, which looks like nothing until the codes are gone, is rewritten.
+    #[test]
+    fn a_coloured_diff_is_still_protected() {
+        let mut diff = String::from(
+            "\u{1b}[1mdiff --git a/src/lib.rs b/src/lib.rs\u{1b}[0m\n\u{1b}[36m@@ -1,60 +1,60 @@\u{1b}[0m\n",
+        );
+        for i in 0..80 {
+            let _ = writeln!(
+                diff,
+                "\u{1b}[31m-    let old_{i} = {i};\u{1b}[0m\n\u{1b}[32m+    let new_{i} = {i} + 1;\u{1b}[0m"
+            );
+        }
+        assert!(RtkCompressor::with_min_chars(0)
+            .compress_tool_result(&diff, false)
+            .is_none());
+    }
+
+    // Plausible wrong impl refuted: keeping every frame of a redrawn progress bar, or dropping
+    // the frames without saying how many bytes they were.
+    #[test]
+    fn a_redrawn_progress_line_keeps_its_last_frame_and_states_the_rest() {
+        let frames: String = (0..50).fold(String::new(), |mut acc, i| {
+            use std::fmt::Write as _;
+            let _ = write!(acc, "progress {i:02}%\r");
+            acc
+        });
+        let text = format!("{frames}done\n");
+        // 50 frames of 13 bytes, then "done\n".
+        assert_eq!(text.len(), 50 * 13 + 5);
+        let out = RtkCompressor::default()
+            .compress_tool_result(&text, false)
+            .expect("the frames shrink");
+        assert_eq!(out, "done\n[rtk: 650 bytes removed]");
+    }
+
+    // Plausible wrong impl refuted: leaving a 40 KB minified line whole because no pack knows
+    // its class, or cutting the lines around it, or miscounting what was cut.
+    #[test]
+    fn a_minified_blob_line_keeps_its_ends_and_the_lines_around_it() {
+        let blob = "x".repeat(40_000);
+        let text = format!("start\n{blob}\nend\n");
+        let out = RtkCompressor::default()
+            .compress_tool_result(&text, false)
+            .expect("a 40 KB line shrinks");
+        // The line is 40_001 bytes with its terminator; the first 8_192 and the last 2_048
+        // stay, so 40_001 - 8_192 - 2_048 = 29_761 go.
+        assert!(out.starts_with(&format!(
+            "start\n{}[rtk: 29761 bytes removed]",
+            "x".repeat(8_192)
+        )));
+        assert!(out.ends_with(&format!("{}\nend\n", "x".repeat(2_047))));
+        assert!(accounted(&text, &out));
+    }
+
+    // Plausible wrong impl refuted: tidying unclassified text more than documented (here by
+    // eating a run's last lines, which are the tail context) or less (leaving a heartbeat loop).
+    #[test]
+    fn unclassified_text_loses_only_a_long_run_of_identical_lines() {
+        let heartbeat = "heartbeat ok\n".repeat(30);
+        let text = format!("alpha\nbeta\ngamma\n{heartbeat}delta\nepsilon\nzeta\neta\n");
+        let out = RtkCompressor::with_min_chars(0)
+            .compress_tool_result(&text, false)
+            .expect("a run of 30 identical lines shrinks");
+        // The first of 30 lines of 13 bytes stays; the other 29 x 13 = 377 bytes go.
+        assert_eq!(
+            out,
+            "alpha\nbeta\ngamma\nheartbeat ok\n[rtk: 377 bytes removed]\ndelta\nepsilon\nzeta\neta\n"
+        );
+        // Nine identical lines are not a run.
+        let short = format!(
+            "alpha\nbeta\ngamma\n{}delta\nepsilon\nzeta\neta\n",
+            "retry\n".repeat(9)
+        );
+        assert!(RtkCompressor::with_min_chars(0)
+            .compress_tool_result(&short, false)
+            .is_none());
     }
 }

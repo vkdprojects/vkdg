@@ -3,9 +3,12 @@
 //! `detect_class` looks for the signature of a known kind of tool output, strongest evidence
 //! first, and answers `Generic` when it finds none. Structured data (JSON), diffs and source
 //! code are recognised before any log-like class so that they are never mistaken for one:
-//! those classes are *protected*, RTK leaves their exact bytes alone.
+//! those classes are *protected*, RTK leaves their exact bytes alone. A test runner's output is
+//! recognised before a stack trace, so a run that prints a backtrace is still a test run.
 
 use serde::de::IgnoredAny;
+
+use crate::noise::is_build_noise;
 
 /// Classifies a text blob so the correct `FilterPack` can be applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +29,10 @@ pub enum ContentClass {
     HexDump,
     /// Program text in any language. Detected so it is never mistaken for a log.
     SourceCode,
+    /// Build and install logs that are mostly progress lines (`Compiling`, `Downloading`, ...).
+    BuildLog,
+    /// `grep -rn` and `rg -n` hits: `path:line:text`.
+    GrepOutput,
 }
 
 impl ContentClass {
@@ -45,10 +52,10 @@ pub fn detect_class(text: &str) -> ContentClass {
         ContentClass::JsonOutput
     } else if is_diff(text) {
         ContentClass::Diff
-    } else if is_stack_trace(text) {
-        ContentClass::StackTrace
     } else if is_test_output(text) {
         ContentClass::TestOutput
+    } else if is_stack_trace(text) {
+        ContentClass::StackTrace
     } else if is_typescript_build(text) {
         ContentClass::TypeScriptBuild
     } else if is_eslint(text) {
@@ -57,6 +64,12 @@ pub fn detect_class(text: &str) -> ContentClass {
         ContentClass::NpmAudit
     } else if is_git_status(text) {
         ContentClass::GitStatus
+    } else if is_build_log(text) {
+        ContentClass::BuildLog
+    } else if is_grep_output(text) {
+        ContentClass::GrepOutput
+    } else if is_git_log_full(text) {
+        ContentClass::GitLog
     } else if looks_like_source(text) {
         ContentClass::SourceCode
     } else if is_git_log(text) {
@@ -99,7 +112,7 @@ fn is_json_lines(text: &str) -> bool {
 }
 
 /// `@@ -12,7 +12,8 @@` style hunk header.
-fn is_hunk_header(line: &str) -> bool {
+pub(crate) fn is_hunk_header(line: &str) -> bool {
     line.strip_prefix("@@ -")
         .and_then(|rest| rest.split_once(" @@"))
         .is_some_and(|(ranges, _)| ranges.contains(" +"))
@@ -147,7 +160,28 @@ fn is_test_output(text: &str) -> bool {
     let pytest = text.lines().any(|line| {
         line.starts_with("==") && (line.contains(" passed") || line.contains(" failed"))
     });
-    cargo || jest || pytest
+    cargo || jest || pytest || is_go_test(text)
+}
+
+/// `go test`: at least two package results (`ok  \tpkg\t0.1s`, `FAIL\tpkg`,
+/// `?   \tpkg\t[no test files]`) or the per-test lines of `-v`.
+fn is_go_test(text: &str) -> bool {
+    let (mut packages, mut verbose) = (0_usize, 0_usize);
+    for line in text.lines() {
+        let leading = line.trim_start();
+        if ["ok  \t", "FAIL\t", "?   \t"]
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        {
+            packages += 1;
+        } else if line.starts_with("=== RUN")
+            || leading.starts_with("--- PASS:")
+            || leading.starts_with("--- FAIL:")
+        {
+            verbose += 1;
+        }
+    }
+    packages >= 2 || verbose >= 4
 }
 
 fn is_typescript_build(text: &str) -> bool {
@@ -186,6 +220,72 @@ fn is_git_status(text: &str) -> bool {
         })
 }
 
+/// Most lines are build or install progress (`Compiling`, `Downloading`, a package unpacked):
+/// at least eight of them and two in five of the non-blank lines.
+fn is_build_log(text: &str) -> bool {
+    let (mut noise, mut total) = (0_usize, 0_usize);
+    for line in nonblank(text) {
+        total += 1;
+        if is_build_noise(line) {
+            noise += 1;
+        }
+    }
+    noise >= 8 && noise * 100 >= total * 40
+}
+
+/// Text that reports a problem instead of quoting a file: a column number (`12:5: ...`, the
+/// shape of compiler and linter messages) or an `error:` / `warning:` label.
+fn is_diagnostic_text(body: &str) -> bool {
+    let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 && body[digits..].starts_with(':') {
+        return true;
+    }
+    let label = body.trim_start();
+    ["error", "warning", "fatal error", "note", "info", "hint"]
+        .iter()
+        .any(|word| {
+            label
+                .strip_prefix(word)
+                .is_some_and(|after| after.starts_with(':') || after.starts_with('['))
+        })
+}
+
+/// The file of a `grep -n` or `rg -n` hit, `path:12:text`, or of a `dir/file:text` hit. The path
+/// has no whitespace; a numbered hit needs a `.` or `/` in it, so `12:30:45 message` log lines
+/// and `host:8080:` are not hits. Compiler and linter messages are not hits either (see
+/// [`is_diagnostic_text`]).
+pub(crate) fn grep_path(line: &str) -> Option<&str> {
+    let colon = line.find(':')?;
+    let path = &line[..colon];
+    if path.is_empty() || path.contains(char::is_whitespace) {
+        return None;
+    }
+    let rest = &line[colon + 1..];
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let numbered = (1..=9).contains(&digits) && rest[digits..].starts_with(':');
+    let (body, file_like) = if numbered {
+        (
+            &rest[digits + 1..],
+            path.contains('.') || path.contains('/'),
+        )
+    } else {
+        (rest, path.contains('/'))
+    };
+    (file_like && !is_diagnostic_text(body)).then_some(path)
+}
+
+/// At least ten lines, nine in ten of them hits of a recursive search.
+fn is_grep_output(text: &str) -> bool {
+    let (mut hits, mut total) = (0_usize, 0_usize);
+    for line in nonblank(text) {
+        total += 1;
+        if grep_path(line).is_some() {
+            hits += 1;
+        }
+    }
+    total >= 10 && hits * 100 >= total * 90
+}
+
 /// Every non-blank line starts with an abbreviated commit hash and a space (`git log --oneline`).
 fn is_git_log(text: &str) -> bool {
     let mut count = 0_usize;
@@ -197,6 +297,27 @@ fn is_git_log(text: &str) -> bool {
         count += 1;
     }
     count >= 10
+}
+
+/// `commit <hash>` (40 or 64 hex digits), optionally followed by ref decorations: the first line
+/// of an entry of the default `git log` format.
+pub(crate) fn is_commit_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("commit ") else {
+        return false;
+    };
+    let hex = rest.bytes().take_while(u8::is_ascii_hexdigit).count();
+    (hex == 40 || hex == 64) && rest[hex..].chars().next().map_or(true, char::is_whitespace)
+}
+
+/// The default `git log` format: at least five entries, the first line of the text one of them.
+fn is_git_log_full(text: &str) -> bool {
+    nonblank(text).next().is_some_and(is_commit_line)
+        && text
+            .lines()
+            .filter(|line| is_commit_line(line))
+            .take(5)
+            .count()
+            == 5
 }
 
 /// Most lines look like `service  | message` (`docker compose logs`).
@@ -234,22 +355,33 @@ fn is_hex_dump(text: &str) -> bool {
     count >= 16
 }
 
-/// At least ten lines, every one a path without spaces.
-fn is_file_list(text: &str) -> bool {
-    let mut count = 0_usize;
-    for line in nonblank(text) {
-        let path = line.trim();
-        let path_like = !path.contains(char::is_whitespace)
-            && (path.starts_with('/')
-                || path.starts_with("./")
-                || path.starts_with("../")
-                || (path.contains('/') && !path.contains("://")));
-        if !path_like {
-            return false;
-        }
-        count += 1;
+/// One entry of a file listing: a rooted path (spaces allowed, as in `./My Notes/a b.md`), a
+/// relative path without spaces that contains a slash, or a line of `tree` branch art.
+pub(crate) fn is_listed_path(line: &str) -> bool {
+    let path = line.trim();
+    if path.contains("── ") {
+        return true;
     }
-    count >= 10
+    let rooted = ["/", "./", "../", "~/"]
+        .iter()
+        .any(|root| path.starts_with(root))
+        && !path.starts_with("//")
+        && !path.starts_with("/*")
+        && !path.contains(": ");
+    rooted || (!path.contains(char::is_whitespace) && path.contains('/') && !path.contains("://"))
+}
+
+/// At least ten lines, all but one in twenty of them paths: `find` or `tree` output, with the odd
+/// `find: ... Permission denied` line tolerated.
+fn is_file_list(text: &str) -> bool {
+    let (mut listed, mut total) = (0_usize, 0_usize);
+    for line in nonblank(text) {
+        total += 1;
+        if is_listed_path(line) {
+            listed += 1;
+        }
+    }
+    total >= 10 && (total - listed) * 100 <= total * 5
 }
 
 /// A transcript that starts with a shell prompt line (`$ cmd`).
@@ -332,7 +464,7 @@ fn strip_line_number(line: &str) -> &str {
         .map_or(line, str::trim_start)
 }
 
-fn is_code_line(line: &str) -> bool {
+pub(crate) fn is_code_line(line: &str) -> bool {
     let line = strip_line_number(line.trim());
     CODE_STARTS.iter().any(|prefix| line.starts_with(prefix))
         || (line.starts_with("from ") && line.contains(" import "))
@@ -513,5 +645,115 @@ mod tests {
         assert!(ContentClass::SourceCode.is_protected());
         assert!(!ContentClass::TestOutput.is_protected());
         assert!(!ContentClass::Generic.is_protected());
+    }
+
+    // Plausible wrong impl refuted: a stack-trace rule that runs first and claims a test run
+    // because its backtrace has frames, so the passing lines of the run are never dropped.
+    #[test]
+    fn a_test_run_with_a_backtrace_is_still_a_test_run() {
+        let frames = repeat(4, |i| {
+            format!("   {i}: std::panicking::begin_panic\n             at /rustc/abc/library/std/src/panicking.rs:{i}:5\n")
+        });
+        let run = format!(
+            "running 3 tests\ntest a ... ok\ntest b ... FAILED\ntest c ... ok\n\nfailures:\n\n---- b stdout ----\nthread 'b' panicked at src/lib.rs:5:9:\nboom: Error\nstack backtrace:\n{frames}\ntest result: FAILED. 2 passed; 1 failed; 0 ignored\n"
+        );
+        assert_eq!(detect_class(&run), ContentClass::TestOutput);
+    }
+
+    // Plausible wrong impl refuted: recognising `go test` only by a package line, so a verbose
+    // run (no package line until the end) goes unclassified, or one lone `ok` line is a test run.
+    #[test]
+    fn go_test_output_is_recognised_quiet_or_verbose() {
+        let quiet = "ok  \tgithub.com/a/b\t0.011s\nok  \tgithub.com/a/c\t0.020s\n?   \tgithub.com/a/d\t[no test files]\n";
+        assert_eq!(detect_class(quiet), ContentClass::TestOutput);
+        let verbose = "=== RUN   TestA\n--- PASS: TestA (0.00s)\n=== RUN   TestB\n--- FAIL: TestB (0.00s)\n    b_test.go:9: want 1\nFAIL\n";
+        assert_eq!(detect_class(verbose), ContentClass::TestOutput);
+        assert_ne!(
+            detect_class("ok  \tonly one package\n"),
+            ContentClass::TestOutput
+        );
+    }
+
+    // Plausible wrong impl refuted: calling any text that mentions the status words a build
+    // log, or missing a log that is progress lines plus a few warnings.
+    #[test]
+    fn build_logs_are_mostly_progress_lines() {
+        let cargo = repeat(40, |i| format!("   Compiling crate{i} v1.0.{i}\n"))
+            + "warning: unused variable: `x`\n    Finished `dev` profile in 3.2s\n";
+        assert_eq!(detect_class(&cargo), ContentClass::BuildLog);
+        let npm = repeat(30, |i| {
+            format!("npm warn deprecated pkg{i}@1.0.0: no longer supported\n")
+        }) + "added 523 packages in 12s\n";
+        assert_eq!(detect_class(&npm), ContentClass::BuildLog);
+        let prose =
+            "The team was Compiling notes. Updating the plan. Checking in daily.\n".repeat(3);
+        assert_eq!(detect_class(&prose), ContentClass::Generic);
+    }
+
+    // Plausible wrong impl refuted: grep hits mistaken for source (they end in `;` and `{`), so
+    // the listing is protected and never shortened; or logs, YAML and compiler messages
+    // mistaken for hits, so findings and timestamps would be capped per "file".
+    #[test]
+    fn grep_hits_are_not_source_and_logs_yaml_and_diagnostics_are_not_hits() {
+        let hits = repeat(30, |i| {
+            format!(
+                "src/module_{i}/lib.rs:{}:    let value = compute({i});\n",
+                i + 3
+            )
+        });
+        assert_eq!(detect_class(&hits), ContentClass::GrepOutput);
+        let unnumbered = repeat(30, |i| format!("./src/m{i}.rs:pub fn run() {{\n"));
+        assert_eq!(detect_class(&unnumbered), ContentClass::GrepOutput);
+
+        let yaml = repeat(30, |i| format!("key_{i}: value {i}\n"));
+        assert_eq!(detect_class(&yaml), ContentClass::Generic);
+        let clock = repeat(30, |i| format!("12:30:{i:02} request {i} served\n"));
+        assert_ne!(detect_class(&clock), ContentClass::GrepOutput);
+        let gcc = repeat(30, |i| {
+            format!(
+                "src/a{i}.c:{}:5: error: expected ';' before '}}' token\n",
+                i + 1
+            )
+        });
+        assert_ne!(detect_class(&gcc), ContentClass::GrepOutput);
+        let go_build = repeat(30, |i| {
+            format!("./main{i}.go:{}:2: undefined: helper\n", i + 1)
+        });
+        assert_ne!(detect_class(&go_build), ContentClass::GrepOutput);
+        let mypy = repeat(30, |i| {
+            format!("pkg/m{i}.py:{}: error: Incompatible types\n", i + 1)
+        });
+        assert_ne!(detect_class(&mypy), ContentClass::GrepOutput);
+        let urls = repeat(30, |i| {
+            format!("see https://example.test/page/{i}: notes\n")
+        });
+        assert_ne!(detect_class(&urls), ContentClass::GrepOutput);
+    }
+
+    // Plausible wrong impl refuted: a path list that tolerates no stray line (one `find` error
+    // among thousands of paths disqualifies it) or no space in a path.
+    #[test]
+    fn file_lists_tolerate_spaces_in_names_and_a_stray_line_or_two() {
+        let mut find = repeat(60, |i| format!("./docs/chapter {i}/My Notes.md\n"));
+        find.push_str("find: './secret': Permission denied\n");
+        assert_eq!(detect_class(&find), ContentClass::FileList);
+        let tree = ".\n".to_owned()
+            + &repeat(40, |i| format!("├── file{i}.rs\n"))
+            + "\n1 directory, 40 files\n";
+        assert_eq!(detect_class(&tree), ContentClass::FileList);
+        let comments = repeat(30, |i| format!("// comment number {i}\n"));
+        assert_ne!(detect_class(&comments), ContentClass::FileList);
+    }
+
+    // Plausible wrong impl refuted: a git log detector that only knows `--oneline`, leaving the
+    // default format, the one agents mostly run, unrecognised.
+    #[test]
+    fn full_format_git_log_is_a_git_log() {
+        let log = repeat(8, |i| {
+            format!("commit {i:040x}\nAuthor: A Dev <dev@example.test>\nDate:   Mon Nov 3 10:00:0{i} 2025 +0000\n\n    Fix thing {i}\n\n")
+        });
+        assert_eq!(detect_class(&log), ContentClass::GitLog);
+        assert!(!is_commit_line("commit abc"));
+        assert!(!is_commit_line(&format!("commit {:040x}-extra", 7)));
     }
 }

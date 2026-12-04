@@ -308,6 +308,7 @@ mod tests {
             limits: None,
             observe: None,
             global_system_prompt: None,
+            efficiency: Default::default(),
         };
         let snap = vkdg_config::ConfigSnapshot::build(1, cfg).unwrap();
         let (_tx, rx) = tokio::sync::watch::channel(std::sync::Arc::new(snap));
@@ -326,6 +327,7 @@ mod tests {
             connection_tester: None,
             gateway_store: None,
             config_tx: None,
+            efficiency: None,
         }
     }
 

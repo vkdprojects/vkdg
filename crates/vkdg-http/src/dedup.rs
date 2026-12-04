@@ -1,64 +1,146 @@
-//! Request deduplication layer.
+//! Request deduplication: concurrent identical requests share one upstream call.
 //!
-//! When N concurrent identical requests arrive (same model + messages hash),
-//! only the first goes upstream. The others wait for the in-flight result
-//! and receive the same response.
+//! The first request for a key is the *leader*: it alone goes upstream. Requests
+//! that arrive while it runs are *followers*: they wait for the leader's outcome
+//! and answer with it instead of paying for the same call again.
 //!
-//! This prevents thundering-herd on cache misses and reduces upstream load
-//! during bursts of identical requests (common in eval pipelines and CI).
+//! The wait is built to fail safe:
 //!
-//! Implementation: `tokio::sync::Notify` per in-flight key.
+//! - The outcome is a `tokio::sync::watch` value, not a notification. A follower
+//!   that starts waiting after the leader finished still sees it, so there is no
+//!   lost wake-up to hang on.
+//! - The leader is an RAII [`Leader`]. If its request is cancelled or panics, drop
+//!   marks the flight abandoned and frees the key, so followers are released at
+//!   once instead of waiting for a result that cannot come.
+//! - Every wait has a deadline.
+//!
+//! What a follower does with each ending (answer, retry, fall back) is policy and
+//! lives in `crate::efficiency`; this module only keeps the flights.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use parking_lot::Mutex;
-use tokio::sync::Notify;
+use tokio::sync::watch;
+use tokio::time::Instant;
+use vkdg_core::VkdgError;
 
-/// A deduplication key for a request (e.g. SHA-256 of model + messages).
-pub type DedupKey = String;
+/// A successful upstream response, as handed to followers.
+#[derive(Debug, Clone)]
+pub struct SharedResponse {
+    pub status: u16,
+    pub body: Bytes,
+}
 
-/// Tracks in-flight requests by key.
+/// What a leader finished with.
+#[derive(Debug, Clone)]
+pub enum Outcome {
+    /// The leader's response; followers answer with the same bytes.
+    Response(SharedResponse),
+    /// The leader failed in a way a retry cannot change (the upstream rejected the
+    /// request itself); followers fail the same way instead of repeating the call.
+    Failed(VkdgError),
+}
+
+/// The value of a flight's `watch` channel.
+#[derive(Debug, Clone)]
+enum State {
+    Pending,
+    Done(Outcome),
+    /// The leader ended without an outcome to share: cancelled, panicked, or
+    /// failed in a way another attempt may not.
+    Abandoned,
+}
+
+struct Flight {
+    state: watch::Sender<State>,
+}
+
+impl Flight {
+    /// Settle a still-pending flight; later calls change nothing. Wakes every
+    /// follower, present or future.
+    fn settle(&self, next: State) {
+        self.state.send_if_modified(|state| {
+            if matches!(state, State::Pending) {
+                *state = next;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+/// The keys currently in flight.
 pub struct DedupTable {
-    in_flight: Mutex<HashMap<DedupKey, Arc<Notify>>>,
+    flights: Mutex<HashMap<String, Arc<Flight>>>,
+}
+
+/// What [`DedupTable::join`] made of a request.
+pub enum Join {
+    /// First for its key: go upstream, and [`publish`](Leader::publish) the result.
+    Leader(Leader),
+    /// An identical request is running: wait for it.
+    Follower(Follower),
+    /// `max_in_flight` keys are already running; this request runs on its own.
+    Full,
 }
 
 impl DedupTable {
     pub fn new() -> Self {
         Self {
-            in_flight: Mutex::new(HashMap::new()),
+            flights: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Try to register as the first caller for this key.
+    /// Register a request for `key`.
     ///
-    /// Returns `(true, notify)` if this caller should proceed upstream.
-    /// Returns `(false, notify)` if a duplicate is already in-flight; the
-    /// caller should `notify.notified().await` then retry from cache.
-    ///
-    /// The first caller **must** call [`complete`](Self::complete) when done
-    /// (success or failure) to wake waiting duplicates.
-    pub fn register(&self, key: &DedupKey) -> (bool, Arc<Notify>) {
-        let mut map = self.in_flight.lock();
-        if let Some(n) = map.get(key) {
-            (false, Arc::clone(n))
-        } else {
-            let n = Arc::new(Notify::new());
-            map.insert(key.clone(), Arc::clone(&n));
-            (true, Arc::clone(&n))
+    /// Joining a flight never counts against `max_in_flight`; only a new key does,
+    /// so a burst of identical requests cannot fill the table.
+    pub fn join(table: &Arc<Self>, key: &str, max_in_flight: usize) -> Join {
+        let mut flights = table.flights.lock();
+        if let Some(existing) = flights.get(key) {
+            // A flight that finished with nothing a follower can use is left over
+            // from a leader still winding down; start a new one over it.
+            let joinable = {
+                let state = existing.state.borrow();
+                !matches!(&*state, State::Abandoned | State::Done(Outcome::Failed(_)))
+            };
+            if joinable {
+                return Join::Follower(Follower {
+                    state: existing.state.subscribe(),
+                });
+            }
+            flights.remove(key);
         }
-    }
-
-    /// Mark a key complete and wake all waiters.
-    pub fn complete(&self, key: &DedupKey) {
-        let mut map = self.in_flight.lock();
-        if let Some(n) = map.remove(key) {
-            n.notify_waiters();
+        if flights.len() >= max_in_flight {
+            return Join::Full;
         }
+        let flight = Arc::new(Flight {
+            state: watch::channel(State::Pending).0,
+        });
+        flights.insert(key.to_owned(), Arc::clone(&flight));
+        Join::Leader(Leader {
+            table: Arc::clone(table),
+            key: key.to_owned(),
+            flight,
+        })
     }
 
     pub fn in_flight_count(&self) -> usize {
-        self.in_flight.lock().len()
+        self.flights.lock().len()
+    }
+
+    /// Requests parked on a flight right now, across all keys: how many callers
+    /// are being saved an upstream call at this moment. Also lets a test wait until
+    /// a follower is really waiting instead of sleeping and hoping.
+    pub fn follower_count(&self) -> usize {
+        self.flights
+            .lock()
+            .values()
+            .map(|flight| flight.state.receiver_count())
+            .sum()
     }
 }
 
@@ -68,69 +150,74 @@ impl Default for DedupTable {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The request that runs upstream for its key. Dropping it, however the request
+/// ends, abandons the flight (unless an outcome was published) and frees the key.
+pub struct Leader {
+    table: Arc<DedupTable>,
+    key: String,
+    flight: Arc<Flight>,
+}
 
-    // Plausible wrong impl: second register returns (true, _) instead of (false, _)
-    #[test]
-    fn second_registration_returns_false() {
-        let t = DedupTable::new();
-        let (first, _) = t.register(&"key1".to_string());
-        let (second, _) = t.register(&"key1".to_string());
-        assert!(first, "first caller must be flagged as first");
-        assert!(!second, "second caller must be flagged as duplicate");
-    }
-
-    // Plausible wrong impl: complete() doesn't remove the key, count stays at 1
-    #[test]
-    fn complete_removes_key() {
-        let t = DedupTable::new();
-        t.register(&"key1".to_string());
-        assert_eq!(t.in_flight_count(), 1);
-        t.complete(&"key1".to_string());
-        assert_eq!(t.in_flight_count(), 0);
-    }
-
-    // Plausible wrong impl: different keys treated as the same
-    #[test]
-    fn different_keys_are_independent() {
-        let t = DedupTable::new();
-        let (f1, _) = t.register(&"key1".to_string());
-        let (f2, _) = t.register(&"key2".to_string());
-        assert!(f1 && f2, "different keys must both be first");
-    }
-
-    // Plausible wrong impl: notify_waiters not called on complete, waiters hang forever
-    #[tokio::test]
-    async fn complete_wakes_waiters() {
-        let t = Arc::new(DedupTable::new());
-        let (_, notify) = t.register(&"key".to_string());
-        let t2 = Arc::clone(&t);
-        // Clone so the future owns the Arc and lives 'static in the spawn.
-        let notify2 = Arc::clone(&notify);
-        let h = tokio::spawn(async move {
-            // Create the Notified future inside the task — it borrows from notify2
-            // which is owned by the closure, satisfying 'static.
-            tokio::time::timeout(std::time::Duration::from_millis(200), notify2.notified())
-                .await
-                .expect("waiter must be notified within 200ms");
-        });
-        // Yield to let the spawned task poll notified() at least once before we
-        // fire complete(); tokio::sync::Notify is edge-triggered.
-        tokio::task::yield_now().await;
-        t2.complete(&"key".to_string());
-        h.await.unwrap();
-    }
-
-    // After complete, new register for same key should be first again
-    #[test]
-    fn re_register_after_complete_is_first() {
-        let t = DedupTable::new();
-        let (first, _) = t.register(&"key1".to_string());
-        assert!(first);
-        t.complete(&"key1".to_string());
-        let (first2, _) = t.register(&"key1".to_string());
-        assert!(first2, "after complete, next registration must be first");
+impl Leader {
+    /// Hand `outcome` to every follower, now and later. Only the first call
+    /// counts. The key stays registered until the leader is dropped, so a request
+    /// arriving in between shares the outcome instead of starting a second call.
+    pub fn publish(&self, outcome: Outcome) {
+        self.flight.settle(State::Done(outcome));
     }
 }
+
+impl Drop for Leader {
+    fn drop(&mut self) {
+        // Free the key and release followers under one lock, so `join` never sees
+        // a flight that is about to be abandoned.
+        let mut flights = self.table.flights.lock();
+        if flights
+            .get(&self.key)
+            .is_some_and(|f| Arc::ptr_eq(f, &self.flight))
+        {
+            flights.remove(&self.key);
+        }
+        self.flight.settle(State::Abandoned);
+    }
+}
+
+/// A request waiting on a leader.
+pub struct Follower {
+    state: watch::Receiver<State>,
+}
+
+/// How a follower's wait ended.
+#[derive(Debug)]
+pub enum Waited {
+    /// The leader published this.
+    Done(Outcome),
+    /// The leader ended without an outcome; the follower may try again.
+    Abandoned,
+    /// The deadline passed with the leader still running.
+    TimedOut,
+}
+
+impl Follower {
+    /// Wait for the leader until `deadline`.
+    pub async fn wait(mut self, deadline: Instant) -> Waited {
+        let settled = tokio::time::timeout_at(
+            deadline,
+            self.state.wait_for(|s| !matches!(s, State::Pending)),
+        )
+        .await;
+        match settled {
+            Err(_) => Waited::TimedOut,
+            // Unreachable while `Leader::drop` settles the flight; a vanished
+            // sender is an ended flight all the same.
+            Ok(Err(_)) => Waited::Abandoned,
+            Ok(Ok(state)) => match &*state {
+                State::Done(outcome) => Waited::Done(outcome.clone()),
+                State::Abandoned | State::Pending => Waited::Abandoned,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

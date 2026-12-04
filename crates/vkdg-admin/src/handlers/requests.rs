@@ -13,6 +13,7 @@ use http::{HeaderMap, StatusCode};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use vkdg_core::efficiency::{DeliverySource, OptimizationReport};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExcludedInfo {
@@ -77,6 +78,50 @@ pub struct RequestRecord {
     /// Kiro provider reported a `contextUsageEvent`. Absent for all other providers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_usage_pct: Option<f64>,
+    /// What the gateway did with this request besides forwarding it: where the
+    /// response came from (upstream, response cache, deduplicated), the cache
+    /// and dedup outcomes, compression and summarisation. Content-free. Absent
+    /// for a plain upstream request and for rows written by an older build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optimization: Option<OptimizationReport>,
+    /// Short reference to the conversation: the first 16 hex digits of the
+    /// gateway's SHA-256 session key, never the client's own session header.
+    /// Absent when no conversation could be identified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ref: Option<String>,
+    /// The model name exactly as the client sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_requested: Option<String>,
+    /// Milliseconds from the start of the request to the first response-body
+    /// bytes the gateway released. Measured; absent when no body was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttfb_ms: Option<i64>,
+    /// Milliseconds from the start of the request to the first content of a
+    /// streamed response (a text, reasoning or tool-call fragment). Measured;
+    /// absent for a response that was not streamed or carried no content,
+    /// never estimated from other timings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<i64>,
+}
+
+impl RequestRecord {
+    /// True when the response body replays bytes an earlier upstream call
+    /// produced (the response cache, or another request's shared result)
+    /// instead of coming from this request's own upstream call. Its usage
+    /// frames belong to that earlier call: they are never new provider usage.
+    pub fn replayed(&self) -> bool {
+        self.optimization
+            .as_ref()
+            .is_some_and(|o| o.delivery != DeliverySource::Upstream)
+    }
+}
+
+/// First-byte and first-content times measured while a response body was sent.
+/// A value is `None` when it was not measured, never a guess.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResponseTiming {
+    pub ttfb_ms: Option<i64>,
+    pub ttft_ms: Option<i64>,
 }
 
 /// Status of a row whose response body is still being sent.
@@ -175,6 +220,11 @@ impl RequestLog {
     /// per-connection usage totals (see [`usage`]). A row settled that way is
     /// final: a later `finish` changes neither it nor the totals, so the two
     /// cannot drift apart.
+    ///
+    /// A row whose body was replayed (see [`RequestRecord::replayed`]) takes no
+    /// tokens, cost, cache usage or context usage from the arguments: the body
+    /// repeats an earlier call's usage frames. `timing` records the first-byte
+    /// and first-content times the body measured.
     pub fn finish(
         &self,
         id: &str,
@@ -183,6 +233,7 @@ impl RequestLog {
         price: Option<&vkdg_core::pricing::ModelPrice>,
         stop_reason: Option<String>,
         context_usage_pct: Option<f64>,
+        timing: ResponseTiming,
     ) {
         let mut conn = self.conn.lock();
         let Ok((json, settled)) = conn.query_row(
@@ -198,6 +249,13 @@ impl RequestLog {
         let Ok(mut r) = serde_json::from_str::<RequestRecord>(&json) else {
             return;
         };
+        let replayed = r.replayed();
+        let tokens = if replayed {
+            vkdg_core::pricing::BilledTokens::default()
+        } else {
+            tokens
+        };
+        let context_usage_pct = context_usage_pct.filter(|_| !replayed);
         if tokens.input + tokens.output > 0 {
             r.input_tokens = Some(tokens.input);
             r.output_tokens = Some(tokens.output);
@@ -215,6 +273,8 @@ impl RequestLog {
         if let Some(pct) = context_usage_pct {
             r.context_usage_pct = Some(pct);
         }
+        r.ttfb_ms = timing.ttfb_ms.or(r.ttfb_ms);
+        r.ttft_ms = timing.ttft_ms.or(r.ttft_ms);
         if r.status == STATUS_PENDING {
             if let Some(status) = status {
                 status.clone_into(&mut r.status);
@@ -260,6 +320,32 @@ impl RequestLog {
         };
         let mut records: Vec<RequestRecord> = rows
             .unwrap_or_default()
+            .iter()
+            .filter_map(|j| serde_json::from_str(j).ok())
+            .collect();
+        let has_more = records.len() > limit;
+        records.truncate(limit);
+        (records, has_more)
+    }
+
+    /// Newest first, finished rows only (a row still streaming has no outcome
+    /// to count yet). Returns at most `limit` rows and whether older ones
+    /// remain. The lock is released before the rows are decoded, so reading a
+    /// large window never stalls the request path that writes them.
+    pub fn settled(&self, limit: usize) -> (Vec<RequestRecord>, bool) {
+        let fetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let rows: Vec<String> = {
+            let conn = self.conn.lock();
+            conn.prepare(
+                "SELECT record FROM requests WHERE status != ?1 ORDER BY seq DESC LIMIT ?2",
+            )
+            .and_then(|mut st| {
+                st.query_map(rusqlite::params![STATUS_PENDING, fetch], |r| r.get(0))?
+                    .collect()
+            })
+            .unwrap_or_default()
+        };
+        let mut records: Vec<RequestRecord> = rows
             .iter()
             .filter_map(|j| serde_json::from_str(j).ok())
             .collect();
@@ -366,6 +452,7 @@ mod tests {
             logins: None,
             gateway_store: None,
             config_tx: None,
+            efficiency: None,
         }
     }
 
@@ -419,6 +506,11 @@ mod tests {
             cache_read_tokens: None,
             cache_write_tokens: None,
             context_usage_pct: None,
+            optimization: None,
+            session_ref: None,
+            model_requested: None,
+            ttfb_ms: None,
+            ttft_ms: None,
         });
         state.request_log.push(&RequestRecord {
             request_id: "req-2".into(),
@@ -441,6 +533,11 @@ mod tests {
             cache_read_tokens: None,
             cache_write_tokens: None,
             context_usage_pct: None,
+            optimization: None,
+            session_ref: None,
+            model_requested: None,
+            ttfb_ms: None,
+            ttft_ms: None,
         });
         let headers = authed_headers(&state);
         let resp = list_requests(
@@ -482,6 +579,11 @@ mod tests {
             cache_read_tokens: None,
             cache_write_tokens: None,
             context_usage_pct: None,
+            optimization: None,
+            session_ref: None,
+            model_requested: None,
+            ttfb_ms: None,
+            ttft_ms: None,
         }
     }
 
@@ -528,6 +630,7 @@ mod tests {
             ..BilledTokens::default()
         };
         let price = ModelPrice::new("m", 3_000_000, 15_000_000);
+        let timing = ResponseTiming::default();
         log.finish(
             "streamed",
             t(11, 4),
@@ -535,10 +638,35 @@ mod tests {
             Some(&price),
             None,
             None,
+            timing,
         );
-        log.finish("dropped", t(11, 1), Some("cancelled"), None, None, None);
-        log.finish("failed", t(0, 0), Some("failed"), Some(&price), None, None);
-        log.finish("unknown", t(1, 1), Some("completed"), None, None, None);
+        log.finish(
+            "dropped",
+            t(11, 1),
+            Some("cancelled"),
+            None,
+            None,
+            None,
+            timing,
+        );
+        log.finish(
+            "failed",
+            t(0, 0),
+            Some("failed"),
+            Some(&price),
+            None,
+            None,
+            timing,
+        );
+        log.finish(
+            "unknown",
+            t(1, 1),
+            Some("completed"),
+            None,
+            None,
+            None,
+            timing,
+        );
 
         let r = log.get("streamed").unwrap();
         assert_eq!(r.status, "completed");
@@ -570,6 +698,7 @@ mod tests {
             cache_read,
             cache_write,
         };
+        let timing = ResponseTiming::default();
         log.finish(
             "cached",
             tokens(200, 100),
@@ -577,8 +706,17 @@ mod tests {
             None,
             None,
             None,
+            timing,
         );
-        log.finish("cold", tokens(0, 0), Some("completed"), None, None, None);
+        log.finish(
+            "cold",
+            tokens(0, 0),
+            Some("completed"),
+            None,
+            None,
+            None,
+            timing,
+        );
         let r = log.get("cached").unwrap();
         assert_eq!(
             (r.cache_read_tokens, r.cache_write_tokens),
@@ -611,5 +749,184 @@ mod tests {
             (back.cache_read_tokens, back.cache_write_tokens),
             (Some(7), Some(9))
         );
+    }
+
+    fn replayed_record(id: &str) -> RequestRecord {
+        let mut r = record(id, STATUS_PENDING);
+        // A summary made before the request was replayed was really spent.
+        let summary = serde_json::from_value(serde_json::json!({
+            "model": "haiku", "connection_id": "c", "status": "completed",
+            "input_tokens": 500, "output_tokens": 50, "latency_ms": 200
+        }))
+        .unwrap();
+        r.optimization = Some(OptimizationReport {
+            delivery: DeliverySource::ResponseCache,
+            summary: Some(summary),
+            ..OptimizationReport::default()
+        });
+        r
+    }
+
+    // A cache hit's body repeats the usage frames of the call that produced
+    // it. Settling them made every replay look like billable provider usage.
+    #[test]
+    fn a_replayed_row_takes_no_provider_usage_but_still_settles() {
+        use vkdg_core::pricing::{BilledTokens, ModelPrice};
+        let log = RequestLog::new();
+        log.push(&replayed_record("hit"));
+        log.push(&record("fresh", STATUS_PENDING));
+        let stale = BilledTokens {
+            input: 900,
+            output: 40,
+            cache_read: 800,
+            cache_write: 50,
+        };
+        let price = ModelPrice::new("m", 3_000_000, 15_000_000);
+        for id in ["hit", "fresh"] {
+            log.finish(
+                id,
+                stale,
+                Some("completed"),
+                Some(&price),
+                Some("end_turn".into()),
+                Some(61.0),
+                ResponseTiming::default(),
+            );
+        }
+
+        let hit = log.get("hit").unwrap();
+        assert_eq!(hit.status, "completed", "a replay still has an outcome");
+        assert_eq!(hit.stop_reason.as_deref(), Some("end_turn"));
+        assert!(hit.duration_ms.is_some());
+        assert_eq!(
+            (hit.input_tokens, hit.output_tokens, hit.cost_microdollars),
+            (None, None, None)
+        );
+        assert_eq!(
+            (
+                hit.cache_read_tokens,
+                hit.cache_write_tokens,
+                hit.context_usage_pct
+            ),
+            (None, None, None)
+        );
+        let kept = hit.optimization.as_ref().and_then(|o| o.summary.as_ref());
+        assert_eq!(
+            kept.map(|s| (s.input_tokens, s.output_tokens)),
+            Some((Some(500), Some(50))),
+            "the summary's spend survives the replay's settlement"
+        );
+        let fresh = log.get("fresh").unwrap();
+        assert_eq!(
+            (fresh.input_tokens, fresh.cache_read_tokens),
+            (Some(900), Some(800))
+        );
+        assert!(fresh.cost_microdollars.is_some());
+    }
+
+    // First-byte and first-content times are only ever what the body measured:
+    // a body with no stream has no first-token time, and it is not a zero.
+    #[test]
+    fn finish_records_measured_timing_and_leaves_the_rest_absent() {
+        use vkdg_core::pricing::BilledTokens;
+        let log = RequestLog::new();
+        log.push(&record("streamed", STATUS_PENDING));
+        log.push(&record("json", STATUS_PENDING));
+        log.push(&record("silent", STATUS_PENDING));
+        let none = BilledTokens::default();
+        let finish = |id: &str, timing| {
+            log.finish(id, none, Some("completed"), None, None, None, timing);
+        };
+        finish(
+            "streamed",
+            ResponseTiming {
+                ttfb_ms: Some(180),
+                ttft_ms: Some(950),
+            },
+        );
+        finish(
+            "json",
+            ResponseTiming {
+                ttfb_ms: Some(2_400),
+                ttft_ms: None,
+            },
+        );
+        finish("silent", ResponseTiming::default());
+
+        let s = log.get("streamed").unwrap();
+        assert_eq!((s.ttfb_ms, s.ttft_ms), (Some(180), Some(950)));
+        let j = log.get("json").unwrap();
+        assert_eq!((j.ttfb_ms, j.ttft_ms), (Some(2_400), None));
+        let n = log.get("silent").unwrap();
+        assert_eq!((n.ttfb_ms, n.ttft_ms), (None, None));
+    }
+
+    // Rows written before the efficiency fields existed must still load, a
+    // plain upstream row must not grow keys it has no use for, and the
+    // delivery source travels as the snake_case words the console reads.
+    #[test]
+    fn efficiency_fields_are_optional_on_the_wire_and_absent_when_unused() {
+        use vkdg_core::efficiency::DedupOutcome;
+        let plain = serde_json::to_value(record("plain", "completed")).unwrap();
+        for key in [
+            "optimization",
+            "session_ref",
+            "model_requested",
+            "ttfb_ms",
+            "ttft_ms",
+        ] {
+            assert!(plain.get(key).is_none(), "{key} written for a plain row");
+        }
+        let back: RequestRecord = serde_json::from_value(plain).unwrap();
+        assert!(!back.replayed());
+
+        let wire = serde_json::json!({
+            "request_id": "r",
+            "model": "m",
+            "api_type": "anthropic",
+            "status": "completed",
+            "started_at_ms": 1,
+            "optimization": {
+                "delivery": "deduplicated",
+                "dedup": "follower",
+                "dedup_wait_ms": 12
+            },
+            "session_ref": "0123456789abcdef",
+            "model_requested": "alias",
+            "ttfb_ms": 5,
+            "ttft_ms": 9
+        });
+        let r: RequestRecord = serde_json::from_value(wire).unwrap();
+        assert!(r.replayed());
+        let report = r.optimization.as_ref().unwrap();
+        assert_eq!(report.dedup, Some(DedupOutcome::Follower));
+        assert_eq!(report.dedup_wait_ms, Some(12));
+        assert_eq!(r.session_ref.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(r.model_requested.as_deref(), Some("alias"));
+        assert_eq!((r.ttfb_ms, r.ttft_ms), (Some(5), Some(9)));
+
+        let round = serde_json::to_value(replayed_record("hit")).unwrap();
+        assert_eq!(round["optimization"]["delivery"], "response_cache");
+    }
+
+    // Statistics must not count a response that is still being sent.
+    #[test]
+    fn settled_returns_finished_rows_newest_first() {
+        let log = RequestLog::new();
+        for (id, status) in [
+            ("a", "completed"),
+            ("b", STATUS_PENDING),
+            ("c", "failed"),
+            ("d", "completed"),
+        ] {
+            log.push(&record(id, status));
+        }
+        let (rows, more) = log.settled(10);
+        let ids: Vec<&str> = rows.iter().map(|r| r.request_id.as_str()).collect();
+        assert_eq!(ids, ["d", "c", "a"], "pending row left out, newest first");
+        assert!(!more);
+        let (rows, more) = log.settled(2);
+        assert_eq!(rows.len(), 2);
+        assert!(more, "an older settled row remains");
     }
 }

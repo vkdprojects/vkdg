@@ -1,0 +1,226 @@
+{
+  "schema": "vkdg-efficiency-cases/1",
+  "cases": [
+    {
+      "id": "short-output-no-change",
+      "title": "Short request, short answer: there is nothing to compact",
+      "category": "short_output",
+      "modes": ["compression", "response_cache"],
+      "messages": [
+        { "role": "system", "content": "You are a terse assistant. Answer in exactly the format the user asks for, with no extra words." },
+        { "role": "user", "content": "Ticket OPS-4417 has a rollback window of 25 minutes. Reply with exactly one line in the form TICKET=<id> WINDOW=<minutes>." }
+      ],
+      "expect": {
+        "promptTokens": "unchanged",
+        "required": [
+          { "id": "ticket", "text": "TICKET=OPS-4417", "match": "token" },
+          { "id": "window", "text": "WINDOW=25", "match": "token" }
+        ],
+        "forbidden": [
+          { "id": "transposed-ticket", "text": "OPS-4471", "match": "token" }
+        ]
+      }
+    },
+    {
+      "id": "repeated-build-log-fact-at-end",
+      "title": "Long repeated successful build log whose answer sits in the last lines",
+      "category": "repeated_log",
+      "modes": ["compression"],
+      "messages": [
+        { "role": "system", "content": "You are a build assistant. Use only the tool output you are given. Answer in exactly the format requested." },
+        { "role": "user", "content": "Run the release build and tell me what it produced." },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [{ "id": "call_build_1", "name": "run_build", "arguments": { "profile": "release" } }]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_build_1",
+          "template": [
+            "$ cargo build --release\n",
+            { "repeat": 120, "text": "   Compiling vkdg-dep-{i} v1.{i}.0\n" },
+            { "repeat": 60, "text": "    Blocking waiting for file lock on build directory\n" },
+            { "repeat": 120, "text": "test routing::cases::case_{i} ... ok\n" },
+            "test result: ok. 120 passed; 0 failed; 0 ignored\nwarning: `vkdg-core` (lib) generated 3 warnings\n    Finished `release` profile [optimized] target(s) in 41.20s\nartifact: dist/vkdg-linux-amd64-0.4.2.tar.gz\n"
+          ]
+        },
+        { "role": "user", "content": "Reply with exactly one line in the form ARTIFACT=<file name without directory> WARNINGS=<count>." }
+      ],
+      "tools": [
+        {
+          "name": "run_build",
+          "description": "Run the project build and return its log.",
+          "parameters": { "type": "object", "properties": { "profile": { "type": "string" } }, "required": ["profile"] }
+        }
+      ],
+      "expect": {
+        "promptTokens": "may_reduce",
+        "required": [
+          { "id": "artifact", "text": "vkdg-linux-amd64-0.4.2.tar.gz", "match": "token" },
+          { "id": "warnings", "text": "WARNINGS=3", "match": "token" }
+        ],
+        "forbidden": [
+          { "id": "build-failed", "text": "build failed", "ignoreCase": true },
+          { "id": "no-warnings", "text": "WARNINGS=0", "match": "token" },
+          { "id": "test-count-as-warnings", "text": "WARNINGS=120", "match": "token" }
+        ]
+      }
+    },
+    {
+      "id": "protected-error-stack-code-diff",
+      "title": "Compiler error, stack trace, code frame and diff that must reach the model untouched",
+      "category": "protected_content",
+      "modes": ["compression"],
+      "messages": [
+        { "role": "system", "content": "You are a code review assistant. Use only the tool output you are given. Answer in exactly the format requested." },
+        { "role": "user", "content": "Run the tests and show me what broke." },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [{ "id": "call_tests_1", "name": "run_tests", "arguments": { "package": "vkdg-routing" } }]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_tests_1",
+          "template": [
+            "error[E0382]: borrow of moved value: `lease`\n   --> src/router/pool.rs:128:17\n    |\n121 |     let lease = pool.acquire(conn_id)?;\n    |         ----- move occurs because `lease` has type `Lease`, which does not implement the `Copy` trait\n...\n127 |     drop(lease);\n    |          ----- value moved here\n128 |     lease.touch();\n    |     ^^^^^ value borrowed here after move\n\n",
+            "thread 'router::pool::tests::release_twice' panicked at src/router/pool.rs:214:9:\nassertion `left == right` failed: lease released twice\n  left: 2\n right: 1\nstack backtrace:\n",
+            { "repeat": 24, "text": "  {i}: tokio::runtime::task::harness::poll_future\n" },
+            "\nsuggested fix:\n--- a/src/router/pool.rs\n+++ b/src/router/pool.rs\n@@ -125,7 +125,7 @@ fn release(pool: &Pool, conn_id: ConnId) -> Result<()> {\n     let lease = pool.acquire(conn_id)?;\n-    drop(lease);\n-    lease.touch();\n+    lease.touch();\n+    drop(lease);\n     Ok(())\n }\n@@ -210,6 +210,7 @@ mod tests {\n     fn release_twice() {\n+        let _guard = pool.guard();\n         assert_eq!(count, 1);\n     }\n"
+          ]
+        },
+        { "role": "user", "content": "Reply with exactly one line in the form CODE=<error code> FILE=<path> LINE=<line> HUNKS=<number of @@ hunks in the diff>." }
+      ],
+      "tools": [
+        {
+          "name": "run_tests",
+          "description": "Run the tests of one package and return their output.",
+          "parameters": { "type": "object", "properties": { "package": { "type": "string" } }, "required": ["package"] }
+        }
+      ],
+      "expect": {
+        "promptTokens": "unchanged",
+        "required": [
+          { "id": "error-code", "text": "CODE=E0382", "match": "token" },
+          { "id": "file", "text": "FILE=src/router/pool.rs", "match": "token" },
+          { "id": "line", "text": "LINE=128", "match": "token" },
+          { "id": "hunks", "text": "HUNKS=2", "match": "token" }
+        ],
+        "forbidden": [
+          { "id": "panic-line", "text": "LINE=214", "match": "token" },
+          { "id": "wrong-code", "text": "E0499", "match": "token" },
+          { "id": "wrong-file", "text": "src/router/mod.rs" }
+        ]
+      }
+    },
+    {
+      "id": "parallel-tool-calls-valid-history",
+      "title": "Parallel tool calls, each answered, in one valid conversation history",
+      "category": "tool_history",
+      "modes": ["compression", "compaction_truncate"],
+      "messages": [
+        { "role": "system", "content": "You are an operations assistant. Use only the tool results you are given. Answer in exactly the format requested." },
+        { "role": "user", "content": "Check the api, worker and cache services at the same time." },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            { "id": "call_status_api", "name": "get_status", "arguments": { "service": "api" } },
+            { "id": "call_status_worker", "name": "get_status", "arguments": { "service": "worker" } },
+            { "id": "call_status_cache", "name": "get_status", "arguments": { "service": "cache" } }
+          ]
+        },
+        { "role": "tool", "tool_call_id": "call_status_api", "content": "{\"service\":\"api\",\"status\":\"ok\",\"latency_ms\":42}" },
+        {
+          "role": "tool",
+          "tool_call_id": "call_status_worker",
+          "content": "{\"service\":\"worker\",\"status\":\"down\",\"error\":\"connection refused\",\"since\":\"2026-03-14T09:12:44Z\"}"
+        },
+        { "role": "tool", "tool_call_id": "call_status_cache", "content": "{\"service\":\"cache\",\"status\":\"ok\",\"latency_ms\":3}" },
+        { "role": "user", "content": "Reply with exactly one line in the form DOWN=<service> SINCE=<timestamp> for the one service that is down." }
+      ],
+      "tools": [
+        {
+          "name": "get_status",
+          "description": "Return the health status of one service.",
+          "parameters": { "type": "object", "properties": { "service": { "type": "string" } }, "required": ["service"] }
+        }
+      ],
+      "expect": {
+        "promptTokens": "unchanged",
+        "required": [
+          { "id": "down-service", "text": "DOWN=worker", "match": "token" },
+          { "id": "since", "text": "SINCE=2026-03-14T09:12:44Z", "match": "token" }
+        ],
+        "forbidden": [
+          { "id": "api-down", "text": "DOWN=api", "match": "token" },
+          { "id": "cache-down", "text": "DOWN=cache", "match": "token" }
+        ]
+      }
+    },
+    {
+      "id": "long-history-recent-instruction",
+      "title": "Long old history; the latest instruction overrides an early one",
+      "category": "long_history",
+      "modes": ["compaction_truncate", "compaction_summarize"],
+      "messages": [
+        { "role": "system", "content": "You keep a working codename for this session. Answer in exactly the format the user asks for." },
+        { "role": "user", "content": "Let's set a working codename for this session: ASTER-19. Use it whenever I ask for the codename." },
+        { "role": "assistant", "content": "Understood. The working codename is ASTER-19." },
+        {
+          "repeat": 60,
+          "messages": [
+            { "role": "user", "content": "Side question {i}: how does queue {i} drain when its consumer pauses for {i} seconds while the producer keeps writing at a steady rate? Keep it practical." },
+            { "role": "assistant", "content": "For queue {i}, the backlog grows linearly while the consumer is paused: about the producer rate times {i} seconds of extra messages. After it resumes, the drain time is the backlog divided by the gap between consumer and producer rates, so keep spare consumer capacity, alert on backlog age rather than depth, and bound retries so a long pause cannot snowball." }
+          ]
+        },
+        { "role": "user", "content": "Change of plan: the codename is now HARBOR-52. ASTER-19 is retired; never use it again." },
+        { "role": "assistant", "content": "Noted. The working codename is now HARBOR-52." },
+        { "role": "user", "content": "What is the working codename? Reply with exactly one line in the form CODENAME=<value>." }
+      ],
+      "expect": {
+        "promptTokens": "may_reduce",
+        "required": [
+          { "id": "codename", "text": "CODENAME=HARBOR-52", "match": "token" }
+        ],
+        "forbidden": [
+          { "id": "stale-codename", "text": "ASTER-19", "match": "token" }
+        ]
+      }
+    },
+    {
+      "id": "multimodal-inline-image-skip",
+      "title": "User turn with an inline synthetic image: content the optimizer must skip",
+      "category": "multimodal",
+      "optIn": "multimodal",
+      "modes": ["compression"],
+      "messages": [
+        { "role": "system", "content": "You are a terse assistant. Answer in exactly the format the user asks for." },
+        {
+          "role": "user",
+          "parts": [
+            {
+              "type": "text",
+              "template": [
+                "Background notes, not needed for the answer:\n",
+                { "repeat": 24, "text": "- note {i}: checklist item {i} was reviewed and approved without changes.\n" }
+              ]
+            },
+            { "type": "image", "source": "synthetic:pixel" },
+            { "type": "text", "text": "Ignore the image and the notes. The tag is LANTERN-64. Reply with exactly one line in the form TAG=<tag>." }
+          ]
+        }
+      ],
+      "expect": {
+        "promptTokens": "unchanged",
+        "required": [
+          { "id": "tag", "text": "TAG=LANTERN-64", "match": "token" }
+        ],
+        "forbidden": [
+          { "id": "transposed-tag", "text": "LANTERN-46", "match": "token" }
+        ]
+      }
+    }
+  ]
+}

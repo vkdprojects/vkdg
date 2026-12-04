@@ -44,7 +44,9 @@ pub fn parse_outbound_ip(text: &str) -> Result<IpAddr, VkdgError> {
 ///
 /// A value that is present but unusable is an error, never `None`: an account the operator pinned
 /// to an address must not quietly leave by the default route.
-pub fn outbound_ip(extra: &HashMap<String, String>) -> Result<Option<IpAddr>, VkdgError> {
+pub fn outbound_ip<S: std::hash::BuildHasher>(
+    extra: &HashMap<String, String, S>,
+) -> Result<Option<IpAddr>, VkdgError> {
     extra
         .get(OUTBOUND_IP_KEY)
         .map(|value| parse_outbound_ip(value))

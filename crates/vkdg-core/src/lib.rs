@@ -1,3 +1,5 @@
+pub mod efficiency;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -76,7 +78,12 @@ pub struct RequestEnvelope {
     pub mode_pack_override: Option<String>,   // X-VKDG-Mode
     pub compression_override: Option<String>, // X-VKDG-Compression: "none"|"caveman"|"rtk"|"stacked"
     pub cache_bypass: bool,                   // X-VKDG-Cache: none
-    pub include_think_tags: bool,             // X-VKDG-Think-Tags: include
+    /// No-retention request (X-VKDG-No-Store: 1, or a `no_log` key): no component may
+    /// keep, share or replay its content (response cache, dedup, prefix memo, summaries).
+    /// Unlike `cache_bypass`, ordinary wire options never set this.
+    #[serde(default)]
+    pub content_storage_bypass: bool,
+    pub include_think_tags: bool, // X-VKDG-Think-Tags: include
     /// Extracted client IP address (from X-Forwarded-For, X-Real-IP, or peer).
     /// None when the ingress layer cannot determine the IP (e.g. unit tests).
     #[serde(default)]

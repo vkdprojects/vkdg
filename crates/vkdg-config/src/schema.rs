@@ -13,6 +13,9 @@ pub struct GatewayConfig {
     /// If the request already has a system prompt, this is prepended to it.
     #[serde(default)]
     pub global_system_prompt: Option<String>,
+    /// Explicit, bounded efficiency policies. Defaults preserve passthrough.
+    #[serde(default)]
+    pub efficiency: vkdg_core::efficiency::EfficiencyConfig,
 }
 
 /// A typo'd field (`base_ur:`, `env_vr:`) is an error, never silently dropped:

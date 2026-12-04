@@ -2,8 +2,9 @@ package vkdg:plugin@0.1.0;
 
 /// Cache backend plugin.
 /// Two hooks: lookup before provider, store after.
-/// The gateway enforces bypass rules (multi-turn, tool calls, x-vkdg-cache: none)
-/// before calling lookup -- the plugin never needs to check these.
+/// The gateway enforces bypass rules (streaming, tools, thinking, images,
+/// multi-turn, no-log keys, x-vkdg-cache: none) before calling lookup -- the
+/// plugin never needs to check these.
 interface cache-backend-plugin {
     use types.{request, response, cache-result, plugin-error};
 
@@ -11,10 +12,13 @@ interface cache-backend-plugin {
     lookup: func(req: request) -> result<cache-result, plugin-error>;
 
     /// Store a response. ttl-secs: none = backend default.
+    /// tenant-id owns the entry: persist it with the entry, or invalidate-tenant
+    /// cannot find it again.
     store: func(
         req: request,
         resp: response,
         ttl-secs: option<u32>,
+        tenant-id: string,
     ) -> result<_, plugin-error>;
 
     /// Invalidate all cached entries for a tenant.

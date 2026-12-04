@@ -2,7 +2,8 @@
 //!
 //! Fallback for content that does not match any specific class.
 //! Only removes consecutive blank lines; all other content is preserved.
-//! Estimated reduction: 1-5% (minimal, safety net only).
+//! RTK does not apply this pack to unclassified text; it stays available for callers that
+//! explicitly want blank-line deduplication. The size reduction is not measured.
 
 use crate::class::ContentClass;
 use crate::FilterPack;

@@ -4,8 +4,8 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
 import { http, HttpResponse } from 'msw';
 import { setupServer } from 'msw/node';
-import { api } from '../api';
-import type { ConnectionSummary } from '../api';
+import { api, ApiError } from '../api';
+import type { ConnectionSummary, EfficiencyConfig, EfficiencyView } from '../api';
 
 // vitest.config.ts points VITE_ADMIN_URL here; api.ts reads it once at import time.
 const BASE = 'http://admin.test';
@@ -170,5 +170,156 @@ describe('enableAccount', () => {
     );
 
     await expect(api.enableAccount('acct-2')).rejects.toThrow('antigravity has no default models yet');
+  });
+});
+
+const policy: EfficiencyConfig = {
+  response_cache: { enabled: true, path: null, ttl_secs: 120, max_entries: 1000, max_body_bytes: 1_048_576, max_bytes: 16_777_216 },
+  dedup: { enabled: false, wait_timeout_ms: 30_000, max_in_flight: 1024, max_response_bytes: 1_048_576 },
+  compression: { enabled: false, min_chars: 500, max_state_entries: 1024, max_state_bytes: 16_777_216, state_ttl_secs: 3600 },
+  compaction: {
+    enabled: false,
+    trigger_tokens: 24_000,
+    target_tokens: 16_000,
+    keep_recent_turns: 4,
+    strategy: 'truncate',
+    summary: { model: '', max_tokens: 2048, timeout_ms: 15_000, max_input_bytes: 131_072, max_concurrent: 1 },
+  },
+};
+
+const efficiencyView: EfficiencyView = { revision: 8, source: 'admin', config: policy, editable: true };
+
+describe('saveEfficiencyConfig', () => {
+  // Wrong impl: the revision the page was edited from is dropped (a blind overwrite), or revision 0,
+  // a falsy number, is treated as absent.
+  it('PUTs the whole policy with the revision it was edited from, including revision 0', async () => {
+    const seen: { method: string; body: unknown }[] = [];
+    server.use(
+      http.put(`${BASE}/admin/v1/efficiency/config`, async ({ request }) => {
+        seen.push({ method: request.method, body: await request.json() });
+        return HttpResponse.json(efficiencyView);
+      }),
+    );
+
+    const saved = await api.saveEfficiencyConfig(7, policy);
+    await api.saveEfficiencyConfig(0, policy);
+
+    expect(seen).toEqual([
+      { method: 'PUT', body: { expected_revision: 7, config: policy } },
+      { method: 'PUT', body: { expected_revision: 0, config: policy } },
+    ]);
+    expect(saved).toEqual(efficiencyView);
+  });
+
+  // Wrong impl: a stale-revision refusal is flattened to its message, so the page cannot react in the
+  // user's language or adopt the live settings it carries.
+  it('keeps the refusal code, status and live settings on the error', async () => {
+    server.use(
+      http.put(`${BASE}/admin/v1/efficiency/config`, () =>
+        HttpResponse.json(
+          {
+            code: 'revision_conflict',
+            message: 'the efficiency settings changed since they were loaded',
+            request_id: 'r9',
+            details: { revision: 9, source: 'admin', config: policy },
+          },
+          { status: 409 },
+        ),
+      ),
+    );
+
+    const error = await api.saveEfficiencyConfig(7, policy).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(ApiError);
+    const refusal = error as ApiError;
+    expect(refusal.message).toBe('the efficiency settings changed since they were loaded');
+    expect([refusal.status, refusal.code]).toEqual([409, 'revision_conflict']);
+    expect(refusal.details).toEqual({ revision: 9, source: 'admin', config: policy });
+  });
+
+  // Wrong impl: an error body that is not the admin shape loses the status.
+  it('reports a bare status when the body is not an admin error', async () => {
+    server.use(http.put(`${BASE}/admin/v1/efficiency/config`, () => new HttpResponse('upstream down', { status: 502 })));
+
+    const error = (await api.saveEfficiencyConfig(1, policy).catch((e: unknown) => e)) as ApiError;
+
+    expect([error.message, error.status, error.code, error.details]).toEqual(['HTTP 502', 502, null, null]);
+  });
+});
+
+describe('clearEfficiencyOverride', () => {
+  // Wrong impl: wrong verb, or the revision left out of the query so the gateway cannot refuse a stale clear.
+  it('DELETEs naming the revision in the query and returns the live settings', async () => {
+    let seen: { method: string; revision: string | null; text: string } | undefined;
+    server.use(
+      http.delete(`${BASE}/admin/v1/efficiency/config`, async ({ request }) => {
+        seen = {
+          method: request.method,
+          revision: new URL(request.url).searchParams.get('expected_revision'),
+          text: await request.text(),
+        };
+        return HttpResponse.json({ ...efficiencyView, revision: 6, source: 'file' });
+      }),
+    );
+
+    const live = await api.clearEfficiencyOverride(5);
+
+    expect(seen).toEqual({ method: 'DELETE', revision: '5', text: '' });
+    expect([live.revision, live.source]).toEqual([6, 'file']);
+  });
+});
+
+describe('invalidateResponseCache', () => {
+  // Wrong impl: anything beyond the tenant sent (a key, a wildcard), or the count dropped.
+  it('POSTs only the tenant and returns how many entries went', async () => {
+    let seen: { method: string; body: unknown } | undefined;
+    server.use(
+      http.post(`${BASE}/admin/v1/efficiency/cache/invalidate`, async ({ request }) => {
+        seen = { method: request.method, body: await request.json() };
+        return HttpResponse.json({ tenant_id: 'acme corp', removed: 7 });
+      }),
+    );
+
+    const done = await api.invalidateResponseCache('acme corp');
+
+    expect(seen).toEqual({ method: 'POST', body: { tenant_id: 'acme corp' } });
+    expect(done).toEqual({ tenant_id: 'acme corp', removed: 7 });
+  });
+
+  it('surfaces why the cache could not be invalidated', async () => {
+    server.use(
+      http.post(`${BASE}/admin/v1/efficiency/cache/invalidate`, () =>
+        HttpResponse.json(
+          { code: 'cache_unavailable', message: 'response cache is not enabled', request_id: 'r5' },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    await expect(api.invalidateResponseCache('acme')).rejects.toThrow('response cache is not enabled');
+  });
+});
+
+describe('efficiencyStats', () => {
+  // Wrong impl: the window or group limit not reaching the query, so a large history is always read in full.
+  it('asks for the window and group limit and returns the measurements as sent', async () => {
+    const queries: Record<string, string>[] = [];
+    const stats = { source: 'gateway_requests', window: { requests: 3, limit: 500, truncated: false, since_ms: 1, until_ms: 9 } };
+    server.use(
+      http.get(`${BASE}/admin/v1/efficiency/stats`, ({ request }) => {
+        queries.push(Object.fromEntries(new URL(request.url).searchParams));
+        return HttpResponse.json(stats);
+      }),
+    );
+
+    const defaults = await api.efficiencyStats();
+    const sized = await api.efficiencyStats(500, 3);
+
+    expect(queries).toEqual([
+      { limit: '2000', group_limit: '10' },
+      { limit: '500', group_limit: '3' },
+    ]);
+    expect(defaults).toEqual(stats);
+    expect(sized).toEqual(stats);
   });
 });

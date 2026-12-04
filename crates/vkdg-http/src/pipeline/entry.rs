@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use axum::response::Response;
+use vkdg_core::efficiency::{DeliverySource, OptimizationReport};
 use vkdg_core::pipeline::PipelineCtx;
-use vkdg_core::{AttemptResult, ConnectionId, DecisionRecord, VkdgError};
+use vkdg_core::{AttemptResult, ConnectionId, DecisionRecord, SessionKey, VkdgError};
 use vkdg_operations::Operation;
 
 use super::helpers::error_response;
@@ -40,12 +41,21 @@ pub async fn run_conversation_pipeline(
         }
         excluded.push(failed);
         let mut next = PipelineCtx::new(ctx.envelope.clone());
+        // A summary the failed attempt paid for stays spent: carry it into the
+        // next attempt, so the final report still shows it and a reused summary
+        // there cannot stand in for the paid one.
+        next.optimization
+            .summary
+            .clone_from(&ctx.optimization.summary);
         let next_outcome =
             run_pipeline_inner(&pipeline, &mut next, operation.clone(), &excluded).await;
         if matches!(
             next_outcome,
             Err(VkdgError::NoEligibleConnection | VkdgError::NoRouteMatched)
         ) {
+            // That attempt never started upstream, but whatever summary spend
+            // it added to the carried one was spent all the same.
+            ctx.optimization.summary = next.optimization.summary;
             break;
         }
         emit_decision_record(&pipeline, &ctx, &outcome, attempt);
@@ -82,6 +92,11 @@ pub async fn run_conversation_pipeline(
         Ok(resp) => resp,
         Err(e) => error_response(&ctx.envelope.api_type, &e),
     };
+    // A replayed body is not this request's upstream usage. The metering layer
+    // reads the marker, whether or not a history row exists.
+    if ctx.optimization.delivery != DeliverySource::Upstream {
+        response.extensions_mut().insert(Replayed);
+    }
     if let Some(pending) = pending {
         response.extensions_mut().insert(pending);
     }
@@ -132,6 +147,13 @@ pub struct PendingLog {
     /// provider plugin. `None` = the provider declares no per-token price.
     pub price: Option<vkdg_core::pricing::ModelPrice>,
 }
+
+/// Response extension marking a body that replays bytes an earlier upstream call
+/// produced (the response cache, or another request's shared result). Its usage
+/// frames are that call's, never new usage of this request's key or of any
+/// account; the metering layer in [`crate::require_api_key`] reads this.
+#[derive(Debug, Clone, Copy)]
+pub struct Replayed;
 
 fn pending_log(
     pipeline: &PipelineState,
@@ -211,6 +233,11 @@ fn pending_log(
             cache_read_tokens: None,
             cache_write_tokens: None,
             context_usage_pct: None,
+            optimization: kept_report(&ctx.optimization),
+            session_ref: ctx.envelope.session_key.as_ref().and_then(session_ref),
+            model_requested: Some(ctx.envelope.model_requested.clone()),
+            ttfb_ms: None,
+            ttft_ms: None,
             state_transitions: Some(
                 ctx.transitions
                     .iter()
@@ -219,4 +246,114 @@ fn pending_log(
             ),
         },
     })
+}
+
+/// Hex digits of the session key kept as the history's reference to a conversation.
+const SESSION_REF_CHARS: usize = 16;
+
+/// A short, non-reversible reference to a conversation for the request history:
+/// the first 16 hex digits of the gateway's SHA-256 session key. Anything that
+/// is not such a digest (a raw client header, a test key) yields `None`, so no
+/// client-chosen text reaches the history through this field.
+fn session_ref(key: &SessionKey) -> Option<String> {
+    let digest = key.0.as_str();
+    (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| digest[..SESSION_REF_CHARS].to_ascii_lowercase())
+}
+
+/// The report to keep on the history row, or `None` when no optimization
+/// touched the request, so plain rows stay as small as they were.
+fn kept_report(report: &OptimizationReport) -> Option<OptimizationReport> {
+    let touched = report.delivery != DeliverySource::Upstream
+        || report.cache.is_some()
+        || report.cache_bypass_reason.is_some()
+        || report.dedup.is_some()
+        || report.dedup_wait_ms.is_some()
+        || report.compression.is_some()
+        || report.summary.is_some();
+    touched.then(|| report.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use vkdg_core::efficiency::{CacheOutcome, DedupOutcome};
+
+    // Refutes: a raw client session id, or a short or non-hex key, reaching
+    // the history through the reference; and a reference that depends on case.
+    #[test]
+    fn session_ref_is_a_digest_prefix_or_nothing() {
+        let digest = "0123456789ABCDEF".repeat(4);
+        assert_eq!(
+            session_ref(&SessionKey(digest.clone())).as_deref(),
+            Some("0123456789abcdef")
+        );
+        let too_long = format!("{digest}0");
+        let not_hex = format!("{}g", &digest[..63]);
+        for raw in [
+            "",
+            "claude-code-session-1",
+            "fallback-session",
+            &digest[..63],
+            too_long.as_str(),
+            not_hex.as_str(),
+        ] {
+            assert_eq!(session_ref(&SessionKey(raw.to_owned())), None, "{raw}");
+        }
+    }
+
+    // Refutes: an empty report bloating every plain history row, and a touched
+    // request losing any single kind of evidence.
+    #[test]
+    fn a_report_is_kept_only_when_an_optimization_touched_the_request() {
+        assert!(kept_report(&OptimizationReport::default()).is_none());
+        let compression = serde_json::from_value(json!({
+            "strategy": "tool_result", "input_bytes_before": 2, "input_bytes_after": 1,
+            "estimated_tokens_before": 2, "estimated_tokens_after": 1,
+            "messages_before": 1, "messages_after": 1, "lossless": true, "elapsed_us": 1
+        }))
+        .unwrap();
+        let summary = serde_json::from_value(json!({
+            "model": "m", "status": "completed", "latency_ms": 1
+        }))
+        .unwrap();
+        let touched = [
+            OptimizationReport {
+                delivery: DeliverySource::ResponseCache,
+                ..Default::default()
+            },
+            OptimizationReport {
+                delivery: DeliverySource::Deduplicated,
+                ..Default::default()
+            },
+            OptimizationReport {
+                cache: Some(CacheOutcome::Miss),
+                ..Default::default()
+            },
+            OptimizationReport {
+                cache_bypass_reason: Some("tools".into()),
+                ..Default::default()
+            },
+            OptimizationReport {
+                dedup: Some(DedupOutcome::Leader),
+                ..Default::default()
+            },
+            OptimizationReport {
+                dedup_wait_ms: Some(3),
+                ..Default::default()
+            },
+            OptimizationReport {
+                compression: Some(compression),
+                ..Default::default()
+            },
+            OptimizationReport {
+                summary: Some(summary),
+                ..Default::default()
+            },
+        ];
+        for report in &touched {
+            assert!(kept_report(report).is_some(), "{report:?}");
+        }
+    }
 }

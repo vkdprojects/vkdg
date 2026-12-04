@@ -77,7 +77,16 @@ pub async fn handle_messages(State(state): State<AppState>, req: Request) -> Res
         deadline: None,
         mode_pack_override: None,
         compression_override: None,
-        cache_bypass: false,
+        cache_bypass: headers
+            .get("x-vkdg-cache")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.eq_ignore_ascii_case("none"))
+            || vkdg_http::replay_contract::requires_bypass(
+                &bytes,
+                &ApiType::AnthropicMessages,
+                &operation,
+            ),
+        content_storage_bypass: false,
         include_think_tags: false,
         client_ip: identity.client_ip,
     };

@@ -42,6 +42,10 @@ enum LookupJson {
 struct EntryJson {
     response_json: String,
     model: String,
+    /// Owner of the entry. A plugin indexes by it to honour `invalidate-tenant`;
+    /// absent from an old plugin's answer, it reads as empty.
+    #[serde(default)]
+    tenant_id: String,
     cached_at_secs: u64,
     #[serde(default)]
     ttl_secs: Option<u32>,
@@ -60,6 +64,7 @@ impl From<&CacheEntry> for EntryJson {
         Self {
             response_json: e.response_json.clone(),
             model: e.model.clone(),
+            tenant_id: e.tenant_id.clone(),
             cached_at_secs: e.cached_at_secs,
             ttl_secs: e.ttl_secs,
             cache_type: e.cache_type.clone(),
@@ -73,6 +78,7 @@ impl From<EntryJson> for CacheEntry {
         Self {
             response_json: e.response_json,
             model: e.model,
+            tenant_id: e.tenant_id,
             cached_at_secs: e.cached_at_secs,
             ttl_secs: e.ttl_secs,
             cache_type: e.cache_type,
@@ -151,5 +157,26 @@ impl CacheBackend for WasmCache {
         // The count is advisory; an unparsable answer means "unknown", not an error,
         // since the invalidation itself may well have happened.
         Ok(out.trim().parse::<u64>().unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Refutes a bridge that drops the tenant from what a plugin is given: the plugin
+    // could then never index entries by tenant, and `invalidate-tenant` would be a
+    // no-op that still reports success.
+    #[test]
+    fn store_payload_carries_the_tenant_to_the_plugin() {
+        let entry = CacheEntry::exact("tenant-a", "m", "{}".into(), 60);
+        let payload = serde_json::to_value(StoreInput {
+            key: "v1:k",
+            entry: (&entry).into(),
+        })
+        .expect("payload serializes");
+        assert_eq!(payload["key"], "v1:k");
+        assert_eq!(payload["entry"]["tenant_id"], "tenant-a");
+        assert_eq!(payload["entry"]["ttl_secs"], 60);
     }
 }

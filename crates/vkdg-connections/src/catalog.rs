@@ -212,7 +212,7 @@ impl ConnectionCatalog {
     /// wrong tier. Nothing is held across an await except one connection's lock.
     pub async fn map_configs<T: Send>(
         &self,
-        f: impl Fn(&ConnectionConfig) -> T + Send,
+        f: impl Fn(&ConnectionConfig) -> T + Send + Sync,
     ) -> HashMap<ConnectionId, T> {
         let all: Vec<(ConnectionId, Arc<RwLock<Connection>>)> = self
             .connections

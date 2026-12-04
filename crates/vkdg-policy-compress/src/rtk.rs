@@ -1,34 +1,177 @@
-//! RTK compressor: tool-result block detection and class-based filtering.
+//! RTK compressor: conservative, per-tool-result rewriting of bulky tool output.
 //!
-//! RTK achieves 60-90% savings on tool outputs by:
-//! 1. Detecting the content class (command output, JSON, stack trace, file list, diff)
-//! 2. Dispatching to the matching `FilterPack` via `PackRegistry`
+//! RTK only ever rewrites the text of `ToolResult` blocks, one block at a time, and the rewrite
+//! is a pure function of that text and the constructor options. It does not depend on where the
+//! block sits, on the rest of the conversation or on any token budget, so a result seen again on
+//! a later turn comes out byte for byte the same (which is what keeps a provider's prompt cache
+//! on the already-sent prefix valid).
 //!
-//! Designed for CI/CD pipelines and code agents that produce long tool outputs.
-//! Never removes code blocks, line numbers, URLs, or identifiers.
+//! Guardrails, in the order they apply to a result:
+//! - results flagged `is_error`, results shorter than `min_chars` (default 500) and results that
+//!   already carry an `[rtk: N bytes removed]` marker are left alone (the last one makes RTK
+//!   idempotent);
+//! - structured data (JSON), unified diffs and source code are protected: never rewritten by
+//!   default. Whitespace-only JSON minification is available as an explicit opt-in;
+//! - text that matches no known tool-output class is left alone;
+//! - a rewrite is kept only when it is at least 10% smaller than the original, so it never
+//!   grows, and every cut says how many bytes it removed.
+//!
+//! How much a pack saves depends entirely on the output it meets; no figure is promised.
+
+use serde::{Deserialize, Serialize};
+use vkdg_operations::{ContentBlock, ConversationRequest, MessageContent, Role};
 
 use crate::{
     class::{detect_class, ContentClass},
+    estimate::estimate_request_tokens,
+    mark::{is_marked, marker},
     metrics::CompressionMetrics,
+    packs,
     registry::PackRegistry,
     CompressionError, Compressor,
 };
-use vkdg_operations::{ContentBlock, ConversationRequest, MessageContent, Role};
+
+/// A rewrite must remove at least this share (percent) of a result to be kept.
+const MIN_SAVING_PERCENT: usize = 10;
+
+/// What a pass of [`RtkCompressor::compress_from`] did, counted over `ToolResult` content bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtkReport {
+    /// Tool results looked at (those outside the protected prefix).
+    pub tool_results: usize,
+    /// Tool results whose content was rewritten.
+    pub rewritten: usize,
+    pub bytes_before: usize,
+    pub bytes_after: usize,
+}
 
 pub struct RtkCompressor {
     registry: PackRegistry,
+    min_chars: usize,
+    minify_json: bool,
 }
 
 impl RtkCompressor {
-    /// Build an `RtkCompressor` backed by the given registry.
+    /// Results shorter than this many characters are never rewritten.
+    pub const DEFAULT_MIN_CHARS: usize = 500;
+
+    /// Build an `RtkCompressor` backed by the given registry, with the default size floor.
     pub fn new(registry: PackRegistry) -> Self {
-        Self { registry }
+        Self::with_registry(registry, Self::DEFAULT_MIN_CHARS)
+    }
+
+    /// The built-in packs, rewriting only results of at least `min_chars` characters.
+    pub fn with_min_chars(min_chars: usize) -> Self {
+        Self::with_registry(PackRegistry::with_all_defaults(), min_chars)
+    }
+
+    pub fn with_registry(registry: PackRegistry, min_chars: usize) -> Self {
+        Self {
+            registry,
+            min_chars,
+            minify_json: false,
+        }
+    }
+
+    /// Opt in to removing the whitespace between the tokens of JSON results. Nothing else about
+    /// the document changes (key order, numbers and strings keep their exact text). Off by
+    /// default: JSON is protected content.
+    #[must_use]
+    pub fn with_json_minification(mut self, enabled: bool) -> Self {
+        self.minify_json = enabled;
+        self
+    }
+
+    pub fn min_chars(&self) -> usize {
+        self.min_chars
+    }
+
+    fn is_short(&self, content: &str) -> bool {
+        content.len() < self.min_chars || content.chars().count() < self.min_chars
+    }
+
+    /// Runs the pack registered for `class`; a cut the pack did not annotate gets a marker.
+    fn cut(&self, class: &ContentClass, content: &str) -> Option<String> {
+        let pack = self.registry.find_for_class(class)?;
+        let mut out = pack.apply(content);
+        if out == content {
+            return None;
+        }
+        if !is_marked(&out) {
+            let removed = content.len().checked_sub(out.len())?;
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&marker(removed));
+        }
+        Some(out)
+    }
+
+    /// The rewrite of one tool result, or `None` to send it unchanged.
+    ///
+    /// A pure function of `content`, `is_error` and this compressor's options: where the result
+    /// sits in the conversation, how long the conversation is and any budget play no part.
+    /// Callers that memoize per-result transformations can key on the content alone (and
+    /// on the constructor options).
+    pub fn compress_tool_result(&self, content: &str, is_error: bool) -> Option<String> {
+        if is_error || self.is_short(content) || is_marked(content) {
+            return None;
+        }
+        let class = detect_class(content);
+        let rewritten = if class == ContentClass::JsonOutput {
+            if !self.minify_json {
+                return None;
+            }
+            packs::json::minify(content)?
+        } else if class.is_protected() || class == ContentClass::Generic {
+            return None;
+        } else {
+            self.cut(&class, content)?
+        };
+        let saved = content.len().checked_sub(rewritten.len())?;
+        (saved > 0 && saved * 100 >= content.len() * MIN_SAVING_PERCENT).then_some(rewritten)
+    }
+
+    /// Applies [`Self::compress_tool_result`] to every `ToolResult` block of
+    /// `messages[protected_prefix..]`. The protected prefix, every other kind of block and every
+    /// other message stay exactly as they are; ids, images and cache markers of rewritten results
+    /// are untouched.
+    pub fn compress_from(
+        &self,
+        mut req: ConversationRequest,
+        protected_prefix: usize,
+    ) -> (ConversationRequest, RtkReport) {
+        let mut report = RtkReport::default();
+        for message in req.messages.iter_mut().skip(protected_prefix) {
+            if message.role == Role::System {
+                continue;
+            }
+            let MessageContent::Blocks(blocks) = &mut message.content else {
+                continue;
+            };
+            for block in blocks {
+                let ContentBlock::ToolResult {
+                    content, is_error, ..
+                } = block
+                else {
+                    continue;
+                };
+                report.tool_results += 1;
+                report.bytes_before += content.len();
+                if let Some(rewritten) = self.compress_tool_result(content, *is_error) {
+                    *content = rewritten;
+                    report.rewritten += 1;
+                }
+                report.bytes_after += content.len();
+            }
+        }
+        (req, report)
     }
 }
 
 impl Default for RtkCompressor {
     fn default() -> Self {
-        Self::new(PackRegistry::with_all_defaults())
+        Self::with_min_chars(Self::DEFAULT_MIN_CHARS)
     }
 }
 
@@ -38,76 +181,28 @@ impl Compressor for RtkCompressor {
     }
 
     fn estimate_tokens(&self, req: &ConversationRequest) -> u32 {
-        req.messages
-            .iter()
-            .map(|m| match &m.content {
-                MessageContent::Text(s) => {
-                    u32::try_from(s.len()).unwrap_or(u32::MAX).saturating_div(4)
-                }
-                MessageContent::Blocks(blocks) => blocks
-                    .iter()
-                    .map(|b| match b {
-                        ContentBlock::ToolResult { content, .. } => u32::try_from(content.len())
-                            .unwrap_or(u32::MAX)
-                            .saturating_div(4),
-                        ContentBlock::Text { text, .. } => u32::try_from(text.len())
-                            .unwrap_or(u32::MAX)
-                            .saturating_div(4),
-                        ContentBlock::Image { .. }
-                        | ContentBlock::ToolUse { .. }
-                        | ContentBlock::Thinking { .. }
-                        | ContentBlock::RedactedThinking { .. } => 20,
-                    })
-                    .sum(),
-            })
-            .sum()
+        estimate_request_tokens(req)
     }
 
+    /// Rewrites every tool result of the request, whatever `_budget` says: the decision is
+    /// per result, never per conversation.
     fn compress(
         &self,
-        mut req: ConversationRequest,
+        req: ConversationRequest,
         _budget: u32,
     ) -> Result<(ConversationRequest, CompressionMetrics), CompressionError> {
-        let original_tokens = self.estimate_tokens(&req);
-
-        for msg in &mut req.messages {
-            if matches!(msg.role, Role::System) {
-                continue;
-            }
-
-            match &mut msg.content {
-                MessageContent::Blocks(blocks) => {
-                    for block in blocks.iter_mut() {
-                        if let ContentBlock::ToolResult { content, .. } = block {
-                            let class = detect_class(content);
-                            if let Some(pack) = self.registry.find_for_class(&class) {
-                                *content = pack.apply(content);
-                            }
-                        }
-                    }
-                }
-                MessageContent::Text(text) => {
-                    // RTK also applies to plain text if it looks like tool output
-                    let class = detect_class(text);
-                    if !matches!(class, ContentClass::Generic) {
-                        if let Some(pack) = self.registry.find_for_class(&class) {
-                            *text = pack.apply(text);
-                        }
-                    }
-                }
-            }
-        }
-
-        let compressed_tokens = self.estimate_tokens(&req);
-        let removed = original_tokens.saturating_sub(compressed_tokens);
+        let message_count = req.messages.len();
+        let original_tokens = estimate_request_tokens(&req);
+        let (req, report) = self.compress_from(req, 0);
+        let removed = original_tokens.saturating_sub(estimate_request_tokens(&req));
         Ok((
             req,
             CompressionMetrics {
-                original_message_count: 0,
-                compressed_message_count: 0,
+                original_message_count: message_count,
+                compressed_message_count: message_count,
                 estimated_tokens_removed: removed,
                 strategy: "rtk".into(),
-                lossless: removed == 0,
+                lossless: report.rewritten == 0,
             },
         ))
     }
@@ -116,169 +211,469 @@ impl Compressor for RtkCompressor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vkdg_operations::{CapabilitySet, ContentBlock, Message, MessageContent, Role};
+    use crate::testkit::{
+        accounted, assistant, repeat, request, result_block, system, tool_call, user,
+    };
+    use crate::FilterPack;
+    use std::fmt::Write as _;
+    use std::sync::Arc;
+    use vkdg_operations::{CacheControl, ImageData, Message, ToolResultImage};
 
-    fn tool_result_req(content: &str) -> ConversationRequest {
-        ConversationRequest {
-            model: "test-model".into(),
-            messages: vec![Message {
-                role: Role::Tool,
-                content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
-                    tool_use_id: "t1".into(),
-                    content: content.into(),
-                    images: vec![],
-                    is_error: false,
+    fn cargo_tests(n: usize) -> String {
+        let mut out = String::from("running tests\n");
+        for i in 0..n {
+            let _ = writeln!(out, "test suite::case_{i:03} ... ok");
+        }
+        let _ = write!(out, "\ntest result: ok. {n} passed; 0 failed; 0 ignored\n");
+        out
+    }
+
+    fn command_output(lines: usize) -> String {
+        let mut out = String::from("$ build\n");
+        for i in 0..lines {
+            let _ = writeln!(out, "compiling crate {i:03} ... done");
+        }
+        out
+    }
+
+    fn java_trace(frames: usize) -> String {
+        let mut out =
+            String::from("Exception in thread \"main\" java.lang.IllegalStateException: boom\n");
+        for i in 0..frames {
+            let _ = writeln!(
+                out,
+                "\tat com.example.Service.method{i}(Service.java:{})",
+                10 + i
+            );
+        }
+        out.push_str("Caused by: java.io.IOException: disk full\n");
+        for i in 0..frames / 2 {
+            let _ = writeln!(out, "\tat com.example.Io.write{i}(Io.java:{})", 20 + i);
+        }
+        out
+    }
+
+    fn result_message(content: &str, is_error: bool) -> Message {
+        Message {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![result_block("a", content, is_error)]),
+        }
+    }
+
+    fn tool_req(content: &str, is_error: bool) -> ConversationRequest {
+        request(vec![
+            user("run it"),
+            tool_call(&[("a", "bash")]),
+            result_message(content, is_error),
+        ])
+    }
+
+    fn result_text(req: &ConversationRequest, message: usize) -> String {
+        match &req.messages[message].content {
+            MessageContent::Blocks(blocks) => match &blocks[0] {
+                ContentBlock::ToolResult { content, .. } => content.clone(),
+                _ => panic!("not a tool result"),
+            },
+            MessageContent::Text(text) => text.clone(),
+        }
+    }
+
+    fn json_of(req: &ConversationRequest) -> String {
+        serde_json::to_string(&req.messages).unwrap()
+    }
+
+    #[test]
+    fn rtk_is_send_and_sync() {
+        fn check<T: Send + Sync>() {}
+        check::<RtkCompressor>();
+    }
+
+    #[test]
+    fn error_results_are_never_rewritten() {
+        let c = RtkCompressor::default();
+        let big = cargo_tests(60);
+        assert!(c.compress_tool_result(&big, false).is_some());
+        assert!(c.compress_tool_result(&big, true).is_none());
+
+        let (out, report) = c.compress_from(tool_req(&big, true), 0);
+        assert_eq!(result_text(&out, 2), big);
+        assert_eq!((report.tool_results, report.rewritten), (1, 0));
+    }
+
+    #[test]
+    fn only_tool_result_blocks_are_rewritten() {
+        let c = RtkCompressor::default();
+        let big = cargo_tests(60);
+        let mixed = Message {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![
+                ContentBlock::Text {
+                    text: big.clone(),
                     cache_control: None,
-                }]),
-            }],
-            tools: vec![],
-            max_tokens: None,
-            temperature: None,
-            stream: false,
-            system: None,
-            required_capabilities: CapabilitySet::default(),
-            thinking: None,
-            ..Default::default()
+                },
+                result_block("a", &big, false),
+            ]),
+        };
+        let req = request(vec![
+            system(&big),
+            user(&big),
+            assistant(&big),
+            tool_call(&[("a", "bash")]),
+            mixed,
+        ]);
+        let before = json_of(&req);
+        let (out, report) = c.compress_from(req, 0);
+        assert_eq!(report.rewritten, 1);
+        let after: Vec<Message> = out.messages.clone();
+        match &after[4].content {
+            MessageContent::Blocks(blocks) => {
+                assert!(matches!(&blocks[0], ContentBlock::Text { text, .. } if *text == big));
+                assert!(
+                    matches!(&blocks[1], ContentBlock::ToolResult { content, .. } if *content != big)
+                );
+            }
+            MessageContent::Text(_) => panic!("blocks expected"),
         }
+        // Everything but that one result is byte-identical.
+        let mut restored = out;
+        if let MessageContent::Blocks(blocks) = &mut restored.messages[4].content {
+            blocks[1] = result_block("a", &big, false);
+        }
+        assert_eq!(json_of(&restored), before);
     }
 
-    // Plausible wrong impl: RTK removes content from short outputs that don't need truncation
     #[test]
-    fn short_command_output_unchanged() {
-        let c = RtkCompressor::default();
-        let short = "$ ls\nfoo.txt\nbar.txt";
-        let req = tool_result_req(short);
-        let (out, _metrics) = c.compress(req, 10000).unwrap();
-        let content = match &out.messages[0].content {
-            MessageContent::Blocks(b) => match &b[0] {
-                ContentBlock::ToolResult { content, .. } => content.clone(),
-                _ => panic!("unexpected block type"),
-            },
-            MessageContent::Text(_) => panic!("unexpected content type"),
-        };
-        // Short output should not grow
+    fn small_results_are_left_alone_and_the_floor_is_configurable() {
+        let small = cargo_tests(10);
+        assert!(small.chars().count() < 500);
+        assert_eq!(RtkCompressor::default().min_chars(), 500);
+        assert!(RtkCompressor::default()
+            .compress_tool_result(&small, false)
+            .is_none());
+        assert!(RtkCompressor::with_min_chars(0)
+            .compress_tool_result(&small, false)
+            .is_some());
+
+        let exact = small.chars().count();
+        assert!(RtkCompressor::with_min_chars(exact)
+            .compress_tool_result(&small, false)
+            .is_some());
+        assert!(RtkCompressor::with_min_chars(exact + 1)
+            .compress_tool_result(&small, false)
+            .is_none());
+    }
+
+    #[test]
+    fn the_floor_counts_characters_not_bytes() {
+        let c = RtkCompressor::with_min_chars(500);
+        assert!(c.is_short(&"é".repeat(300)), "600 bytes but 300 characters");
+        assert!(!c.is_short(&"é".repeat(500)));
+    }
+
+    #[test]
+    fn json_is_preserved_by_default_and_only_loses_whitespace_when_asked() {
+        let mut doc = String::from("{\n  \"z\": 1,\n  \"a\": 12345678901234567890123,\n  \"m\": \"hello  world\",\n  \"list\": [\n");
+        for i in 0..30 {
+            let _ = writeln!(doc, "    {{ \"id\": {i}, \"name\": \"item number {i}\" }},");
+        }
+        doc.push_str("    null\n  ]\n}\n");
+        assert!(doc.len() > 500);
+
+        assert!(RtkCompressor::default()
+            .compress_tool_result(&doc, false)
+            .is_none());
+
+        let min = RtkCompressor::default()
+            .with_json_minification(true)
+            .compress_tool_result(&doc, false)
+            .expect("pretty JSON shrinks well over 10%");
+        assert!(!min.contains('\n') && min.len() < doc.len());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&min).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&doc).unwrap()
+        );
         assert!(
-            content.len() <= short.len() + 10,
-            "short output grew unexpectedly: {content:?}"
+            min.find("\"z\"").unwrap() < min.find("\"a\"").unwrap(),
+            "key order kept"
+        );
+        assert!(
+            min.contains("12345678901234567890123"),
+            "numbers keep their exact text"
+        );
+        assert!(
+            min.contains("\"hello  world\""),
+            "whitespace inside strings kept"
+        );
+        assert!(
+            !min.contains("[rtk:"),
+            "lossless minification needs no cut marker"
         );
     }
 
-    // Plausible wrong impl: stack trace truncation keeps wrong frames
     #[test]
-    fn stack_trace_truncated_to_5_frames() {
-        let c = RtkCompressor::default();
-        let trace = "Error: null pointer\n".to_string()
-            + &(0..20)
-                .map(|i| format!("\tat frame{i}()"))
-                .collect::<Vec<_>>()
-                .join("\n");
-        let req = tool_result_req(&trace);
-        let (out, _) = c.compress(req, 10000).unwrap();
-        let content = match &out.messages[0].content {
-            MessageContent::Blocks(b) => match &b[0] {
-                ContentBlock::ToolResult { content, .. } => content.clone(),
-                _ => panic!(),
-            },
-            MessageContent::Text(_) => panic!(),
-        };
-        let frame_lines = content.lines().filter(|l| l.contains("\tat ")).count();
-        assert!(
-            frame_lines <= 5,
-            "stack trace must be truncated to 5 frames, got {frame_lines}"
-        );
-    }
-
-    // Plausible wrong impl: JSON output mangled (extra quotes, etc.)
-    #[test]
-    fn json_output_compact_but_valid() {
-        let c = RtkCompressor::default();
-        let json = "{\n  \"key\": \"value\",\n  \"num\": 42\n}";
-        let req = tool_result_req(json);
-        let (out, _) = c.compress(req, 10000).unwrap();
-        let content = match &out.messages[0].content {
-            MessageContent::Blocks(b) => match &b[0] {
-                ContentBlock::ToolResult { content, .. } => content.clone(),
-                _ => panic!(),
-            },
-            MessageContent::Text(_) => panic!(),
-        };
-        // Must still be valid JSON
-        assert!(
-            serde_json::from_str::<serde_json::Value>(&content).is_ok(),
-            "compacted JSON must be valid: {content}"
-        );
-        // Must be more compact than original
-        assert!(content.len() < json.len(), "JSON not compacted: {content}");
-    }
-
-    // Plausible wrong impl: system messages compressed (must be preserved)
-    #[test]
-    fn system_messages_not_compressed() {
-        let c = RtkCompressor::default();
-        let sys = "You are a helpful assistant. $ run this command\n".repeat(100);
-        let mut req = tool_result_req("hello");
-        req.messages.push(Message {
-            role: Role::System,
-            content: MessageContent::Text(sys.clone()),
+    fn source_code_is_preserved() {
+        let rust = repeat(30, |i| {
+            format!("pub fn handler_{i}(input: &str) -> Result<String, Error> {{\n    let value = format!(\"${{input}}-{i}\");\n    Ok(value)\n}}\n\n")
         });
-        let (out, _) = c.compress(req, 10000).unwrap();
-        match &out.messages[1].content {
-            MessageContent::Text(t) => assert_eq!(*t, sys, "system message must be unchanged"),
-            MessageContent::Blocks(_) => panic!("unexpected content type"),
+        let typescript = repeat(30, |i| {
+            format!("export function total{i}(items: number[]): number {{\n  let sum = 0;\n  for (const item of items) {{ sum += item; }}\n  return sum;\n}}\n\n")
+        });
+        let python = repeat(30, |i| {
+            format!("def handler_{i}(path):\n    from pathlib import Path\n    return Path(path).read_text()\n\n")
+        });
+        let shelly_js = format!("{}\n$ echo done\n", typescript.replace("sum", "$sum"));
+        let c = RtkCompressor::with_min_chars(0);
+        for (name, code) in [
+            ("rust", rust),
+            ("ts", typescript),
+            ("python", python),
+            ("js", shelly_js),
+        ] {
+            assert!(code.len() > 500, "{name} fixture is big");
+            assert!(
+                c.compress_tool_result(&code, false).is_none(),
+                "{name} must be preserved"
+            );
         }
     }
 
-    fn extract_content(req: &ConversationRequest) -> String {
-        match &req.messages[0].content {
-            MessageContent::Blocks(b) => match &b[0] {
-                ContentBlock::ToolResult { content, .. } => content.clone(),
-                _ => panic!("unexpected block type"),
-            },
-            MessageContent::Text(_) => panic!("unexpected content type"),
+    #[test]
+    fn diffs_are_preserved() {
+        let mut diff = String::from("diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,60 +1,60 @@\n");
+        for i in 0..80 {
+            let _ = writeln!(diff, "-    let old_{i} = {i};\n+    let new_{i} = {i} + 1;");
+        }
+        assert!(RtkCompressor::with_min_chars(0)
+            .compress_tool_result(&diff, false)
+            .is_none());
+    }
+
+    #[test]
+    fn unclassified_text_is_preserved() {
+        let prose = "A long paragraph of ordinary prose that no pack recognises. ".repeat(40);
+        assert!(RtkCompressor::with_min_chars(0)
+            .compress_tool_result(&prose, false)
+            .is_none());
+    }
+
+    #[derive(Clone)]
+    struct Fixed(fn(&str) -> String);
+
+    impl FilterPack for Fixed {
+        fn id(&self) -> &'static str {
+            "custom:fixed"
+        }
+        fn handles(&self) -> ContentClass {
+            ContentClass::CommandOutput
+        }
+        fn apply(&self, text: &str) -> String {
+            (self.0)(text)
+        }
+        fn description(&self) -> &'static str {
+            "test pack"
+        }
+        fn estimated_reduction_pct(&self) -> u8 {
+            0
         }
     }
 
-    // Plausible wrong impl: TypeScript build errors not detected as TypeScriptBuild class
-    #[test]
-    fn typescript_errors_detected_as_build_output() {
-        let ts_output = "src/main.ts(42,5): error TS2345: Argument of type 'string'\nsrc/utils.ts(18,3): error TS2304: Cannot find name 'foo'\nFound 2 errors.";
-        let class = detect_class(ts_output);
-        assert!(
-            matches!(class, ContentClass::TypeScriptBuild),
-            "must detect TS build: {class:?}"
-        );
+    fn with_pack(f: fn(&str) -> String) -> RtkCompressor {
+        let mut registry = PackRegistry::empty();
+        registry.register(Arc::new(Fixed(f)));
+        RtkCompressor::with_registry(registry, 0)
     }
 
-    // Plausible wrong impl: git status not detected
     #[test]
-    fn git_status_detected() {
-        let git_out = "On branch main\nChanges not staged for commit:\n  modified: src/main.rs";
-        let class = detect_class(git_out);
-        assert!(
-            matches!(class, ContentClass::GitStatus),
-            "must detect git status: {class:?}"
-        );
+    fn a_rewrite_never_grows_and_must_save_ten_percent() {
+        let text = command_output(40);
+        assert!(with_pack(|t| format!("{t}extra extra extra"))
+            .compress_tool_result(&text, false)
+            .is_none());
+        assert!(with_pack(|t| t.to_owned())
+            .compress_tool_result(&text, false)
+            .is_none());
+        // 1% saved (before the marker) is not worth a lossy rewrite.
+        assert!(with_pack(|t| t[..t.len() - t.len() / 100].to_owned())
+            .compress_tool_result(&text, false)
+            .is_none());
+        let halved = with_pack(|t| t[..t.len() / 2].to_owned())
+            .compress_tool_result(&text, false)
+            .expect("half the text is a real saving");
+        assert!(halved.len() < text.len());
     }
 
-    // Plausible wrong impl: test output not compressed
     #[test]
-    fn test_output_retains_only_summary_lines() {
+    fn a_cut_the_pack_did_not_annotate_gets_a_marker() {
+        let text = command_output(40);
+        let out = with_pack(|t| t[..t.len() / 2].to_owned())
+            .compress_tool_result(&text, false)
+            .unwrap();
+        assert!(crate::mark::is_marked(&out));
+        assert!(out.contains(&format!(
+            "[rtk: {} bytes removed]",
+            text.len() - text.len() / 2
+        )));
+    }
+
+    #[test]
+    fn built_in_cuts_state_the_exact_bytes_removed() {
         let c = RtkCompressor::default();
-        let test_out = (0..50)
-            .map(|i| format!("test test_{i} ... ok"))
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\ntest result: ok. 50 passed; 0 failed";
-        let req = tool_result_req(&test_out);
-        let (out, metrics) = c.compress(req, 10000).unwrap();
-        let content = extract_content(&out);
-        assert!(
-            content.contains("50 passed"),
-            "summary must be preserved: {content}"
-        );
-        assert!(
-            metrics.estimated_tokens_removed > 0,
-            "test output must be compressed"
-        );
+        for (name, text) in [
+            ("command", command_output(120)),
+            ("tests", cargo_tests(80)),
+            ("java", java_trace(40)),
+        ] {
+            let out = c
+                .compress_tool_result(&text, false)
+                .unwrap_or_else(|| panic!("{name} should shrink"));
+            assert!(out.len() < text.len(), "{name}");
+            assert!(
+                accounted(&text, &out),
+                "{name}: markers must account for every removed byte\n{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewriting_is_idempotent() {
+        let c = RtkCompressor::default();
+        for (name, text) in [
+            ("command", command_output(120)),
+            ("tests", cargo_tests(80)),
+            ("java", java_trace(40)),
+        ] {
+            let once = c.compress_tool_result(&text, false).expect(name);
+            assert!(c.compress_tool_result(&once, false).is_none(), "{name}");
+            // Even with no size floor and a pack that would cut again.
+            assert!(
+                RtkCompressor::with_min_chars(0)
+                    .compress_tool_result(&once, false)
+                    .is_none(),
+                "{name}"
+            );
+        }
+        let req = tool_req(&cargo_tests(80), false);
+        let (first, _) = c.compress_from(req, 0);
+        let (second, report) = c.compress_from(first.clone(), 0);
+        assert_eq!(json_of(&first), json_of(&second));
+        assert_eq!(report.rewritten, 0);
+    }
+
+    #[test]
+    fn a_result_compresses_the_same_wherever_it_appears() {
+        let c = RtkCompressor::default();
+        let text = cargo_tests(80);
+        let alone = c.compress_tool_result(&text, false).unwrap();
+
+        let (short, _) = c.compress_from(tool_req(&text, false), 0);
+        let mut long = vec![user("earlier"), assistant("noted")];
+        long.extend(tool_req(&text, false).messages);
+        long.extend([assistant("done"), user("next")]);
+        let (long, _) = c.compress_from(request(long), 0);
+        assert_eq!(result_text(&short, 2), alone);
+        assert_eq!(result_text(&long, 4), alone);
+        // Same through the trait, with any budget.
+        let (via_trait, _) = c.compress(tool_req(&text, false), 1).unwrap();
+        assert_eq!(result_text(&via_trait, 2), alone);
+    }
+
+    #[test]
+    fn protected_prefix_is_never_touched() {
+        let c = RtkCompressor::default();
+        let text = cargo_tests(80);
+        let req = request(vec![
+            user("run"),
+            tool_call(&[("a", "bash")]),
+            result_message(&text, false),
+            assistant("ok"),
+            tool_call(&[("b", "bash")]),
+            result_message(&text, false),
+        ]);
+        let (out, report) = c.compress_from(req.clone(), 3);
+        assert_eq!(report.tool_results, 1);
+        assert_eq!(result_text(&out, 2), text);
+        assert_ne!(result_text(&out, 5), text);
+        let (all, report) = c.compress_from(req, 0);
+        assert_eq!(report.rewritten, 2);
+        assert_eq!(result_text(&all, 2), result_text(&all, 5));
+    }
+
+    #[test]
+    fn ids_images_and_cache_markers_survive() {
+        let c = RtkCompressor::default();
+        let text = cargo_tests(80);
+        let message = Message {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                tool_use_id: "toolu_42".into(),
+                content: text.clone(),
+                images: vec![ToolResultImage {
+                    media_type: "image/png".into(),
+                    data: ImageData::Base64 {
+                        data: "AAAA".into(),
+                    },
+                }],
+                is_error: false,
+                cache_control: Some(CacheControl::default()),
+            }]),
+        };
+        let (out, _) = c.compress_from(request(vec![tool_call(&[("toolu_42", "x")]), message]), 0);
+        match &out.messages[1].content {
+            MessageContent::Blocks(blocks) => match &blocks[0] {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    images,
+                    is_error,
+                    cache_control,
+                } => {
+                    assert_eq!(tool_use_id, "toolu_42");
+                    assert!(content.len() < text.len());
+                    assert_eq!(images.len(), 1);
+                    assert!(!is_error);
+                    assert!(cache_control.is_some());
+                }
+                _ => panic!("tool result expected"),
+            },
+            MessageContent::Text(_) => panic!("blocks expected"),
+        }
+    }
+
+    #[test]
+    fn disabled_packs_are_not_used() {
+        let mut registry = PackRegistry::with_all_defaults();
+        registry.disable("rtk:test-output");
+        let c = RtkCompressor::new(registry);
+        assert!(c.compress_tool_result(&cargo_tests(80), false).is_none());
+    }
+
+    #[test]
+    fn stack_trace_keeps_header_cause_and_the_ends_of_each_run() {
+        let trace = java_trace(40);
+        let out = RtkCompressor::default()
+            .compress_tool_result(&trace, false)
+            .unwrap();
+        assert!(out.starts_with("Exception in thread \"main\""));
+        assert!(out.contains("Caused by: java.io.IOException: disk full"));
+        assert!(out.contains("method0(") && out.contains("method39("));
+        assert!(!out.contains("method20("));
+        let frames = out.lines().filter(|l| l.contains("\tat ")).count();
+        assert!(frames <= 2 * (5 + 2), "got {frames} frames");
+    }
+
+    #[test]
+    fn compressor_trait_reports_what_changed() {
+        let c = RtkCompressor::default();
+        let (out, metrics) = c.compress(tool_req(&cargo_tests(80), false), 0).unwrap();
+        assert_eq!(metrics.strategy, "rtk");
+        assert!(metrics.estimated_tokens_removed > 0);
+        assert!(!metrics.lossless);
+        assert_eq!(metrics.original_message_count, 3);
+        assert_eq!(metrics.compressed_message_count, out.messages.len());
+        assert!(c.estimate_tokens(&out) < c.estimate_tokens(&tool_req(&cargo_tests(80), false)));
+
+        let (_, untouched) = c.compress(request(vec![user("hello")]), 0).unwrap();
+        assert!(untouched.lossless);
+        assert_eq!(untouched.estimated_tokens_removed, 0);
     }
 }

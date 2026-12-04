@@ -2,6 +2,8 @@ pub mod catalog;
 pub mod combos;
 pub mod config;
 pub mod connections;
+pub mod efficiency;
+pub mod efficiency_stats;
 pub mod keys;
 pub mod model_sync;
 pub mod oauth;

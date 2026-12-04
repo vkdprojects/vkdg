@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
 use vkdg_combos::BudgetPolicy;
+use vkdg_core::efficiency::{CompactionStrategy, CompressionOutcome, OptimizationReport};
+use vkdg_core::VkdgError;
 use vkdg_core::{ConnectionId, RequestEnvelope};
 use vkdg_memory::inject_memories;
 use vkdg_operations::{MessageContent, Operation, Role};
@@ -68,46 +70,105 @@ pub(super) async fn prepare_operation(
     pipeline: &PipelineState,
     mut operation: Operation,
     envelope: &RequestEnvelope,
-    compression_threshold: u32,
+    _compression_threshold: u32,
     effective_compressor_id: Option<&str>,
-) -> (Operation, Option<CompressionMetrics>) {
-    let mut compression_metrics: Option<CompressionMetrics> = None;
-    // Context compression (pre-dispatch)
-    let skip_compression = effective_compressor_id == Some("none");
-    if !skip_compression {
-        if let Some(compressor) = &pipeline.compressor {
-            if let Operation::Conversation(conv_req) = &operation {
-                let estimated = compressor.estimate_tokens(conv_req);
-                if estimated >= compression_threshold {
-                    if let Some(comp_id) = effective_compressor_id {
-                        if comp_id != "auto" && comp_id != compressor.name() {
-                            tracing::debug!(
-                                requested = %comp_id,
-                                available = %compressor.name(),
-                                "compression plugin mismatch, using available (plugin registry is Phase E)",
+    report: &mut OptimizationReport,
+) -> Result<(Operation, Option<CompressionMetrics>), VkdgError> {
+    let snapshot = pipeline.efficiency.snapshot();
+    let profile = effective_compressor_id.unwrap_or("auto");
+    if !matches!(profile, "none" | "auto" | "rtk" | "truncate" | "summarize") {
+        return Err(VkdgError::ConfigInvalid {
+            field: "compression.profile".into(),
+            message: "supported profiles are none, auto, rtk, truncate and summarize; unavailable plugins are never silently substituted".into(),
+        });
+    }
+    if matches!(profile, "truncate" | "summarize") {
+        let required = if profile == "truncate" {
+            CompactionStrategy::Truncate
+        } else {
+            CompactionStrategy::Summarize
+        };
+        if !snapshot.config.compaction.enabled || snapshot.config.compaction.strategy != required {
+            return Err(VkdgError::ConfigInvalid {
+                field: "efficiency.compaction".into(),
+                message:
+                    "the requested lossy profile must be explicitly enabled by the administrator"
+                        .into(),
+            });
+        }
+    }
+    if profile != "none" {
+        if let Operation::Conversation(request) = &mut operation {
+            if matches!(profile, "auto" | "rtk") {
+                report.compression = snapshot.compression.compress(request, envelope);
+            }
+            if matches!(profile, "auto" | "truncate" | "summarize") {
+                match snapshot.config.compaction.strategy {
+                    CompactionStrategy::Truncate => {
+                        let next = snapshot
+                            .compression
+                            .truncate(request, envelope, &snapshot.config.compaction)
+                            .map_err(|_| {
+                                VkdgError::Internal("invalid atomic truncation plan".into())
+                            })?;
+                        merge_compression(&mut report.compression, next);
+                    }
+                    CompactionStrategy::Summarize if snapshot.config.compaction.enabled => {
+                        let before_bytes = crate::compression::canonical_bytes(request);
+                        let before_tokens = vkdg_policy_compress::estimate_request_tokens(request);
+                        let before_messages = request.messages.len();
+                        let started = std::time::Instant::now();
+                        let result = snapshot
+                            .summary
+                            .summarize(pipeline, request, envelope, &snapshot.config.compaction)
+                            .await;
+                        if let Some(replacement) = result.request {
+                            *request = replacement;
+                            merge_compression(
+                                &mut report.compression,
+                                Some(CompressionOutcome {
+                                    strategy: "summarize".into(),
+                                    input_bytes_before: before_bytes,
+                                    input_bytes_after: crate::compression::canonical_bytes(request),
+                                    estimated_tokens_before: before_tokens,
+                                    estimated_tokens_after:
+                                        vkdg_policy_compress::estimate_request_tokens(request),
+                                    messages_before: before_messages,
+                                    messages_after: request.messages.len(),
+                                    lossless: false,
+                                    // Wall time includes the internal model call. Its latency
+                                    // is a sub-measurement in summary, never added a second time.
+                                    elapsed_us: u64::try_from(started.elapsed().as_micros())
+                                        .unwrap_or(u64::MAX),
+                                }),
                             );
                         }
-                    }
-                    match compressor.compress(conv_req.clone(), estimated) {
-                        Ok((compressed_req, report)) => {
-                            tracing::debug!(
-                                tokens_before = estimated,
-                                tokens_after  = estimated.saturating_sub(report.estimated_tokens_removed),
-                                algorithm     = %report.strategy,
-                                "compression applied",
-                            );
-                            operation = Operation::Conversation(compressed_req);
-                            compression_metrics = Some(report);
-                        }
-                        Err(vkdg_policy_compress::CompressionError::NotApplicable) => {}
-                        Err(e) => {
-                            tracing::warn!(error = %e, "compression failed, proceeding uncompressed");
+                        let already_charged = report.summary.as_ref().is_some_and(|summary| {
+                            summary.input_tokens.unwrap_or(0) > 0
+                                || summary.output_tokens.unwrap_or(0) > 0
+                                || summary.cost_microdollars.unwrap_or(0) > 0
+                        });
+                        if !already_charged {
+                            report.summary = result.outcome;
                         }
                     }
+                    CompactionStrategy::Summarize => {}
                 }
             }
         }
     }
+    let compression_metrics = report
+        .compression
+        .as_ref()
+        .map(|outcome| CompressionMetrics {
+            original_message_count: outcome.messages_before,
+            compressed_message_count: outcome.messages_after,
+            estimated_tokens_removed: outcome
+                .estimated_tokens_before
+                .saturating_sub(outcome.estimated_tokens_after),
+            strategy: outcome.strategy.clone(),
+            lossless: outcome.lossless,
+        });
 
     // Global system prompt injection
     if let (Some(global_prompt), Operation::Conversation(conv_req)) =
@@ -135,7 +196,22 @@ pub(super) async fn prepare_operation(
         }
     }
 
-    (operation, compression_metrics)
+    Ok((operation, compression_metrics))
+}
+
+fn merge_compression(current: &mut Option<CompressionOutcome>, next: Option<CompressionOutcome>) {
+    let Some(next) = next else { return };
+    if let Some(current) = current {
+        current.strategy.push('+');
+        current.strategy.push_str(&next.strategy);
+        current.input_bytes_after = next.input_bytes_after;
+        current.estimated_tokens_after = next.estimated_tokens_after;
+        current.messages_after = next.messages_after;
+        current.lossless &= next.lossless;
+        current.elapsed_us = current.elapsed_us.saturating_add(next.elapsed_us);
+    } else {
+        *current = Some(next);
+    }
 }
 
 pub(super) async fn post_response_accounting(

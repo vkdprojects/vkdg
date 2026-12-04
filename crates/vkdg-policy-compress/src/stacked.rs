@@ -1,7 +1,7 @@
 //! Stacked compressor: applies multiple compressors in sequence.
 //!
-//! The classic stack is RTK → Caveman, achieving 78-95% savings on
-//! heavy tool outputs while still cleaning up conversational filler.
+//! The classic stack is RTK → Caveman: RTK rewrites tool results, Caveman trims conversational
+//! filler. How much each stage saves depends on the content; no figure is promised.
 //!
 //! The pipeline is: RTK (structural) → Caveman (lexical)
 //! Compression report reflects the total savings across all stages.

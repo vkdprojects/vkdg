@@ -2,20 +2,37 @@
 //!
 //! Two packs cover the two most common git output classes:
 //! - `GitStatusPack` — `git status` verbose output.
-//! - `GitLogPack`    — `git log` one-line or oneline-ish output.
+//! - `GitLogPack`    — `git log --oneline` output.
 //!
-//! Both preserve the information an agent needs (branch, recent commits)
-//! while discarding repetitive detail.
+//! Both keep what an agent needs (branch, section headers, the first entries) and annotate the
+//! bytes they cut.
 
 use crate::class::ContentClass;
+use crate::mark::{head_tail, render, Gaps};
 use crate::FilterPack;
 
-/// Compresses `git status` output.
+const MAX_ENTRIES: usize = 10;
+const MAX_COMMITS: usize = 20;
+
+/// A changed-file line of `git status`: tab-indented, or `modified:`/`new file:`/... .
+fn is_entry(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    line.starts_with('\t')
+        || [
+            "modified:",
+            "new file:",
+            "deleted:",
+            "renamed:",
+            "typechange:",
+        ]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+/// Shortens `git status` output.
 ///
-/// Keeps the branch header and all non-file-change lines verbatim.
-/// File-change lines (`modified:`, `new file:`, `deleted:`) are kept up to
-/// 10; additional files are replaced with a summary count.
-/// Estimated reduction: 40-60% on repos with many changed files.
+/// Every line that is not a file entry stays. Each run of file entries (one per status section)
+/// keeps its first 10 lines; the rest is cut and annotated.
 pub struct GitStatusPack;
 
 impl FilterPack for GitStatusPack {
@@ -28,7 +45,7 @@ impl FilterPack for GitStatusPack {
     }
 
     fn description(&self) -> &'static str {
-        "Compresses git status; keeps branch + first 10 changed files"
+        "Shortens git status; keeps branch, headers and the first 10 entries of each section"
     }
 
     fn estimated_reduction_pct(&self) -> u8 {
@@ -36,34 +53,25 @@ impl FilterPack for GitStatusPack {
     }
 
     fn apply(&self, text: &str) -> String {
-        let lines: Vec<&str> = text.lines().collect();
-        let mut kept: Vec<String> = Vec::new();
-        let mut file_count = 0usize;
-        for line in &lines {
-            let trimmed = line.trim();
-            if trimmed.starts_with("modified:")
-                || trimmed.starts_with("new file:")
-                || trimmed.starts_with("deleted:")
-            {
-                file_count += 1;
-                if file_count <= 10 {
-                    kept.push((*line).to_string());
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let mut entries_in_run = 0_usize;
+        let keep: Vec<bool> = lines
+            .iter()
+            .map(|line| {
+                if is_entry(line) {
+                    entries_in_run += 1;
+                    entries_in_run <= MAX_ENTRIES
+                } else {
+                    entries_in_run = 0;
+                    true
                 }
-            } else {
-                kept.push((*line).to_string());
-            }
-        }
-        if file_count > 10 {
-            kept.push(format!("  ... ({} more files)", file_count - 10));
-        }
-        kept.join("\n")
+            })
+            .collect();
+        render(&lines, &keep, Gaps::InPlace)
     }
 }
 
-/// Compresses `git log` output.
-///
-/// Keeps the first 20 commit lines; appends a count of remaining commits.
-/// Estimated reduction: 50-80% on repos with long histories.
+/// Shortens `git log --oneline` output to its first 20 commits.
 pub struct GitLogPack;
 
 impl FilterPack for GitLogPack {
@@ -76,7 +84,7 @@ impl FilterPack for GitLogPack {
     }
 
     fn description(&self) -> &'static str {
-        "Compresses git log; keeps first 20 commits and summarises the rest"
+        "Shortens git log; keeps the first 20 commits"
     }
 
     fn estimated_reduction_pct(&self) -> u8 {
@@ -84,14 +92,6 @@ impl FilterPack for GitLogPack {
     }
 
     fn apply(&self, text: &str) -> String {
-        let lines: Vec<&str> = text.lines().collect();
-        if lines.len() > 20 {
-            let total = lines.len();
-            let mut out: Vec<String> = lines[..20].iter().map(|s| (*s).to_string()).collect();
-            out.push(format!("... ({} more commits)", total - 20));
-            out.join("\n")
-        } else {
-            text.to_string()
-        }
+        head_tail(text, MAX_COMMITS, 0, 0)
     }
 }

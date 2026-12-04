@@ -306,6 +306,7 @@ mod tests {
             logins: None,
             gateway_store: None,
             config_tx: None,
+            efficiency: None,
         }
     }
 
@@ -335,6 +336,7 @@ mod tests {
             limits: None,
             observe: None,
             global_system_prompt: None,
+            efficiency: Default::default(),
         };
         let snap = ConfigSnapshot::build(1, cfg).expect("build snapshot");
         let (_tx, rx) = watch::channel(Arc::new(snap));
@@ -351,6 +353,7 @@ mod tests {
             logins: None,
             gateway_store: None,
             config_tx: None,
+            efficiency: None,
         }
     }
 

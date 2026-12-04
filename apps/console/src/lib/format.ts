@@ -5,6 +5,7 @@
  * with an implicit locale.
  */
 import { getLocale } from './paraglide/runtime.js';
+import { scaleBytes } from './efficiency.js';
 
 /** Integer/decimal formatting, e.g. account credits, token counts. */
 export function formatNumber(value: number): string {
@@ -74,4 +75,16 @@ export function formatUsd(microdollars: number): string {
     currency: 'USD',
     maximumFractionDigits: dollars > 0 && dollars < 0.01 ? 4 : 2,
   }).format(dollars);
+}
+
+/** A 0-1 share as a percentage, e.g. `0.625` → "62.5%". */
+export function formatPercent(share: number): string {
+  return new Intl.NumberFormat(getLocale(), { style: 'percent', maximumFractionDigits: 1 }).format(share);
+}
+
+/** A size in binary units, e.g. `36000` → "35.2 KiB". */
+export function formatBytes(bytes: number): string {
+  const { value, unit } = scaleBytes(bytes);
+  const digits = unit === 'B' ? 0 : 1;
+  return `${new Intl.NumberFormat(getLocale(), { maximumFractionDigits: digits }).format(value)} ${unit}`;
 }

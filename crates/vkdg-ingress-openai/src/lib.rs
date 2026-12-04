@@ -147,7 +147,16 @@ pub async fn handle_chat_completions(State(state): State<AppState>, req: Request
         deadline: None,
         mode_pack_override: None,
         compression_override: None,
-        cache_bypass: false,
+        cache_bypass: headers
+            .get("x-vkdg-cache")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.eq_ignore_ascii_case("none"))
+            || vkdg_http::replay_contract::requires_bypass(
+                &bytes,
+                &ApiType::OpenAiChatCompletions,
+                &operation,
+            ),
+        content_storage_bypass: false,
         include_think_tags: false,
         client_ip: identity.client_ip,
     };
@@ -212,6 +221,7 @@ pub async fn handle_image_generations(State(state): State<AppState>, req: Reques
         mode_pack_override: None,
         compression_override: None,
         cache_bypass: false,
+        content_storage_bypass: false,
         include_think_tags: false,
         client_ip: identity.client_ip,
     };
@@ -300,6 +310,7 @@ pub async fn handle_responses(State(state): State<AppState>, req: Request) -> Re
         mode_pack_override: None,
         compression_override: None,
         cache_bypass: false,
+        content_storage_bypass: false,
         include_think_tags: false,
         client_ip: identity.client_ip,
     };

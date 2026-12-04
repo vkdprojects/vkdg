@@ -383,6 +383,7 @@ mod tests {
             logins: None,
             gateway_store: None,
             config_tx: None,
+            efficiency: None,
         }
     }
 

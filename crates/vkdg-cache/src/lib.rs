@@ -1,18 +1,20 @@
 //! Cache plugin infrastructure for VKDG.
 //!
-//! The `CacheBackend` trait is the extension point -- any backend (SQLite, Redis,
-//! semantic vector) implements it. The gateway calls `lookup()` before the
-//! provider and `store()` after. Bypass rules (multi-turn, tool calls,
-//! x-vkdg-cache: none header) are enforced by the gateway core, not here.
+//! `CacheBackend` is the extension point: any backend (SQLite, Redis, a WASM
+//! plugin) implements it. The gateway derives one scoped key per request with
+//! [`cache_key`], calls `lookup()` before the provider and `store()` after. Who may
+//! read or write the cache (streaming, tools, thinking, multi-turn, `no_log` and
+//! `x-vkdg-cache: none` all bypass it) is the gateway's policy in `vkdg-http`,
+//! never a backend's.
 
 pub mod backend;
 pub mod exact;
 pub mod key;
-
-pub use backend::{CacheBackend, CacheEntry, CacheResult};
-pub use exact::SqliteExactCache;
 #[cfg(feature = "redis")]
 pub mod redis_backend;
-pub use key::cache_key;
+
+pub use backend::{CacheBackend, CacheEntry, CacheResult, DEFAULT_TTL_SECS};
+pub use exact::{CacheLimits, SqliteExactCache};
+pub use key::{cache_key, KeyScope};
 #[cfg(feature = "redis")]
 pub use redis_backend::RedisExactCache;

@@ -94,10 +94,15 @@ pub fn extract_vkdg_overrides(headers: &http::HeaderMap, envelope: &mut RequestE
         .get("x-vkdg-compression")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    envelope.cache_bypass = headers
+    envelope.cache_bypass |= headers
         .get("x-vkdg-cache")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.eq_ignore_ascii_case("none"));
+    envelope.content_storage_bypass |= headers
+        .get("x-vkdg-no-store")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
+    envelope.cache_bypass |= envelope.content_storage_bypass;
     envelope.include_think_tags = headers
         .get("x-vkdg-think-tags")
         .and_then(|v| v.to_str().ok())
@@ -176,5 +181,70 @@ mod client_ip_tests {
         );
         // No socket address (in-process tests): nothing to trust.
         assert_eq!(resolve_client_ip(None, &xff("10.0.0.1"), &trusted), None);
+    }
+}
+
+#[cfg(test)]
+mod replay_override_tests {
+    use super::*;
+    use vkdg_core::{ClientId, RequestId, TenantId};
+
+    // Refutes override extraction clearing an ingress/no_log safety decision.
+    // Neither a missing header nor a client request to force caching can re-enable it.
+    #[test]
+    fn ingress_replay_bypass_cannot_be_cleared_by_client_headers() {
+        let mut envelope = RequestEnvelope {
+            request_id: RequestId::new(),
+            client_id: ClientId("client".into()),
+            tenant_id: TenantId("tenant".into()),
+            session_key: None,
+            api_type: ApiType::AnthropicMessages,
+            model_requested: "model".into(),
+            deadline: None,
+            mode_pack_override: None,
+            compression_override: None,
+            cache_bypass: true,
+            content_storage_bypass: false,
+            include_think_tags: false,
+            client_ip: None,
+        };
+        let mut headers = http::HeaderMap::new();
+        extract_vkdg_overrides(&headers, &mut envelope);
+        assert!(envelope.cache_bypass);
+        headers.insert("x-vkdg-cache", "force".parse().unwrap());
+        extract_vkdg_overrides(&headers, &mut envelope);
+        assert!(envelope.cache_bypass);
+        envelope.cache_bypass = false;
+        headers.insert("x-vkdg-cache", "none".parse().unwrap());
+        extract_vkdg_overrides(&headers, &mut envelope);
+        assert!(envelope.cache_bypass);
+    }
+
+    // Refutes treating an ordinary wire-option bypass as no-retention (disabling every
+    // optimization) or a no-store request leaving replay enabled.
+    #[test]
+    fn no_store_header_sets_content_bypass_and_cache_bypass_alone_does_not() {
+        let mut envelope = RequestEnvelope {
+            request_id: RequestId::new(),
+            client_id: ClientId("client".into()),
+            tenant_id: TenantId("tenant".into()),
+            session_key: None,
+            api_type: ApiType::AnthropicMessages,
+            model_requested: "model".into(),
+            deadline: None,
+            mode_pack_override: None,
+            compression_override: None,
+            cache_bypass: true,
+            content_storage_bypass: false,
+            include_think_tags: false,
+            client_ip: None,
+        };
+        let mut headers = http::HeaderMap::new();
+        extract_vkdg_overrides(&headers, &mut envelope);
+        assert!(!envelope.content_storage_bypass);
+        headers.insert("x-vkdg-no-store", "1".parse().unwrap());
+        envelope.cache_bypass = false;
+        extract_vkdg_overrides(&headers, &mut envelope);
+        assert!(envelope.content_storage_bypass && envelope.cache_bypass);
     }
 }

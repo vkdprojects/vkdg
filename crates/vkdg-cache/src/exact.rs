@@ -1,233 +1,339 @@
-//! SQLite-backed exact-match cache.
+//! SQLite-backed exact-match cache, bounded by entries, bytes and TTL.
 //!
-//! Default backend when no cache is explicitly configured.
-//! Zero infra -- a single SQLite file, or :memory: for tests.
-//! Uses WAL mode for concurrent reads.
+//! The default backend: a single SQLite file (or memory) with no infrastructure.
+//! Entries expire at their TTL and the oldest are evicted first when the entry
+//! or byte budget is exceeded, so the file cannot grow past `max_bytes` plus
+//! SQLite's own page overhead.
+//!
+//! The file holds prompts' answers, so a persistent cache is created private
+//! (directory `0700`, file `0600`) before anything is written.
 
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use tokio::task::spawn_blocking;
-
+use vkdg_core::efficiency::ResponseCacheConfig;
 use vkdg_core::VkdgError;
 
-use crate::backend::{CacheBackend, CacheEntry, CacheResult};
+use crate::backend::{CacheBackend, CacheEntry, CacheResult, DEFAULT_TTL_SECS};
 
+/// What one handle onto the cache may hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheLimits {
+    pub max_entries: usize,
+    /// Total bytes of stored responses, counting each entry's key, model and
+    /// tenant text too.
+    pub max_bytes: usize,
+    /// Largest single response body.
+    pub max_body_bytes: usize,
+}
+
+impl From<&ResponseCacheConfig> for CacheLimits {
+    fn from(config: &ResponseCacheConfig) -> Self {
+        Self {
+            max_entries: config.max_entries,
+            max_bytes: config.max_bytes,
+            max_body_bytes: config.max_body_bytes,
+        }
+    }
+}
+
+/// A handle onto a SQLite response cache.
+///
+/// Handles are cheap to make: [`with_limits`](Self::with_limits) gives a new
+/// handle the same storage under other limits, which is how a config reload
+/// changes the budget without losing entries or disturbing requests that still
+/// hold the old handle.
 pub struct SqliteExactCache {
-    conn: Arc<tokio::sync::Mutex<Connection>>,
-    name: String,
+    storage: Arc<Mutex<Connection>>,
+    limits: CacheLimits,
 }
 
 impl SqliteExactCache {
-    pub fn open(path: &str) -> Result<Self, VkdgError> {
-        let conn = Connection::open(path)
-            .map_err(|e| VkdgError::Internal(format!("cache sqlite open: {e}")))?;
+    /// Open (or create) the cache at `path`. Blocking: call from a blocking
+    /// context, not from the async request path.
+    pub fn open(path: &Path, limits: CacheLimits) -> Result<Self, VkdgError> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            create_private_dir(parent)?;
+        }
+        create_private_file(path)?;
+        let conn = Connection::open(path).map_err(|e| db_err("open", &e))?;
+        Self::init(conn, limits)
+    }
+
+    /// A cache that lives and dies with the process.
+    pub fn in_memory(limits: CacheLimits) -> Result<Self, VkdgError> {
+        let conn = Connection::open_in_memory().map_err(|e| db_err("open", &e))?;
+        Self::init(conn, limits)
+    }
+
+    fn init(conn: Connection, limits: CacheLimits) -> Result<Self, VkdgError> {
         conn.execute_batch(
             "
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=NORMAL;
-            CREATE TABLE IF NOT EXISTS cache (
-                key         TEXT PRIMARY KEY,
-                tenant_id   TEXT NOT NULL DEFAULT '',
-                model       TEXT NOT NULL,
-                response    TEXT NOT NULL,
-                cached_at   INTEGER NOT NULL,
-                ttl_secs    INTEGER,
-                cache_type  TEXT NOT NULL DEFAULT 'exact'
+            CREATE TABLE IF NOT EXISTS response_cache (
+                key        TEXT PRIMARY KEY,
+                tenant_id  TEXT NOT NULL,
+                model      TEXT NOT NULL,
+                response   TEXT NOT NULL,
+                size       INTEGER NOT NULL,
+                cached_at  INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_tenant ON cache(tenant_id);
-            CREATE INDEX IF NOT EXISTS idx_expiry  ON cache(cached_at, ttl_secs);
-        ",
+            CREATE INDEX IF NOT EXISTS idx_response_cache_tenant ON response_cache(tenant_id);
+            CREATE INDEX IF NOT EXISTS idx_response_cache_expiry ON response_cache(expires_at);
+            ",
         )
-        .map_err(|e| VkdgError::Internal(format!("cache init: {e}")))?;
+        .map_err(|e| db_err("init", &e))?;
         Ok(Self {
-            conn: Arc::new(tokio::sync::Mutex::new(conn)),
-            name: "sqlite-exact".into(),
+            storage: Arc::new(Mutex::new(conn)),
+            limits,
         })
     }
 
-    pub fn in_memory() -> Result<Self, VkdgError> {
-        Self::open(":memory:")
+    /// Another handle onto the same entries with different limits.
+    #[must_use]
+    pub fn with_limits(&self, limits: CacheLimits) -> Self {
+        Self {
+            storage: Arc::clone(&self.storage),
+            limits,
+        }
+    }
+
+    #[must_use]
+    pub const fn limits(&self) -> CacheLimits {
+        self.limits
     }
 }
 
 #[async_trait]
 impl CacheBackend for SqliteExactCache {
-    fn name(&self) -> &str {
-        &self.name
+    fn name(&self) -> &'static str {
+        "sqlite-exact"
     }
 
     async fn lookup(&self, key: &str) -> Result<CacheResult, VkdgError> {
-        let conn = Arc::clone(&self.conn);
-        let key = key.to_string();
-        let now = unix_secs();
-        spawn_blocking(move || {
-            let conn = conn.blocking_lock();
-            let mut stmt = conn
-                .prepare(
-                    "SELECT model, response, cached_at, ttl_secs, cache_type \
-                     FROM cache WHERE key = ?1 \
-                     AND (ttl_secs IS NULL OR cached_at + ttl_secs > ?2)",
+        let storage = Arc::clone(&self.storage);
+        let key = key.to_owned();
+        blocking(move || {
+            let conn = lock(&storage);
+            let row = conn
+                .query_row(
+                    "SELECT tenant_id, model, response, cached_at, expires_at \
+                     FROM response_cache WHERE key = ?1 AND expires_at > ?2",
+                    params![key, unix_secs()],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, i64>(3)?,
+                            row.get::<_, i64>(4)?,
+                        ))
+                    },
                 )
-                .map_err(|e| VkdgError::Internal(e.to_string()))?;
-            let mut rows = stmt
-                .query(params![key, i64::try_from(now).unwrap_or(i64::MAX)])
-                .map_err(|e| VkdgError::Internal(e.to_string()))?;
-            if let Some(row) = rows
-                .next()
-                .map_err(|e| VkdgError::Internal(e.to_string()))?
-            {
-                Ok(CacheResult::Hit(CacheEntry {
-                    model: row.get(0).unwrap_or_default(),
-                    response_json: row.get(1).unwrap_or_default(),
-                    cached_at_secs: u64::try_from(row.get::<_, i64>(2).unwrap_or(0)).unwrap_or(0),
-                    ttl_secs: row
-                        .get::<_, Option<i64>>(3)
-                        .unwrap_or(None)
-                        .map(|v| u32::try_from(v.max(0)).unwrap_or(u32::MAX)),
-                    cache_type: row.get(4).unwrap_or_else(|_| "exact".into()),
-                    hit_score: None,
-                }))
-            } else {
-                Ok(CacheResult::Miss)
-            }
+                .optional()
+                .map_err(|e| db_err("lookup", &e))?;
+            Ok(match row {
+                None => CacheResult::Miss,
+                Some((tenant_id, model, response_json, cached_at, expires_at)) => {
+                    CacheResult::Hit(CacheEntry {
+                        response_json,
+                        model,
+                        tenant_id,
+                        cached_at_secs: u64::try_from(cached_at).unwrap_or(0),
+                        ttl_secs: Some(
+                            u32::try_from(expires_at.saturating_sub(cached_at).max(0))
+                                .unwrap_or(u32::MAX),
+                        ),
+                        cache_type: "exact".to_owned(),
+                        hit_score: None,
+                    })
+                }
+            })
         })
         .await
-        .map_err(|e| VkdgError::Internal(e.to_string()))?
     }
 
     async fn store(&self, key: &str, entry: CacheEntry) -> Result<(), VkdgError> {
-        let conn = Arc::clone(&self.conn);
-        let key = key.to_string();
-        let now = i64::try_from(unix_secs()).unwrap_or(i64::MAX);
-        spawn_blocking(move || {
-            let conn = conn.blocking_lock();
-            conn.execute(
-                "INSERT OR REPLACE INTO cache \
-                 (key, model, response, cached_at, ttl_secs, cache_type) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    key,
-                    entry.model,
-                    entry.response_json,
-                    now,
-                    entry.ttl_secs.map(i64::from),
-                    entry.cache_type,
-                ],
-            )
-            .map_err(|e| VkdgError::Internal(e.to_string()))?;
-            Ok(())
+        let limits = self.limits;
+        let size = entry_size(key, &entry);
+        if entry.response_json.len() > limits.max_body_bytes || size > limits.max_bytes {
+            return Err(VkdgError::ConfigInvalid {
+                field: "efficiency.response_cache".into(),
+                message: format!(
+                    "a {}-byte response does not fit the entry limits ({} body, {} total)",
+                    entry.response_json.len(),
+                    limits.max_body_bytes,
+                    limits.max_bytes
+                ),
+            });
+        }
+        let storage = Arc::clone(&self.storage);
+        let key = key.to_owned();
+        blocking(move || {
+            let mut conn = lock(&storage);
+            write_entry(&mut conn, &key, &entry, size, limits).map_err(|e| db_err("store", &e))
         })
         .await
-        .map_err(|e| VkdgError::Internal(e.to_string()))?
     }
 
     async fn invalidate_tenant(&self, tenant_id: &str) -> Result<u64, VkdgError> {
-        let conn = Arc::clone(&self.conn);
-        let tid = tenant_id.to_string();
-        spawn_blocking(move || {
-            let conn = conn.blocking_lock();
-            let n = conn
-                .execute("DELETE FROM cache WHERE tenant_id = ?1", params![tid])
-                .map_err(|e| VkdgError::Internal(e.to_string()))?;
-            Ok(n as u64)
+        let storage = Arc::clone(&self.storage);
+        let tenant_id = tenant_id.to_owned();
+        blocking(move || {
+            let conn = lock(&storage);
+            let removed = conn
+                .execute(
+                    "DELETE FROM response_cache WHERE tenant_id = ?1",
+                    params![tenant_id],
+                )
+                .map_err(|e| db_err("invalidate tenant", &e))?;
+            Ok(removed as u64)
         })
         .await
-        .map_err(|e| VkdgError::Internal(e.to_string()))?
+    }
+
+    async fn invalidate_all(&self) -> Result<u64, VkdgError> {
+        let storage = Arc::clone(&self.storage);
+        blocking(move || {
+            let conn = lock(&storage);
+            let removed = conn
+                .execute("DELETE FROM response_cache", [])
+                .map_err(|e| db_err("invalidate all", &e))?;
+            Ok(removed as u64)
+        })
+        .await
     }
 }
 
-fn unix_secs() -> u64 {
+/// Bytes an entry is charged against `max_bytes`.
+fn entry_size(key: &str, entry: &CacheEntry) -> usize {
+    key.len() + entry.model.len() + entry.tenant_id.len() + entry.response_json.len()
+}
+
+/// Insert `entry`, drop what has expired, then evict oldest-first until the
+/// entry and byte budgets hold. One transaction: a reader never sees the table
+/// over budget, and a failure leaves it as it was.
+fn write_entry(
+    conn: &mut Connection,
+    key: &str,
+    entry: &CacheEntry,
+    size: usize,
+    limits: CacheLimits,
+) -> rusqlite::Result<()> {
+    let now = unix_secs();
+    let ttl = i64::from(entry.ttl_secs.unwrap_or(DEFAULT_TTL_SECS).max(1));
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM response_cache WHERE expires_at <= ?1", [now])?;
+    // REPLACE gives the row a fresh rowid, so rowid order is store order.
+    tx.execute(
+        "INSERT OR REPLACE INTO response_cache \
+         (key, tenant_id, model, response, size, cached_at, expires_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            key,
+            entry.tenant_id,
+            entry.model,
+            entry.response_json,
+            i64::try_from(size).unwrap_or(i64::MAX),
+            now,
+            now.saturating_add(ttl),
+        ],
+    )?;
+    let (mut entries, mut bytes): (i64, i64) = tx.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM response_cache",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let max_entries = i64::try_from(limits.max_entries).unwrap_or(i64::MAX);
+    let max_bytes = i64::try_from(limits.max_bytes).unwrap_or(i64::MAX);
+    while entries > max_entries || bytes > max_bytes {
+        let freed: Option<i64> = tx
+            .query_row(
+                "DELETE FROM response_cache \
+                 WHERE rowid = (SELECT MIN(rowid) FROM response_cache) RETURNING size",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(freed) = freed else { break };
+        entries -= 1;
+        bytes -= freed;
+    }
+    tx.commit()
+}
+
+async fn blocking<T, F>(work: F) -> Result<T, VkdgError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, VkdgError> + Send + 'static,
+{
+    spawn_blocking(work)
+        .await
+        .map_err(|e| VkdgError::Internal(format!("response cache task: {e}")))?
+}
+
+/// The connection, even after a panic elsewhere poisoned the lock: every write is
+/// a transaction that rolls back on unwind, so the data is still consistent.
+fn lock(storage: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
+    storage.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn db_err(op: &str, e: &rusqlite::Error) -> VkdgError {
+    VkdgError::Internal(format!("response cache {op}: {e}"))
+}
+
+fn io_err(op: &str, path: &Path, e: &std::io::Error) -> VkdgError {
+    VkdgError::Internal(format!("response cache {op} {}: {e}", path.display()))
+}
+
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> Result<(), VkdgError> {
+    use std::os::unix::fs::DirBuilderExt;
+    if dir.exists() {
+        return Ok(());
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| io_err("create dir", dir, &e))
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> Result<(), VkdgError> {
+    std::fs::create_dir_all(dir).map_err(|e| io_err("create dir", dir, &e))
+}
+
+#[cfg(unix)]
+fn create_private_file(path: &Path) -> Result<(), VkdgError> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| io_err("create", path, &e))?;
+    // Tighten a pre-existing file too.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| io_err("chmod", path, &e))
+}
+
+#[cfg(not(unix))]
+fn create_private_file(_path: &Path) -> Result<(), VkdgError> {
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_cache() -> SqliteExactCache {
-        SqliteExactCache::in_memory().unwrap()
-    }
-
-    fn make_entry(model: &str) -> CacheEntry {
-        CacheEntry {
-            response_json: r#"{"content":"hello"}"#.to_string(),
-            model: model.to_string(),
-            cached_at_secs: 0,
-            ttl_secs: None,
-            cache_type: "exact".into(),
-            hit_score: None,
-        }
-    }
-
-    // Plausible wrong impl: store succeeds but lookup returns Miss (key mismatch)
-    #[tokio::test]
-    async fn store_and_lookup_hit() {
-        let c = make_cache();
-        c.store("key1", make_entry("claude-3-5-haiku"))
-            .await
-            .unwrap();
-        assert!(matches!(
-            c.lookup("key1").await.unwrap(),
-            CacheResult::Hit(_)
-        ));
-    }
-
-    // Plausible wrong impl: different keys share the same row (collision)
-    #[tokio::test]
-    async fn different_keys_independent() {
-        let c = make_cache();
-        c.store("key1", make_entry("m1")).await.unwrap();
-        assert!(matches!(c.lookup("key2").await.unwrap(), CacheResult::Miss));
-    }
-
-    // Plausible wrong impl: expired entries returned as hits
-    #[tokio::test]
-    async fn expired_entry_is_miss() {
-        let c = make_cache();
-        c.store("key1", make_entry("m1")).await.unwrap();
-        // Force cached_at=0, ttl_secs=1 so it's expired relative to any real timestamp
-        {
-            let conn = c.conn.lock().await;
-            conn.execute(
-                "UPDATE cache SET cached_at = 0, ttl_secs = 1 WHERE key = 'key1'",
-                [],
-            )
-            .unwrap();
-        }
-        assert!(matches!(c.lookup("key1").await.unwrap(), CacheResult::Miss));
-    }
-
-    // Plausible wrong impl: invalidate_tenant removes entries from other tenants
-    #[tokio::test]
-    async fn invalidate_tenant_scoped() {
-        let c = make_cache();
-        {
-            let conn = c.conn.lock().await;
-            conn.execute(
-                "INSERT INTO cache (key, tenant_id, model, response, cached_at, cache_type) \
-                 VALUES ('k1', 'tenant-a', 'm', '{}', 0, 'exact'), \
-                        ('k2', 'tenant-b', 'm', '{}', 0, 'exact')",
-                [],
-            )
-            .unwrap();
-        }
-        c.invalidate_tenant("tenant-a").await.unwrap();
-        // k1 gone
-        assert!(matches!(c.lookup("k1").await.unwrap(), CacheResult::Miss));
-        // k2 still present -- update cached_at to far future so TTL check passes
-        {
-            let conn = c.conn.lock().await;
-            conn.execute(
-                "UPDATE cache SET cached_at = 9999999999, ttl_secs = NULL WHERE key = 'k2'",
-                [],
-            )
-            .unwrap();
-        }
-        assert!(matches!(c.lookup("k2").await.unwrap(), CacheResult::Hit(_)));
-    }
-}
+mod tests;

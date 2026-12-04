@@ -34,8 +34,8 @@ static CLIENTS: LazyLock<SourceClients> = LazyLock::new(|| SourceClients::new(CO
 ///
 /// The client does not follow redirects: a 3xx comes back as the response it is, so a credential
 /// in a header or body is never replayed to another host. Treat it as a failure.
-pub fn account_http_client(
-    extra: &HashMap<String, String>,
+pub fn account_http_client<S: std::hash::BuildHasher>(
+    extra: &HashMap<String, String, S>,
 ) -> Result<reqwest::Client, ProviderError> {
     let source = outbound_ip(extra).map_err(|e| ProviderError::Config(e.to_string()))?;
     CLIENTS

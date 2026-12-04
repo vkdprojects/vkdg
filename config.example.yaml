@@ -114,3 +114,30 @@ limits:
 # ── Optional: inject a system prompt on every request ────────────────────────
 # global_system_prompt: |
 #   You are a helpful assistant. Today's date is {date}.
+
+# ── Efficiency (all off by default) ───────────────────────────────────────────
+# Each policy is opt-in. The console (Efficiency page) can override this block at
+# runtime; the override is stored in gateway.db and wins until it is cleared.
+# efficiency:
+#   response_cache:            # exact replay of identical, deterministic, plain-text requests
+#     enabled: false           # needs temperature 0 and no tools, images, thinking or earlier assistant turns
+#     ttl_secs: 300
+#     max_entries: 1000
+#     max_body_bytes: 1048576
+#     max_bytes: 16777216
+#   dedup:                     # identical requests in flight share one upstream call
+#     enabled: false
+#     wait_timeout_ms: 30000
+#   compression:               # lossless-intent shortening of new, long, plain tool output
+#     enabled: false
+#     min_chars: 500
+#   compaction:                # lossy; drops or summarizes old history once it passes trigger_tokens
+#     enabled: false
+#     trigger_tokens: 24000
+#     target_tokens: 16000
+#     keep_recent_turns: 4
+#     strategy: truncate       # truncate | summarize
+#     summary:                 # only for strategy: summarize; costs a real model call
+#       model: ""              # explicit model id, no wildcards
+#       max_tokens: 2048
+#       timeout_ms: 15000

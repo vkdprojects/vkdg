@@ -32,7 +32,7 @@ use vkdg_operations::{
 };
 
 /// Output budget of the probe: a few words, so the reply is real and the cost
-/// negligible. Not 1: some APIs (OpenAI's Responses) refuse fewer than 16
+/// negligible. Not 1: some APIs (`OpenAI`'s Responses) refuse fewer than 16
 /// tokens, which turns a healthy connection into a failed test.
 const PROBE_MAX_TOKENS: u32 = 16;
 
@@ -49,7 +49,7 @@ const MAX_ERROR_CHARS: usize = 300;
 
 /// Sends one small request through connection `conn_id` and reports whether the
 /// provider answered it with a 2xx, and how long that took.
-pub(super) async fn test_connection_smoke(
+pub async fn test_connection_smoke(
     pipeline: &Arc<PipelineState>,
     conn_id: &str,
 ) -> ConnectionTestResult {
@@ -105,9 +105,7 @@ async fn probe_model(
     }
     let Some(catalog) = adapter.model_catalog() else {
         let named = config.models.iter().filter(|model| !is_pattern(model));
-        return Ok(cheapest(named, prices)
-            .map(str::to_owned)
-            .unwrap_or_else(|| config.models[0].clone()));
+        return Ok(cheapest(named, prices).map_or_else(|| config.models[0].clone(), str::to_owned));
     };
 
     let listed = tokio::time::timeout(
@@ -200,6 +198,7 @@ async fn probe(
         mode_pack_override: None,
         compression_override: None,
         cache_bypass: true,
+        content_storage_bypass: false,
         include_think_tags: false,
         client_ip: None,
     };
@@ -253,7 +252,7 @@ async fn probe(
 /// The provider's explanation inside the gateway's error body. The pipeline
 /// wraps a refusal twice: `{"error":{"message":"upstream error 404: <body>"}}`,
 /// `<body>` being the provider's own JSON. Both layers are peeled, so the console
-/// reads "not_found_error: model: claude-…" and not JSON escaped inside JSON.
+/// reads `not_found_error: model: claude-…` and not JSON escaped inside JSON.
 fn reason_of(body: &str) -> String {
     let wrapper = serde_json::from_str::<Value>(body).ok();
     let message = wrapper

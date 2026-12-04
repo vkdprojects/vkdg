@@ -2,7 +2,8 @@
 //!
 //! Handles unified diff output (`---`/`+++`/`@@` headers).
 //! Keeps all context/header lines but limits added/removed lines to 40.
-//! Estimated reduction: 40-70% on large diffs.
+//! Diffs are protected content: RTK never applies this pack on its own. It stays available for
+//! callers that explicitly want a lossy, truncated diff. The size reduction is not measured.
 
 use crate::class::ContentClass;
 use crate::FilterPack;

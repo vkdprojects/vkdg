@@ -136,6 +136,7 @@ async fn call(pipeline: &Arc<PipelineState>, pinned: Option<&str>) -> u16 {
         mode_pack_override: None,
         compression_override: None,
         cache_bypass: true,
+        content_storage_bypass: false,
         include_think_tags: false,
         client_ip: None,
     };

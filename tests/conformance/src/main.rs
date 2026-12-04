@@ -3,6 +3,7 @@ mod admission;
 mod capability;
 mod codex;
 mod dialect_translation;
+mod efficiency;
 mod fake_upstream;
 mod fusion_chain;
 mod ingress_anthropic;

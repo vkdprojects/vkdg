@@ -802,6 +802,7 @@ mod tests {
     fn a_limit_lowered_below_in_flight_admits_nobody_until_enough_guards_drop() {
         let mut conn = with_capacity(3);
         let mut held: Vec<_> = (0..3).map(|_| conn.acquire().expect("free slot")).collect();
+        assert_eq!(held.len(), 3);
 
         conn.config.max_concurrent = 1;
         assert!(conn.acquire().is_none(), "3 in flight, limit 1");

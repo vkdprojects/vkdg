@@ -207,11 +207,11 @@ struct Priced {
 }
 
 impl ProviderAdapter for Priced {
-    fn id(&self) -> &str {
+    fn id(&self) -> &'static str {
         "priced"
     }
 
-    fn display_name(&self) -> &str {
+    fn display_name(&self) -> &'static str {
         "Priced"
     }
 
@@ -499,7 +499,14 @@ async fn only_a_2xx_passes_and_the_providers_reason_is_shown() {
 
         assert!(!result.ok, "{status} was counted as a pass");
         let error = result.error.unwrap();
-        assert!(error.starts_with(&format!("HTTP {status}: ")), "{error}");
+        // An exhausted-balance 400 is reclassified as 402 (upstream_budget), so the
+        // operator sees the billing status rather than a generic bad request.
+        let shown = if message.contains("credit balance") {
+            402
+        } else {
+            status
+        };
+        assert!(error.starts_with(&format!("HTTP {shown}: ")), "{error}");
         assert!(error.contains(expected), "{error}");
         assert!(!error.contains(KEY), "{error}");
     }

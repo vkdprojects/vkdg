@@ -8,14 +8,12 @@ use vkdg_observe::DecisionRecordExporter;
 use vkdg_routing::Router as VkdgRouter;
 
 use crate::admission::AdmissionGuard;
-use crate::dedup::DedupTable;
+use crate::efficiency::EfficiencyRuntime;
 use crate::frontdoor::{FrontDoor, ServerConfig};
 use crate::upstream::HttpClient;
-use vkdg_cache::CacheBackend;
 use vkdg_combos::ComboResolver;
 use vkdg_core::net::IpPolicy;
 use vkdg_memory::MemoryStore;
-use vkdg_policy_compress::Compressor;
 use vkdg_provider_sdk::ProviderRegistry;
 
 /// Shared state for the full request pipeline.  Constructed by the binary and
@@ -29,14 +27,13 @@ pub struct PipelineState {
     pub http_client: Arc<HttpClient>,
     pub exporter: Arc<DecisionRecordExporter>,
     pub provider_registry: Arc<ProviderRegistry>,
-    /// Optional cache backend.  None = cache disabled for this pipeline.
-    pub cache: Option<Arc<dyn CacheBackend>>,
+    /// Live efficiency policy: response cache, request deduplication, tool-output
+    /// compression and context compaction. Every part is off until configured.
+    /// The binary swaps it atomically on a config reload or a console save; a
+    /// request takes one `snapshot()` and keeps it to the end.
+    pub efficiency: Arc<EfficiencyRuntime>,
     /// Optional combo resolver.  None = no combo expansion for this pipeline.
     pub combo_resolver: Option<Arc<ComboResolver>>,
-    /// Optional compressor.  None = compression disabled for this pipeline.
-    pub compressor: Option<Arc<dyn Compressor>>,
-    /// Optional request deduplication table.  None = dedup disabled.
-    pub dedup_table: Option<Arc<DedupTable>>,
     /// Optional session affinity registry.  None = no session stickiness.
     pub session_registry: Option<Arc<SessionRegistry>>,
     /// Optional quota tracker.  None = no quota tracking.
@@ -64,7 +61,8 @@ pub struct PipelineState {
 }
 
 impl PipelineState {
-    /// Construct a `PipelineState` with all optional fields set to None/false.
+    /// Construct a `PipelineState` with all optional fields set to None/false and
+    /// every efficiency policy off.
     /// Use in tests and partial pipelines; override optional fields by name afterwards.
     pub fn minimal(
         admission: Arc<AdmissionGuard>,
@@ -83,10 +81,8 @@ impl PipelineState {
             http_client,
             exporter,
             provider_registry,
-            cache: None,
+            efficiency: Arc::new(EfficiencyRuntime::default()),
             combo_resolver: None,
-            compressor: None,
-            dedup_table: None,
             session_registry: None,
             quota_tracker: None,
             global_system_prompt: None,

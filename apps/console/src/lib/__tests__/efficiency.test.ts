@@ -44,6 +44,14 @@ describe('the policy draft', () => {
     expect(draftIssues(draft)).toEqual([]);
   });
 
+  // Refutes cloning the base with structuredClone: the form passes a Svelte reactive
+  // proxy, which structuredClone rejects, so Apply failed with "The object can not be cloned".
+  it('builds the config from a reactive proxy of the live settings', () => {
+    const proxied = new Proxy(config, {});
+    expect(() => structuredClone(proxied)).toThrow();
+    expect(draftToConfig(proxied, toDraft(config))).toEqual(config);
+  });
+
   // Wrong impl: an edit that lands on the wrong field, or that leaves the rest of the policy changed.
   it('applies an edit to its own field only, trimming text', () => {
     const draft = toDraft(config);

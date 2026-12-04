@@ -140,7 +140,8 @@ export function draftIssues(draft: EfficiencyDraft): FieldIssue[] {
 
 /** The policy the draft describes, laid over `base` so no field the form does not edit is lost. Assumes `draftIssues` is empty. */
 export function draftToConfig(base: EfficiencyConfig, draft: EfficiencyDraft): EfficiencyConfig {
-  const config = structuredClone(base);
+  // JSON, not structuredClone: the form hands in a Svelte reactive proxy, which structuredClone refuses.
+  const config: EfficiencyConfig = JSON.parse(JSON.stringify(base));
   const root = config as unknown as Record<string, unknown>;
   for (const spec of NUMBER_FIELDS) {
     write(root, spec.path, parseCount(draft.numbers[spec.path] ?? '') ?? read(base, spec.path));

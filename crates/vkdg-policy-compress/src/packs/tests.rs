@@ -1,16 +1,26 @@
 //! Test output filter pack.
 //!
-//! Handles `cargo test`, Jest, pytest, and similar test runner output.
-//! Filters to summary/failure lines only, discarding per-test `ok` noise.
-//! Estimated reduction: 70-90% on large test suites.
+//! Handles `cargo test`, Jest and pytest output. Drops only the lines that report a passing
+//! test; failures, panics, summaries and everything else stay verbatim. Each run of dropped
+//! lines is annotated with the bytes removed.
 
 use crate::class::ContentClass;
+use crate::mark::{render, Gaps};
 use crate::FilterPack;
 
-/// Compresses test runner output.
-///
-/// Keeps lines that contain pass/fail/error summary keywords and the final
-/// result line. At most 30 lines are retained.
+/// One passing test: `test x ... ok` (cargo), `PASS file` (Jest), `✓ case` (mocha/Jest verbose)
+/// or `... PASSED` (pytest -v).
+fn is_passing(line: &str) -> bool {
+    let line = line.trim_end();
+    let leading = line.trim_start();
+    (line.starts_with("test ") && line.ends_with(" ... ok"))
+        || line.starts_with("PASS ")
+        || leading.starts_with('✓')
+        || leading.starts_with('✔')
+        || (line.contains(" PASSED") && !line.contains("FAILED"))
+}
+
+/// Removes the lines of passing tests from test runner output.
 pub struct TestOutputPack;
 
 impl FilterPack for TestOutputPack {
@@ -23,7 +33,7 @@ impl FilterPack for TestOutputPack {
     }
 
     fn description(&self) -> &'static str {
-        "Compresses test output; keeps PASS/FAIL/error/summary lines (max 30)"
+        "Drops passing-test lines from test output; failures and summaries stay verbatim"
     }
 
     fn estimated_reduction_pct(&self) -> u8 {
@@ -31,23 +41,8 @@ impl FilterPack for TestOutputPack {
     }
 
     fn apply(&self, text: &str) -> String {
-        let lines: Vec<&str> = text.lines().collect();
-        lines
-            .iter()
-            .filter(|l| {
-                l.contains("PASS")
-                    || l.contains("FAIL")
-                    || l.contains("passed")
-                    || l.contains("failed")
-                    || l.contains("error")
-                    || l.contains("FAILED")
-                    || l.contains("test result:")
-                    || l.contains("Finished")
-                    || l.contains("=====")
-            })
-            .take(30)
-            .map(|s| (*s).to_string())
-            .collect::<Vec<_>>()
-            .join("\n")
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let keep: Vec<bool> = lines.iter().map(|line| !is_passing(line)).collect();
+        render(&lines, &keep, Gaps::InPlace)
     }
 }

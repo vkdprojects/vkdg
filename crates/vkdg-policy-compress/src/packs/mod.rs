@@ -4,6 +4,9 @@
 //! register custom subsets, or call `PackRegistry::with_all_defaults()` for
 //! the full canonical set.
 
+#[cfg(test)]
+mod behaviour;
+
 pub mod command;
 pub mod diff;
 pub mod docker;

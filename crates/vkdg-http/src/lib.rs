@@ -1,7 +1,9 @@
 pub mod admission;
 pub mod app_state;
 pub mod auth;
+pub mod compression;
 pub mod dedup;
+pub mod efficiency;
 pub mod external_service;
 pub mod frontdoor;
 pub mod hooks;
@@ -9,6 +11,7 @@ pub mod metering;
 pub mod models;
 pub mod pipeline;
 pub mod provider;
+pub mod replay_contract;
 pub mod server;
 pub mod sse;
 pub mod upstream;

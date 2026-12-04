@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api } from '$lib/api.js';
-  import type { SystemInfo, ConnectionSummary, RequestSummary, Account } from '$lib/api.js';
+  import type { SystemInfo, ConnectionSummary, RequestSummary, Account, EfficiencyStats, EfficiencyView } from '$lib/api.js';
   import { Badge, StatusDot, Button, EmptyState, Spinner, AccountCredits, Stat } from '$lib/components/index.js';
-  import { formatTime } from '$lib/format.js';
+  import { enabledFeatures } from '$lib/efficiency.js';
+  import { formatNumber, formatPercent, formatTime } from '$lib/format.js';
   import { connectionStatusLabel, formatCountdown, formatDuration, requestStatusLabel, secondsUntil } from '$lib/status.js';
   import { m } from '$lib/paraglide/messages.js';
   import { PlusIcon, ArrowRight, Network, Gauge, GitCommitHorizontal } from 'lucide-svelte';
@@ -19,12 +20,36 @@
   const capacity = $derived(connections.reduce((n, c) => n + c.max_concurrent, 0));
   const accountsById = $derived(new Map(accounts.map((a) => [a.id, a])));
 
+  // Efficiency is optional: a gateway without it, or a failed read, leaves the overview as it was.
+  let efficiency = $state<{ view: EfficiencyView; stats: EfficiencyStats } | null>(null);
+  const efficiencyTiles = $derived.by(() => {
+    if (!efficiency) return [];
+    const t = efficiency.stats.totals;
+    const share = (v: number | null) => (v === null ? m.common_none() : formatPercent(v));
+    return [
+      { label: m.eff_cache_hit_rate(), value: share(t.cache.hit_rate) },
+      { label: m.eff_dedup_rate(), value: share(t.dedup.follower_rate) },
+      { label: m.eff_provider_share(), value: share(t.provider.cached_input_share) },
+      {
+        label: m.eff_col_saved(),
+        value: t.compression.requests > 0 ? formatNumber(t.compression.estimated_tokens_saved) : m.common_none(),
+      },
+    ];
+  });
+
   onMount(async () => {
     try {
       const [sys, conns, accts, recent] = await Promise.all([api.system(), api.listConnections(), api.listAccounts(), api.listRequests(6)]);
       system = sys; connections = conns.items; accounts = accts.items; requests = recent.items;
     } catch (e) { error = (e as Error).message; }
     finally { loading = false; }
+  });
+
+  onMount(async () => {
+    try {
+      const [view, stats] = await Promise.all([api.efficiencyConfig(), api.efficiencyStats(500, 1)]);
+      efficiency = { view, stats };
+    } catch { /* the overview does not depend on it */ }
   });
 </script>
 
@@ -155,6 +180,25 @@
         {/if}
       </section>
     </div>
+
+    {#if efficiency}
+      <section class="panel efficiency" aria-labelledby="efficiency-heading">
+        <div class="panel-head">
+          <h2 id="efficiency-heading">{m.nav_efficiency()}</h2>
+          <a href="/efficiency">{m.overview_manage()} <ArrowRight size={13} /></a>
+        </div>
+        {#if enabledFeatures(efficiency.view.config).length === 0}
+          <p class="empty">{m.eff_dash_all_off()}</p>
+        {:else}
+          <div class="hero eff-tiles">
+            {#each efficiencyTiles as tile (tile.label)}
+              <div class="tile"><Stat label={tile.label} value={tile.value} /></div>
+            {/each}
+          </div>
+          <p class="eff-note">{m.eff_dash_window({ n: formatNumber(efficiency.stats.window.requests) })}</p>
+        {/if}
+      </section>
+    {/if}
   {/if}
 </div>
 
@@ -204,4 +248,7 @@
 
   @media (max-width: 950px) { .panels { grid-template-columns: 1fr; } }
   @media (max-width: 560px) { .hero { gap: var(--space-3); } .tile { padding: var(--space-3) var(--space-4); } .page-header p { display: none; } }
+  .efficiency { margin-top: var(--space-4); }
+  .eff-tiles { padding: var(--space-4) var(--space-5) 0; margin-bottom: 0; }
+  .eff-note { margin: 0; padding: var(--space-3) var(--space-5); font-size: var(--text-xs); color: var(--text-3); }
 </style>

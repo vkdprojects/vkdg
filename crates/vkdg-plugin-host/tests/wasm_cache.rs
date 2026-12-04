@@ -77,6 +77,7 @@ fn entry() -> CacheEntry {
     CacheEntry {
         response_json: r#"{"content":"cached"}"#.to_string(),
         model: "claude-sonnet-4.5".to_string(),
+        tenant_id: "tenant-a".to_string(),
         cached_at_secs: 1_700_000_000,
         ttl_secs: Some(300),
         cache_type: "exact".to_string(),
@@ -155,5 +156,19 @@ async fn invalidation_count_is_advisory() {
         c.name(),
         "no-invalidate",
         "identity falls back to manifest id"
+    );
+}
+
+/// Refutes: reporting success for a "clear everything" a plugin cannot perform,
+/// which would leave an operator believing stale answers were gone.
+#[tokio::test]
+async fn invalidate_all_is_reported_unsupported_for_a_plugin() {
+    let c = cache("no-clear", &bare_component());
+    assert!(
+        matches!(
+            c.invalidate_all().await,
+            Err(vkdg_core::VkdgError::CapabilityUnsupported { .. })
+        ),
+        "a plugin only exposes per-tenant invalidation"
     );
 }

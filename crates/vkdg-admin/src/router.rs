@@ -1,3 +1,4 @@
+use crate::handlers::efficiency::EfficiencyControl;
 use crate::handlers::requests::RequestLog;
 use crate::session::SessionStore;
 use axum::{
@@ -33,6 +34,10 @@ pub struct AdminState {
     pub gateway_store: Option<Arc<GatewayStore>>,
     /// Sender to push a new snapshot after every store write.
     pub config_tx: Option<ConfigTx>,
+    /// Reads and changes the efficiency policy and drops cached responses, lent
+    /// by the data plane. `None` = the policy is a read-only view of the config
+    /// file and changes answer 503.
+    pub efficiency: Option<EfficiencyControl>,
 }
 
 /// Sends one smoke request (`"Hello"`, `max_tokens=1`) through the named connection
@@ -205,6 +210,20 @@ pub fn build_admin_router(state: AdminState) -> Router {
             "/admin/v1/catalog/{provider}/import-url",
             post(crate::handlers::catalog::import_catalog_url),
         )
+        .route(
+            "/admin/v1/efficiency/config",
+            get(crate::handlers::efficiency::get_config)
+                .put(crate::handlers::efficiency::put_config)
+                .delete(crate::handlers::efficiency::clear_config),
+        )
+        .route(
+            "/admin/v1/efficiency/stats",
+            get(crate::handlers::efficiency::get_stats),
+        )
+        .route(
+            "/admin/v1/efficiency/cache/invalidate",
+            post(crate::handlers::efficiency::invalidate_cache),
+        )
         .with_state(state)
 }
 
@@ -234,6 +253,7 @@ mod auth_tests {
             // A real store, so a missing auth check would reach it and succeed.
             gateway_store: Some(Arc::new(GatewayStore::open(&dir.join("gw.db")).unwrap())),
             config_tx: None,
+            efficiency: None,
         }
     }
 
@@ -271,6 +291,23 @@ mod auth_tests {
                 "/admin/v1/catalog/codex/import-url",
                 r#"{"url":"http://127.0.0.1:1/"}"#,
             ),
+            ("GET", "/admin/v1/efficiency/config", ""),
+            (
+                "PUT",
+                "/admin/v1/efficiency/config",
+                r#"{"expected_revision":0,"config":{}}"#,
+            ),
+            (
+                "DELETE",
+                "/admin/v1/efficiency/config?expected_revision=0",
+                "",
+            ),
+            (
+                "POST",
+                "/admin/v1/efficiency/cache/invalidate",
+                r#"{"tenant_id":"default"}"#,
+            ),
+            ("GET", "/admin/v1/efficiency/stats", ""),
         ];
         let app = build_admin_router(state());
         let mut open = Vec::new();

@@ -1,7 +1,9 @@
 <script lang="ts">
   import type { RequestSummary } from '$lib/api.js';
   import { Badge, Spinner } from '$lib/components/index.js';
-  import { formatDateTime } from '$lib/format.js';
+  import { cacheOutcomeLabel, dedupOutcomeLabel, deliveryLabel, summaryStatusLabel } from '$lib/efficiency-labels.js';
+  import { provenance } from '$lib/efficiency.js';
+  import { formatDateTime, formatNumber } from '$lib/format.js';
   import { formatDuration, requestStatusLabel } from '$lib/status.js';
   import { m } from '$lib/paraglide/messages.js';
   import { Dialog } from 'bits-ui';
@@ -18,6 +20,10 @@
   }
 
   let { open = $bindable(), loading, error, detail }: Props = $props();
+
+  const prov = $derived(detail ? provenance(detail) : null);
+  /** A count the gateway may not have reported: unknown stays distinct from zero. */
+  const reported = (n: number | null) => (n == null ? m.request_metric_unavailable() : formatNumber(n));
 </script>
 
 <Dialog.Root bind:open>
@@ -88,6 +94,66 @@
                 </dd>
               {/if}
             </dl>
+          {/if}
+
+          <h3 class="drawer-subtitle">{m.eff_prov_title()}</h3>
+          {#if prov}
+            <dl class="info-grid">
+              <dt>{m.eff_prov_source()}</dt><dd>{deliveryLabel(prov.delivery)}</dd>
+              {#if prov.cache}
+                <dt>{m.eff_prov_cache()}</dt><dd>{cacheOutcomeLabel(prov.cache.outcome)}</dd>
+                {#if prov.cache.bypassReason}
+                  <dt>{m.eff_prov_bypass_reason()}</dt><dd class="mono">{prov.cache.bypassReason}</dd>
+                {/if}
+              {/if}
+              {#if prov.dedup}
+                <dt>{m.eff_prov_dedup()}</dt><dd>{dedupOutcomeLabel(prov.dedup.outcome)}</dd>
+                {#if prov.dedup.waitMs != null}
+                  <dt>{m.eff_prov_wait()}</dt><dd class="mono">{formatDuration(prov.dedup.waitMs)}</dd>
+                {/if}
+              {/if}
+              {#if prov.compression}
+                {@const c = prov.compression.outcome}
+                <dt>{m.eff_prov_compression()}</dt>
+                <dd class="stacked">
+                  <span>{c.strategy} · {c.lossless ? m.eff_prov_lossless() : m.eff_prov_lossy()}</span>
+                  <span class="mono">{m.eff_prov_comp_bytes({ before: formatNumber(c.input_bytes_before), after: formatNumber(c.input_bytes_after) })}</span>
+                  <span class="mono">{m.eff_prov_comp_tokens({ before: formatNumber(c.estimated_tokens_before), after: formatNumber(c.estimated_tokens_after) })}</span>
+                  <span class="mono">{m.eff_prov_comp_messages({ before: formatNumber(c.messages_before), after: formatNumber(c.messages_after) })}</span>
+                </dd>
+              {/if}
+              {#if prov.summary}
+                {@const s = prov.summary.outcome}
+                <dt>{m.eff_prov_summary()}</dt>
+                <dd class="stacked">
+                  <span>{summaryStatusLabel(s.status)}</span>
+                  {#if prov.summary.spent}
+                    <span class="mono">{m.eff_summary_tokens({ input: reported(s.input_tokens), output: reported(s.output_tokens), cached: reported(s.cache_read_tokens) })}</span>
+                    <span class="mono">{m.eff_prov_summary_cost()}: {fmtCost(s.cost_microdollars)}</span>
+                  {/if}
+                </dd>
+                <dt>{m.eff_prov_summary_model()}</dt><dd class="mono">{s.model}</dd>
+                {#if prov.summary.spent}
+                  <dt>{m.eff_prov_summary_latency()}</dt><dd class="mono">{formatDuration(s.latency_ms)}</dd>
+                {/if}
+              {/if}
+              {#if prov.ttfbMs != null}
+                <dt>{m.eff_ttfb()}</dt><dd class="mono">{formatDuration(prov.ttfbMs)}</dd>
+              {/if}
+              {#if prov.ttftMs != null}
+                <dt>{m.eff_ttft()}</dt><dd class="mono">{formatDuration(prov.ttftMs)}</dd>
+              {/if}
+              {#if prov.sessionRef}
+                <dt>{m.eff_prov_session()}</dt><dd class="mono">{prov.sessionRef}</dd>
+              {/if}
+              {#if prov.requestedModel}
+                <dt>{m.eff_prov_requested()}</dt><dd class="mono">{prov.requestedModel}</dd>
+              {/if}
+            </dl>
+            {#if prov.replayed}<p class="hint">{m.eff_prov_replayed()}</p>{/if}
+            {#if prov.ttfbMs != null || prov.ttftMs != null}<p class="hint">{m.eff_timing_note()}</p>{/if}
+          {:else}
+            <p class="hint">{m.eff_prov_none()}</p>
           {/if}
 
           {#if d.state_transitions && d.state_transitions.length > 0}
@@ -242,5 +308,11 @@
     color: var(--danger);
     font-size: var(--text-xs);
     word-break: break-all;
+  }
+
+  .stacked {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--space-1);
   }
 </style>

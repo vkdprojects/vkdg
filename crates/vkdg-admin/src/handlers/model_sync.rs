@@ -311,6 +311,7 @@ mod tests {
             logins: Some(LoginService::new(Arc::new(registry), accounts, None)),
             gateway_store: Some(Arc::clone(&store)),
             config_tx: Some(tx),
+            efficiency: None,
         };
         rebuild_and_push(&state).unwrap();
         Fixture {

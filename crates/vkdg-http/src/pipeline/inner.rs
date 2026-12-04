@@ -8,16 +8,16 @@ use axum::response::Response;
 use bytes::Bytes;
 use http::header;
 use serde_json::json;
-use vkdg_cache::{cache_key, CacheEntry, CacheResult};
 use vkdg_core::pipeline::PipelineCtx;
 use vkdg_core::{AttemptState, ConnectionId, VkdgError};
 use vkdg_operations::Operation;
 use vkdg_routing::{EligibilityFilter, RouteId, RouteResult, RoutingHints};
 
-use super::helpers::{error_response, has_tool_calls, is_multiturn, unix_secs};
+use super::helpers::error_response;
 use super::phases::{
     post_response_accounting, prepare_operation, relay_on_rotation, resolve_combo_and_session,
 };
+use crate::efficiency::{EfficiencySnapshot, Flow, Gate};
 use crate::upstream::{UpstreamRequest, UpstreamResponse};
 use crate::PipelineState;
 
@@ -25,25 +25,33 @@ use crate::PipelineState;
 /// Round-robin index for auto-route fallback (no explicit `RouteConfig` matched).
 static AUTO_ROUTE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-// ── RAII dedup guard ──────────────────────────────────────────────────────────
-/// Calls `DedupTable::complete` on drop so in-flight tracking is always cleaned
-/// up regardless of how `run_pipeline_inner` exits (normal return, early return,
-/// or `?`-propagated error).
-struct DedupGuard {
-    dedup: Arc<crate::DedupTable>,
-    key: String,
-}
-impl Drop for DedupGuard {
-    fn drop(&mut self) {
-        self.dedup.complete(&self.key);
-    }
+// ── Attempt wrapper ───────────────────────────────────────────────────────────
+/// One attempt at serving the request: the steps below, held inside the cache and
+/// dedup claim ([`Flow`]). However the attempt ends (return, `?`, cancellation or
+/// panic) the claim is released, so followers never wait on a leader that is gone;
+/// a failure the followers would only repeat is passed on to them.
+pub(super) async fn run_pipeline_inner(
+    pipeline: &PipelineState,
+    ctx: &mut PipelineCtx,
+    operation: Operation,
+    excluded: &[ConnectionId],
+) -> Result<Response, VkdgError> {
+    // One snapshot for the whole attempt: a reload mid-request changes nothing under it.
+    let efficiency = pipeline.efficiency.snapshot();
+    let mut flow = Flow::default();
+    let mut result =
+        run_pipeline_steps(pipeline, ctx, operation, excluded, &efficiency, &mut flow).await;
+    flow.settle(ctx, &mut result);
+    result
 }
 
-pub(super) async fn run_pipeline_inner(
+async fn run_pipeline_steps(
     pipeline: &PipelineState,
     ctx: &mut PipelineCtx,
     mut operation: Operation,
     excluded: &[ConnectionId],
+    efficiency: &Arc<EfficiencySnapshot>,
+    flow: &mut Flow,
 ) -> Result<Response, VkdgError> {
     let start_time = std::time::Instant::now();
 
@@ -229,6 +237,12 @@ pub(super) async fn run_pipeline_inner(
                 hooks: Default::default(),
             }
         }
+        // Every target is busy, cooling or lacks the model. A stored answer or an
+        // identical request already in flight needs no slot, so look for one before
+        // giving up; a miss keeps the routing error.
+        Err(VkdgError::NoEligibleConnection) => {
+            return replay_when_saturated(pipeline, ctx, operation, &csr, efficiency, flow).await;
+        }
         Err(e) => return Err(e),
     };
     ctx.route_id = Some(route_result.route_id.0.clone());
@@ -313,8 +327,6 @@ pub(super) async fn run_pipeline_inner(
         }
         _ => route_result.connection_id,
     };
-    ctx.connection_id = Some(connection_id.clone());
-    ctx.transition(AttemptState::AccountReserved);
 
     // Context-relay: if the session had a pinned connection but we rotated to a
     // different one (stale pin or exclusion fallback), inject the recent
@@ -327,7 +339,30 @@ pub(super) async fn run_pipeline_inner(
         }
     }
 
-    // 3. Connection + RAII guard ───────────────────────────────────────────────
+    // 5. Prepare operation (compression + system prompt + memory injection) ────
+    let (op, compress_metrics) = prepare_operation(
+        pipeline,
+        operation,
+        &ctx.envelope,
+        csr.compression_threshold,
+        csr.effective_compressor_id.as_deref(),
+        &mut ctx.optimization,
+    )
+    .await?;
+    operation = op;
+    // 6. Response cache + request deduplication ────────────────────────────────
+    // The request is fully prepared, so the key covers exactly what would go
+    // upstream; routing, auth hooks and the key's model policy have already run, and
+    // no connection slot or credential is held yet, so a replay costs neither.
+    match flow.enter(ctx, efficiency, &operation).await {
+        Gate::Proceed => {}
+        Gate::Respond(replay) => return Ok(replay),
+        Gate::Fail(error) => return Err(error),
+    }
+
+    // 7. Account reservation: connection + RAII guard, then credential ──────────
+    ctx.connection_id = Some(connection_id.clone());
+    ctx.transition(AttemptState::AccountReserved);
     let conn_arc = pipeline
         .catalog
         .get(&connection_id)
@@ -340,10 +375,9 @@ pub(super) async fn run_pipeline_inner(
         let guard = conn.acquire().ok_or(VkdgError::NoEligibleConnection)?;
         (conn.config.clone(), guard)
     };
-    // 4. Credential ────────────────────────────────────────────────────────────
     let credential = pipeline.credentials.get_token(&config).await?;
     ctx.transition(AttemptState::CredentialReady);
-    // 4b. VideoGenerate: async job path — skip upstream send, return 202 immediately.
+    // 7b. VideoGenerate: async job path — skip upstream send, return 202 immediately.
     // The provider adapter still builds the request so we validate the operation;
     // in Phase E this will wire to a real JobManager via PipelineState.
     if matches!(operation, Operation::VideoGenerate(_)) {
@@ -362,79 +396,6 @@ pub(super) async fn run_pipeline_inner(
                     &VkdgError::Internal("response build".into()),
                 )
             }));
-    }
-    // 5. Prepare operation (compression + system prompt + memory injection) ────
-    let (op, compress_metrics) = prepare_operation(
-        pipeline,
-        operation,
-        &ctx.envelope,
-        csr.compression_threshold,
-        csr.effective_compressor_id.as_deref(),
-    )
-    .await;
-    operation = op;
-    // 6. Request deduplication ─────────────────────────────────────────────────
-    // Register this request as in-flight.  If a duplicate is already in-flight
-    // we still proceed (Phase D: register-and-proceed).  Phase E will add the
-    // wait-then-read-cache path.  The DedupGuard calls complete() on drop so
-    // the entry is always removed even on error or early return.
-    let _dedup_guard = if let (Some(dedup), Operation::Conversation(conv_req)) =
-        (&pipeline.dedup_table, &operation)
-    {
-        let key = cache_key(
-            &ctx.envelope.model_requested,
-            &ctx.envelope.api_type,
-            conv_req,
-        );
-        let (is_first, _notify) = dedup.register(&key);
-        tracing::debug!(key = %key, is_first, "dedup registration");
-        Some(DedupGuard {
-            dedup: Arc::clone(dedup),
-            key,
-        })
-    } else {
-        None
-    };
-
-    // 7. Cache lookup ──────────────────────────────────────────────────────────
-    // Bypass rules enforced here in core; the cache plugin never needs to check them.
-    let conv_req = if let Operation::Conversation(r) = &operation {
-        Some(r)
-    } else {
-        None
-    };
-    // A streaming request never reads or writes the cache: the stored body is JSON,
-    // and a hit would hand a client that asked for SSE a plain body.
-    let bypass_cache = ctx.envelope.cache_bypass
-        || conv_req.map_or(true, |r| r.stream || is_multiturn(r) || has_tool_calls(r));
-    let cache_key_val: Option<String> = if bypass_cache {
-        None
-    } else {
-        conv_req.map(|r| cache_key(&ctx.envelope.model_requested, &ctx.envelope.api_type, r))
-    };
-    if let (Some(key), Some(cache)) = (&cache_key_val, &pipeline.cache) {
-        match cache.lookup(key).await {
-            Ok(CacheResult::Hit(entry)) => {
-                ctx.transition(AttemptState::Completed);
-                let body = entry.response_json.into_bytes();
-                return Ok(axum::response::Response::builder()
-                    .status(http::StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .header("x-vkdg-cache", "hit")
-                    .body(axum::body::Body::from(body))
-                    .unwrap_or_else(|_| {
-                        error_response(
-                            &ctx.envelope.api_type,
-                            &VkdgError::Internal("cache response build".into()),
-                        )
-                    }));
-            }
-            Ok(CacheResult::Miss) => {}
-            Err(e) => {
-                // Cache errors are non-fatal: log and continue to upstream.
-                tracing::warn!(error = %e, "cache lookup failed, bypassing");
-            }
-        }
     }
 
     // 8. Build upstream request via provider adapter ───────────────────────────
@@ -539,22 +500,10 @@ pub(super) async fn run_pipeline_inner(
     let mut complete_body: Option<Bytes> = None;
     let resp = match upstream_resp {
         UpstreamResponse::Complete { status, body } => {
-            // 11. Cache store (fire-and-forget, non-streaming only) ────────────
-            if let (Some(key), Some(cache)) = (&cache_key_val, &pipeline.cache) {
-                let entry = CacheEntry {
-                    response_json: String::from_utf8_lossy(&body).into_owned(),
-                    model: ctx.envelope.model_requested.clone(),
-                    cached_at_secs: unix_secs(),
-                    ttl_secs: Some(300), // default 5 min; Phase E: from combo CachePolicy
-                    cache_type: "exact".into(),
-                    hit_score: None,
-                };
-                let cache = Arc::clone(cache);
-                let key = key.clone();
-                tokio::spawn(async move {
-                    let _ = cache.store(&key, entry).await;
-                });
-            }
+            // 11. Share the response with followers and keep it for replay. Done
+            // before the response is returned, so the entry is readable by the time
+            // the dedup flight is released.
+            flow.complete(ctx, status, &body).await;
             // Capture body for post-response accounting (Bytes clone is O(1)).
             complete_body = Some(body.clone());
             let status_code =
@@ -629,6 +578,42 @@ pub(super) async fn run_pipeline_inner(
     Ok(resp)
 }
 
+/// Routing found no connection that can take the request. Prepare it exactly as the
+/// normal path would and ask the cache and dedup gate: a stored answer or an
+/// identical request in flight needs no connection. A miss, or a gate that would make
+/// this request the one to call upstream, returns the routing error unchanged, so
+/// nothing is sent and no flight is left open (the leader handle drops here).
+async fn replay_when_saturated(
+    pipeline: &PipelineState,
+    ctx: &mut PipelineCtx,
+    mut operation: Operation,
+    csr: &super::phases::ComboSessionResolution,
+    efficiency: &Arc<EfficiencySnapshot>,
+    flow: &mut Flow,
+) -> Result<Response, VkdgError> {
+    if let (Some(id), Some(model)) = (&csr.combo_id, &csr.combo_model) {
+        if *id == ctx.envelope.model_requested {
+            if let Operation::Conversation(conv) = &mut operation {
+                conv.model.clone_from(model);
+            }
+        }
+    }
+    let (operation, _) = prepare_operation(
+        pipeline,
+        operation,
+        &ctx.envelope,
+        csr.compression_threshold,
+        csr.effective_compressor_id.as_deref(),
+        &mut ctx.optimization,
+    )
+    .await?;
+    match flow.enter(ctx, efficiency, &operation).await {
+        Gate::Respond(replay) => Ok(replay),
+        Gate::Fail(error) => Err(error),
+        Gate::Proceed => Err(VkdgError::NoEligibleConnection),
+    }
+}
+
 // ── Cooldown ──────────────────────────────────────────────────────────────────
 
 /// Puts `connection_id` into cooldown for an upstream `code` (and the wait the
@@ -638,7 +623,7 @@ pub(super) async fn run_pipeline_inner(
 /// Waits for the connection's lock instead of skipping when a request is
 /// reserving a slot: a missed write would leave a limited connection eligible and
 /// its `retry-after` ignored.
-async fn cool_connection(
+pub(super) async fn cool_connection(
     pipeline: &PipelineState,
     connection_id: Option<&ConnectionId>,
     code: u16,
@@ -707,8 +692,9 @@ async fn run_fusion_dispatch(
         &ctx.envelope,
         compression_threshold,
         effective_compressor_id,
+        &mut ctx.optimization,
     )
-    .await;
+    .await?;
     operation = op;
 
     // Race all targets; return first Ok, or NoEligibleConnection if all fail.
@@ -834,8 +820,9 @@ async fn run_prompt_chain(
         &ctx.envelope,
         compression_threshold,
         effective_compressor_id,
+        &mut ctx.optimization,
     )
-    .await;
+    .await?;
     operation = op;
 
     let mut previous_response: Option<String> = None;
@@ -1019,6 +1006,7 @@ mod tests {
             mode_pack_override: None,
             compression_override: None,
             cache_bypass: false,
+            content_storage_bypass: false,
             include_think_tags: false,
             client_ip: None,
         };
@@ -1116,37 +1104,6 @@ mod tests {
         );
     }
 
-    // Plausible wrong impl: compressor runs but operation is not updated (mutation lost).
-    // This test defeats it by verifying the pipeline reaches routing (which fails 502)
-    // without panicking — i.e. compression threshold guard short-circuits when estimated
-    // tokens < threshold, so the pipeline proceeds normally.
-    #[tokio::test]
-    async fn pipeline_with_compressor_threshold_not_met_skips_compression() {
-        use vkdg_policy_compress::CavemanCompressor;
-        let mut r = ProviderRegistry::empty();
-        r.register(Arc::new(StubAdapter));
-        let mut state = PipelineState::minimal(
-            Arc::new(AdmissionGuard::new(100)),
-            Arc::new(VkdgRouter::new(vec![])),
-            Arc::new(ConnectionCatalog::new(vec![])),
-            Arc::new(CredentialManager::new()),
-            Arc::new(HttpClient::new()),
-            Arc::new(DecisionRecordExporter::new()),
-            Arc::new(r),
-        );
-        state.compressor = Some(Arc::new(CavemanCompressor));
-        let pipeline = Arc::new(state);
-        let ctx = make_ctx("claude-3-5-sonnet-20241022");
-        // Tiny request → estimated tokens << 2000 threshold → compression skipped.
-        // Pipeline proceeds to routing (no routes → 502), not panic.
-        let resp = run_conversation_pipeline(pipeline, ctx, make_conv_op()).await;
-        assert_eq!(
-            resp.status(),
-            http::StatusCode::BAD_GATEWAY,
-            "with compressor but threshold not met, pipeline must reach routing and return 502",
-        );
-    }
-
     // Plausible wrong impl: combo compression threshold ignored, always uses 2000.
     // This test defeats it: a combo with auto_trigger_tokens=100 is wired via combo_resolver;
     // the pipeline must execute step 1.5b without panic and reach routing (502).
@@ -1154,7 +1111,6 @@ mod tests {
     #[tokio::test]
     async fn compression_threshold_from_combo_overrides_default() {
         use vkdg_combos::{Combo, ComboResolver, CompressionPolicy};
-        use vkdg_policy_compress::CavemanCompressor;
         use vkdg_routing::StrategyKind;
 
         // Structural check: policy fields are what we set.
@@ -1193,7 +1149,6 @@ mod tests {
             Arc::new(r),
         );
         state.combo_resolver = Some(Arc::new(ComboResolver::new(vec![combo])));
-        state.compressor = Some(Arc::new(CavemanCompressor));
         let pipeline = Arc::new(state);
         // Request for the combo name — resolver matches; step 1.5b reads threshold=100.
         // Empty request → estimated tokens = 0 < 100 → compression skipped.

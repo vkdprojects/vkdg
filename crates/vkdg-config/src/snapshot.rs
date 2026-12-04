@@ -31,6 +31,7 @@ impl ConfigSnapshot {
     /// Converts the YAML schema types into the runtime connection/route types
     /// and validates all cross-references.
     pub fn build(version: u64, cfg: GatewayConfig) -> Result<Self, ConfigError> {
+        cfg.efficiency.validate().map_err(ConfigError::Validation)?;
         let connections = build_connections(&cfg)?;
         let routes = build_routes(&cfg, &connections)?;
 
@@ -73,6 +74,7 @@ impl ConfigSnapshot {
             limits: None,
             observe: None,
             global_system_prompt: None,
+            efficiency: Default::default(),
         };
         Self {
             version: 0,

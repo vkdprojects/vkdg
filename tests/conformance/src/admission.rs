@@ -63,10 +63,8 @@ fn app_with_admission_limit(limit: usize) -> axum::Router {
             r.register(std::sync::Arc::new(AnthropicAdapter));
             std::sync::Arc::new(r)
         },
-        cache: None,
+        efficiency: Arc::default(),
         combo_resolver: None,
-        compressor: None,
-        dedup_table: None,
         session_registry: None,
         quota_tracker: None,
         global_system_prompt: None,
@@ -211,6 +209,7 @@ async fn blocked_ip_rejected_before_admission_consumes_capacity() {
         mode_pack_override: None,
         compression_override: None,
         cache_bypass: false,
+        content_storage_bypass: false,
         include_think_tags: false,
         client_ip: Some("1.2.3.4".parse().unwrap()), // NOT in allowlist
     };

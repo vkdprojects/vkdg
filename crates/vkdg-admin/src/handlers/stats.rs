@@ -39,7 +39,7 @@ pub struct StatsResponse {
 }
 
 /// Ceiling-based percentile over a sorted slice.
-fn percentile(sorted: &[i64], p: f64) -> Option<i64> {
+pub(crate) fn percentile(sorted: &[i64], p: f64) -> Option<i64> {
     if sorted.is_empty() {
         return None;
     }
@@ -242,6 +242,7 @@ mod tests {
             logins: None,
             gateway_store: None,
             config_tx: None,
+            efficiency: None,
         }
     }
 
@@ -283,6 +284,11 @@ mod tests {
             cache_read_tokens: None,
             cache_write_tokens: None,
             context_usage_pct: None,
+            optimization: None,
+            session_ref: None,
+            model_requested: None,
+            ttfb_ms: None,
+            ttft_ms: None,
         }
     }
 

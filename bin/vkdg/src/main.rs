@@ -2,8 +2,10 @@
 
 mod connection_test;
 mod e2e_fake_oauth;
+mod efficiency_control;
 
 use connection_test::test_connection_smoke;
+use efficiency_control::EfficiencyController;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -12,6 +14,7 @@ use axum::Router;
 use clap::{Parser, Subcommand};
 use vkdg_config::{load_and_validate, ConfigSnapshot, GatewayStore};
 use vkdg_connections::{Account, AccountStore, ConnectionCatalog, CredentialManager};
+use vkdg_http::efficiency::EfficiencyRuntime;
 use vkdg_http::upstream::HttpClient;
 use vkdg_http::{AdmissionGuard, AppState, PipelineState, ServerConfig};
 use vkdg_observe::{init_tracing, DecisionRecordExporter, ObserveConfig};
@@ -498,6 +501,7 @@ async fn serve(
             limits: None,
             observe: None,
             global_system_prompt: None,
+            efficiency: Default::default(),
         });
         gateway.connections = conn_defs;
         gateway.routes = route_defs;
@@ -513,11 +517,12 @@ async fn serve(
 
     let (config_tx, config_rx) = vkdg_config::config_channel(seeded_snap.clone());
     let config_tx = Some(config_tx);
-    // Hot-reload: keep watching the file for external edits even after seeding.
-    // The store's connections and routes win over the file's.
-    if let (Some(path), Some(tx)) = (&config_path, &config_tx) {
-        spawn_file_reload(path.clone(), Arc::clone(&gateway_store), tx.clone());
-    }
+    // The policy that runs is the console's saved override when there is one, else the file's.
+    // The snapshot keeps the file's section as the defaults, never the override.
+    let efficiency = Arc::new(EfficiencyController::open(
+        Arc::clone(&gateway_store),
+        &seeded_snap.gateway.efficiency,
+    )?);
 
     // Always snapshot-based, even with nothing configured: the config applier
     // then puts connections made in the console into the running data plane.
@@ -530,10 +535,26 @@ async fn serve(
         max_concurrent,
         Arc::clone(&credentials),
         Arc::clone(&registry),
+        efficiency.runtime(),
     );
     pipeline.hooks = Arc::clone(&hooks);
+    efficiency.bind_routing(Arc::clone(&pipeline.router), Arc::clone(&pipeline.catalog));
     spawn_session_purge(&pipeline);
-    spawn_config_applier(config_rx.clone(), &pipeline);
+    spawn_config_applier(
+        config_rx.clone(),
+        LiveConfig::of(&pipeline, Arc::clone(&efficiency)),
+    );
+    // Hot-reload: keep watching the file for external edits even after seeding.
+    // The store's connections and routes win over the file's. Started after the
+    // applier so no edit is published before something is listening for it.
+    if let (Some(path), Some(tx)) = (&config_path, &config_tx) {
+        spawn_file_reload(
+            path.clone(),
+            Arc::clone(&gateway_store),
+            tx.clone(),
+            Arc::clone(&efficiency),
+        );
+    }
     let mut pipeline = Some(pipeline);
     // Share request_log Arc and hooks between pipeline and admin API.
     if let Some(p) = &mut pipeline {
@@ -548,14 +569,15 @@ async fn serve(
     let combos = match &mut pipeline {
         Some(p) => {
             let path = AccountStore::default_path().with_file_name("combos.json");
-            let resolver = Arc::new(vkdg_combos::ComboResolver::new(vec![]));
             let svc = vkdg_combos::ComboService::open(
                 vkdg_combos::ComboStore::new(path),
-                Arc::clone(&resolver),
+                Arc::new(vkdg_combos::ComboResolver::new(vec![])),
                 Some(Arc::clone(&p.router)),
             )
             .map_err(|e| anyhow::anyhow!("cannot load combos: {e}"))?;
-            p.combo_resolver = Some(resolver);
+            // The pipeline reads the resolver the console edits through, so a combo's cache
+            // and compression policy applies from the moment it is saved.
+            p.combo_resolver = Some(Arc::clone(svc.resolver()));
             Some(Arc::new(svc))
         }
         None => None,
@@ -666,6 +688,7 @@ async fn serve(
         connection_tester,
         gateway_store: Some(Arc::clone(&gateway_store)),
         config_tx,
+        efficiency: Some(efficiency.admin_control()),
     };
     // Console SPA served as fallback on the admin port (9090).
     // Data port (8080) = pure AI API. Admin port (9090) = admin API + embedded console.
@@ -798,6 +821,7 @@ fn build_pipeline_from_snapshot(
     max_concurrent: usize,
     credentials: Arc<CredentialManager>,
     provider_registry: Arc<ProviderRegistry>,
+    efficiency: Arc<EfficiencyRuntime>,
 ) -> PipelineState {
     let admission = Arc::new(AdmissionGuard::new(
         snap.limits
@@ -814,10 +838,8 @@ fn build_pipeline_from_snapshot(
         http_client: Arc::new(HttpClient::new()),
         exporter: Arc::new(DecisionRecordExporter::new()),
         provider_registry,
-        cache: None,
+        efficiency,
         combo_resolver: None,
-        compressor: None,
-        dedup_table: None,
         // Conversation affinity: turns of one conversation stay on one connection.
         session_registry: Some(vkdg_connections::SessionRegistry::new(SESSION_PIN_TTL_SECS)),
         quota_tracker: None,
@@ -867,6 +889,7 @@ fn env_snapshot(max_concurrent: usize) -> Result<ConfigSnapshot> {
         limits: None,
         observe: None,
         global_system_prompt: None,
+        efficiency: Default::default(),
     };
     ConfigSnapshot::build(1, gateway).map_err(|e| anyhow::anyhow!("ANTHROPIC_API_KEY config: {e}"))
 }
@@ -940,8 +963,16 @@ fn merge_file(
 }
 
 /// Watch the config file; every valid edit is merged with the store (see
-/// [`merge_file`]) and applied to the running gateway.
-fn spawn_file_reload(path: String, store: Arc<GatewayStore>, tx: vkdg_config::ConfigTx) {
+/// [`merge_file`]) and applied to the running gateway. An edit whose efficiency
+/// policy cannot be activated is refused here, before the store or the snapshot
+/// channel see it: once published it would be the base every console change is
+/// built on, and each of those would be refused too.
+fn spawn_file_reload(
+    path: String,
+    store: Arc<GatewayStore>,
+    tx: vkdg_config::ConfigTx,
+    efficiency: Arc<EfficiencyController>,
+) {
     let mut owned = load_and_validate(&path, 1)
         .map(|s| FileOwned::of(&s))
         .unwrap_or_default();
@@ -950,6 +981,10 @@ fn spawn_file_reload(path: String, store: Arc<GatewayStore>, tx: vkdg_config::Co
     tokio::spawn(async move {
         while file_rx.changed().await.is_ok() {
             let file = Arc::clone(&file_rx.borrow_and_update());
+            if let Err(e) = efficiency.preflight_file(&file.gateway.efficiency).await {
+                tracing::warn!(error = %e, "config reload rejected — keeping current snapshot");
+                continue;
+            }
             let version = tx.borrow().version + 1;
             match merge_file(&file, &owned, &store, version) {
                 Ok(snap) => {
@@ -1187,37 +1222,65 @@ fn cmd_accounts(sub: AccountsSub) -> Result<()> {
 
 // ── Config hot reload ─────────────────────────────────────────────────────────
 
-/// Apply every validated config snapshot to the live pipeline.
-///
-/// Only config-derived parts are swapped: the route table, connection configs,
-/// and IP rules. Live state (in-flight counters, health, credentials, key store,
-/// trackers) is kept, so a reload never resets capacity accounting. The
-/// watcher already rejects invalid files, so this only ever sees valid ones.
-fn spawn_config_applier(mut rx: vkdg_config::ConfigRx, pipeline: &PipelineState) {
-    let hooks = Arc::clone(&pipeline.hooks);
-    let providers = Arc::clone(&pipeline.provider_registry);
-    let router = Arc::clone(&pipeline.router);
-    let catalog = Arc::clone(&pipeline.catalog);
-    let ip_policy = pipeline.ip_policy.clone();
+/// The live parts a config reload swaps. Everything else (in-flight counters,
+/// health, credentials, key store, trackers) is kept, so a reload never resets
+/// capacity accounting.
+struct LiveConfig {
+    hooks: Arc<vkdg_http::hooks::HookRegistry>,
+    providers: Arc<ProviderRegistry>,
+    router: Arc<VkdgRouter>,
+    catalog: Arc<ConnectionCatalog>,
+    ip_policy: Option<Arc<vkdg_core::net::IpPolicy>>,
+    efficiency: Arc<EfficiencyController>,
+}
+
+impl LiveConfig {
+    fn of(pipeline: &PipelineState, efficiency: Arc<EfficiencyController>) -> Self {
+        Self {
+            hooks: Arc::clone(&pipeline.hooks),
+            providers: Arc::clone(&pipeline.provider_registry),
+            router: Arc::clone(&pipeline.router),
+            catalog: Arc::clone(&pipeline.catalog),
+            ip_policy: pipeline.ip_policy.clone(),
+            efficiency,
+        }
+    }
+
+    /// Apply one validated snapshot, whole or not at all (invariant 7). Whatever
+    /// can be refused is checked or built first: a route naming a missing hook,
+    /// a connection naming a missing provider, an efficiency policy whose
+    /// resources cannot be built. Only then do the catalog, the routes, the IP
+    /// rules and the policy move.
+    async fn apply(&self, snap: &ConfigSnapshot) -> Result<(), String> {
+        unknown_hooks(snap, &self.hooks).and_then(|()| unknown_providers(snap, &self.providers))?;
+        // Holds the efficiency control lock until `commit`, so a console save
+        // cannot land between building the policy and installing it.
+        let efficiency = self.efficiency.begin_reload(snap).await?;
+        self.catalog.apply(snap.connections.as_ref().clone()).await;
+        self.router.replace_routes(snap.routes.as_ref().clone());
+        if let Some(policy) = &self.ip_policy {
+            policy.replace(snap.ip_rules.as_ref().clone());
+        }
+        efficiency.commit();
+        Ok(())
+    }
+}
+
+/// Apply every validated config snapshot to the live pipeline (see
+/// [`LiveConfig::apply`]). The watcher already rejects invalid files, so this
+/// only ever sees valid ones.
+fn spawn_config_applier(mut rx: vkdg_config::ConfigRx, live: LiveConfig) {
     // The first value is the startup snapshot, already applied.
     rx.mark_unchanged();
     tokio::spawn(async move {
         while rx.changed().await.is_ok() {
             let snap = Arc::clone(&rx.borrow_and_update());
-            // Invariant 7: a reload applies whole or not at all. A route naming
-            // a missing hook rejects the entire snapshot before anything moves.
-            let checked =
-                unknown_hooks(&snap, &hooks).and_then(|()| unknown_providers(&snap, &providers));
-            if let Err(e) = checked {
-                tracing::warn!(version = snap.version, error = %e, "config reload rejected — keeping current snapshot");
-                continue;
+            match live.apply(&snap).await {
+                Ok(()) => tracing::info!(version = snap.version, "config applied to data plane"),
+                Err(e) => {
+                    tracing::warn!(version = snap.version, error = %e, "config reload rejected — keeping current snapshot");
+                }
             }
-            catalog.apply(snap.connections.as_ref().clone()).await;
-            router.replace_routes(snap.routes.as_ref().clone());
-            if let Some(policy) = &ip_policy {
-                policy.replace(snap.ip_rules.as_ref().clone());
-            }
-            tracing::info!(version = snap.version, "config applied to data plane");
         }
     });
 }
@@ -2536,6 +2599,80 @@ mod tests {
         assert!(
             hooks.authorize(&ids, req()).await.is_err(),
             "removed: deny again"
+        );
+    }
+
+    /// `snap` with `efficiency` as its config-file section.
+    fn with_policy(
+        snap: &ConfigSnapshot,
+        efficiency: vkdg_core::efficiency::EfficiencyConfig,
+    ) -> ConfigSnapshot {
+        let mut gateway = (*snap.gateway).clone();
+        gateway.efficiency = efficiency;
+        ConfigSnapshot::build(snap.version + 1, gateway).unwrap()
+    }
+
+    // Refutes swapping connections before the policy is built: a reload whose cache
+    // cannot be opened must leave the catalog and the live policy exactly as they were,
+    // and a later valid reload must still apply in full.
+    #[tokio::test]
+    async fn reload_whose_efficiency_policy_cannot_activate_swaps_nothing() {
+        use vkdg_core::efficiency::{DedupConfig, EfficiencyConfig, ResponseCacheConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let unopenable = EfficiencyConfig {
+            response_cache: ResponseCacheConfig {
+                enabled: true,
+                path: Some(blocker.join("cache.db").to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let base = file_with(&[], 5);
+        let efficiency = Arc::new(
+            EfficiencyController::open(
+                Arc::new(GatewayStore::in_memory().unwrap()),
+                &base.gateway.efficiency,
+            )
+            .unwrap(),
+        );
+        let before = efficiency.settings();
+        let live = LiveConfig {
+            hooks: Arc::default(),
+            providers: build_provider_registry(),
+            router: Arc::new(VkdgRouter::new(vec![])),
+            catalog: Arc::new(ConnectionCatalog::new(vec![])),
+            ip_policy: None,
+            efficiency: Arc::clone(&efficiency),
+        };
+
+        let refused = live
+            .apply(&with_policy(&file_with(&["file-c"], 7), unopenable))
+            .await;
+        assert!(refused.is_err());
+        assert!(
+            live.catalog.connection_ids().is_empty(),
+            "connections moved before the policy was built"
+        );
+        assert_eq!(efficiency.settings(), before);
+
+        let dedup = EfficiencyConfig {
+            dedup: DedupConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        live.apply(&with_policy(&file_with(&["file-c"], 7), dedup.clone()))
+            .await
+            .unwrap();
+        assert_eq!(live.catalog.connection_ids().len(), 1);
+        let after = efficiency.settings();
+        assert_eq!(
+            (after.revision, &after.config),
+            (before.revision + 1, &dedup)
         );
     }
 }

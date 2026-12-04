@@ -10,6 +10,7 @@ connections: [...]        # required; at least one
 routes: [...]             # required; at least one
 limits:                   # optional
 observe:                  # optional
+efficiency:               # optional; every policy off by default
 ```
 
 | Field | Type | Required | Description |
@@ -19,6 +20,7 @@ observe:                  # optional
 | `routes` | list | yes | Model-to-connection routing rules |
 | `limits` | object | no | Global request limits; defaults applied if absent |
 | `observe` | object | no | Telemetry settings; defaults applied if absent |
+| `efficiency` | object | no | Opt-in cache, dedup, compression and compaction; see [efficiency](#efficiency) |
 
 ---
 
@@ -244,6 +246,33 @@ observe:
 | `log_format` | string | `"pretty"` | `"pretty"` (human-readable) or `"json"` (structured) |
 
 ---
+
+## efficiency
+
+Every policy is off by default and needs an explicit opt-in. A request with `X-VKDG-No-Store: 1`, or made with an API key set to not log, is never stored, shared, remembered or summarized by any of them. `X-VKDG-Cache: none` skips only the response cache and dedup for that request.
+
+```yaml
+efficiency:
+  response_cache: { enabled: true, ttl_secs: 300 }
+  dedup:          { enabled: true }
+  compression:    { enabled: true }
+  compaction:     { enabled: false }
+```
+
+| Block | What it does | What it never does |
+|---|---|---|
+| `response_cache` | Replays a stored answer for a byte-identical request. The key covers tenant, API key, resolved model, dialect and every request field except `cache_control`. Stores finished 2xx text answers only. | No semantic or "similar request" matching. No streaming, tools, images, thinking or multi-turn requests. Never shared across API keys or tenants. |
+| `dedup` | Identical requests that arrive while one is in flight wait for it instead of calling upstream again. A leader that disconnects or fails with a retryable error hands the work to a follower. | A definitive upstream 4xx reaches the followers as that error, never as a success. Followers hold no connection slot. |
+| `compression` | Shortens new tool results (logs, long text) that are 500 characters or more. Skips errors, JSON, code, diffs and images. Each cut states how many bytes it removed. Earlier results are replayed byte for byte so the provider's prompt cache keeps matching. | Never touches the system prompt, `cache_control` blocks or the newest user message. |
+| `compaction` | Lossy. Once the request passes `trigger_tokens`, drops (`truncate`) or summarizes (`summarize`) the oldest turns down to `target_tokens`. Tool calls and their results are removed together. | Never splits a tool call from its result. A failed summary leaves the request unchanged. |
+
+Summaries (`strategy: summarize`) call a real model through the normal routing and credentials, so they cost tokens. The summary is sent as untrusted user content, its spend is recorded separately, and it is skipped for no-store requests. `summary.model` must be an explicit model id that one of your connections serves.
+
+Clients can pick a profile per request with `X-VKDG-Compression`: `none`, `auto`, `rtk`, `truncate` or `summarize`. `truncate` and `summarize` work only when an admin enabled `compaction` with that strategy; an unknown profile is rejected with 400 instead of being ignored.
+
+Replies carry `x-vkdg-cache: hit|miss|none` and `x-vkdg-dedup` when a policy acted. The console Efficiency page shows what is in effect, the measured provider cache reads, local token estimates (labelled as estimates), summary spend and latency by delivery source.
+
+Limits worth knowing: the cache lives in memory unless `response_cache.path` names a SQLite file (created private, 0600); changing a limit keeps stored entries; `POST /admin/v1/efficiency/cache/invalidate` clears one tenant. Routing runs before the cache lookup, so a replay is served even when every connection is busy or cooling, but not when no route matches the model.
 
 ## Complete example: Anthropic + OpenAI fallback
 

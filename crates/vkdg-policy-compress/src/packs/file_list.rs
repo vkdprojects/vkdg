@@ -1,15 +1,15 @@
 //! File list filter pack.
 //!
-//! Handles outputs that are purely file/directory paths (one per line).
-//! Keeps the first 30 entries and appends a count of elided entries.
-//! Estimated reduction: 50-80% on deep directory listings.
+//! Handles outputs that are purely file/directory paths (one per line). Keeps the first 30
+//! entries and annotates how many bytes of the rest were removed.
 
 use crate::class::ContentClass;
+use crate::mark::head_tail;
 use crate::FilterPack;
 
-/// Compresses file/directory listing output.
-///
-/// Shows at most 30 paths; appends `"... [N more entries]..."` for the rest.
+const KEEP: usize = 30;
+
+/// Shortens file/directory listing output to its first 30 paths.
 pub struct FileListPack;
 
 impl FilterPack for FileListPack {
@@ -22,7 +22,7 @@ impl FilterPack for FileListPack {
     }
 
     fn description(&self) -> &'static str {
-        "Compresses file listings; keeps first 30 paths and summarises the rest"
+        "Shortens file listings; keeps the first 30 paths"
     }
 
     fn estimated_reduction_pct(&self) -> u8 {
@@ -30,14 +30,6 @@ impl FilterPack for FileListPack {
     }
 
     fn apply(&self, text: &str) -> String {
-        let lines: Vec<&str> = text.lines().collect();
-        if lines.len() > 30 {
-            let total = lines.len();
-            let mut out: Vec<String> = lines[..30].iter().map(|s| (*s).to_string()).collect();
-            out.push(format!("... [{} more entries]...", total - 30));
-            out.join("\n")
-        } else {
-            lines.join("\n")
-        }
+        head_tail(text, KEEP, 0, 0)
     }
 }

@@ -92,6 +92,7 @@ fn make_ctx(model: &str) -> (PipelineCtx, Operation) {
         mode_pack_override: None,
         compression_override: None,
         cache_bypass: false,
+        content_storage_bypass: false,
         include_think_tags: false,
         client_ip: None,
     };
@@ -126,6 +127,7 @@ fn make_ctx_streaming(model: &str, api_type: ApiType) -> (PipelineCtx, Operation
         mode_pack_override: None,
         compression_override: None,
         cache_bypass: false,
+        content_storage_bypass: false,
         include_think_tags: false,
         client_ip: None,
     };
@@ -717,6 +719,7 @@ async fn session_stickiness_stale_pin_falls_through_to_routing() {
         mode_pack_override: None,
         compression_override: None,
         cache_bypass: false,
+        content_storage_bypass: false,
         include_think_tags: false,
         client_ip: None,
     };

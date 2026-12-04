@@ -53,6 +53,9 @@ struct MeterState {
     stop_reason: Option<String>,
     context_usage_pct: Option<f64>,
     end: crate::sse::StreamEnd,
+    /// A streamed frame carried model output (see `is_content_delta`). Only
+    /// streamed bodies ever set it.
+    saw_content: bool,
 }
 
 const MAX_JSON_BODY: usize = 8 * 1024 * 1024;
@@ -78,6 +81,7 @@ impl UsageMeter {
                 state.end.observe(frame.event, &frame.data, value.as_ref());
                 if let Some(value) = value.as_ref() {
                     state.observe(value);
+                    state.saw_content |= is_content_delta(value);
                 }
             }
             Err(_) => state.end = crate::sse::StreamEnd::Failed,
@@ -108,6 +112,13 @@ impl UsageMeter {
 
     pub fn context_usage_pct(&self) -> Option<f64> {
         self.state.context_usage_pct
+    }
+
+    /// Whether a streamed frame has carried model output yet: the moment the
+    /// first content reached the client, as opposed to the first byte. A body
+    /// that is not streamed never sets it.
+    pub fn saw_content(&self) -> bool {
+        self.state.saw_content
     }
 
     pub(crate) fn stream_end(&self) -> crate::sse::StreamEnd {
@@ -182,6 +193,40 @@ impl MeterState {
         if value.get("type").and_then(Value::as_str) == Some("vkdg_context_usage") {
             self.context_usage_pct = value.get("pct").and_then(Value::as_f64);
         }
+    }
+}
+
+/// Whether a streamed frame carries model output: a text, reasoning or
+/// tool-call fragment, in the Anthropic, `OpenAI` chat or `OpenAI` responses
+/// dialect. Frames that announce, close or account for the message
+/// (`message_start`, an empty role delta, usage, `[DONE]`) do not, which is why
+/// the first-content time is not the first-byte time.
+fn is_content_delta(value: &Value) -> bool {
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    match value.get("type").and_then(Value::as_str) {
+        Some("content_block_delta") => value.get("delta").is_some_and(|d| {
+            text(d.get("text")) || text(d.get("thinking")) || text(d.get("partial_json"))
+        }),
+        Some(
+            "response.output_text.delta"
+            | "response.refusal.delta"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.function_call_arguments.delta",
+        ) => text(value.get("delta")),
+        _ => value
+            .get("choices")
+            .and_then(Value::as_array)
+            .is_some_and(|choices| {
+                choices.iter().filter_map(|c| c.get("delta")).any(|d| {
+                    text(d.get("content"))
+                        || text(d.get("reasoning_content"))
+                        || text(d.get("reasoning"))
+                        || d.get("tool_calls")
+                            .and_then(Value::as_array)
+                            .is_some_and(|calls| !calls.is_empty())
+                })
+            }),
     }
 }
 
@@ -330,5 +375,132 @@ mod openai_cache_tests {
                 cache_write: 0,
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod first_content_tests {
+    use super::*;
+
+    // Refutes: counting the message announcement, an empty role or text delta,
+    // a signature, a usage frame or a finish chunk as the first token, and
+    // missing reasoning, tool-call or OpenAI Responses output.
+    #[test]
+    fn only_model_output_frames_count_as_content() {
+        let cases: &[(&str, &str, bool)] = &[
+            (
+                "anthropic message_start",
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":3}}}"#,
+                false,
+            ),
+            (
+                "anthropic empty text delta",
+                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":""}}"#,
+                false,
+            ),
+            (
+                "anthropic text delta",
+                r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}"#,
+                true,
+            ),
+            (
+                "anthropic thinking delta",
+                r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hm"}}"#,
+                true,
+            ),
+            (
+                "anthropic tool json delta",
+                r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"a\""}}"#,
+                true,
+            ),
+            (
+                "anthropic empty tool json delta",
+                r#"{"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":""}}"#,
+                false,
+            ),
+            (
+                "anthropic thinking signature",
+                r#"{"type":"content_block_delta","delta":{"type":"signature_delta","signature":"abc"}}"#,
+                false,
+            ),
+            (
+                "anthropic message_delta usage",
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}"#,
+                false,
+            ),
+            (
+                "openai role chunk",
+                r#"{"choices":[{"delta":{"role":"assistant","content":""}}]}"#,
+                false,
+            ),
+            (
+                "openai text",
+                r#"{"choices":[{"delta":{"content":"Hi"}}]}"#,
+                true,
+            ),
+            (
+                "openai reasoning",
+                r#"{"choices":[{"delta":{"reasoning_content":"hm"}}]}"#,
+                true,
+            ),
+            (
+                "openai tool call",
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"f"}}]}}]}"#,
+                true,
+            ),
+            (
+                "openai empty tool calls",
+                r#"{"choices":[{"delta":{"tool_calls":[]}}]}"#,
+                false,
+            ),
+            (
+                "openai finish",
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                false,
+            ),
+            (
+                "openai usage only",
+                r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3}}"#,
+                false,
+            ),
+            (
+                "responses created",
+                r#"{"type":"response.created","response":{"id":"r"}}"#,
+                false,
+            ),
+            (
+                "responses text delta",
+                r#"{"type":"response.output_text.delta","delta":"Hi"}"#,
+                true,
+            ),
+            (
+                "responses empty delta",
+                r#"{"type":"response.output_text.delta","delta":""}"#,
+                false,
+            ),
+        ];
+        for (label, frame, expected) in cases {
+            let mut m = UsageMeter::default();
+            m.feed(format!("data: {frame}\n\n").as_bytes());
+            assert_eq!(m.saw_content(), *expected, "{label}");
+        }
+    }
+
+    // Refutes: a frame counted before its last byte arrived, and a body that
+    // was never streamed reporting a first token.
+    #[test]
+    fn a_frame_counts_once_complete_and_a_json_body_never_counts() {
+        let mut m = UsageMeter::default();
+        m.feed(b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"te");
+        assert!(!m.saw_content(), "half a frame");
+        m.feed(b"xt\":\"Hi\"}}\n\n");
+        assert!(m.saw_content());
+
+        let mut json = UsageMeter::default();
+        json.feed(
+            br#"{"content":[{"type":"text","text":"Hi"}],"choices":[{"delta":{"content":"Hi"}}]}"#,
+        );
+        json.finish();
+        assert!(!json.saw_content());
     }
 }

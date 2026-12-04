@@ -24,11 +24,18 @@ use axum::{
 use futures::Stream;
 use http::{HeaderMap, StatusCode};
 use serde_json::json;
+use vkdg_admin::handlers::requests::ResponseTiming;
 use vkdg_core::VkdgError;
 use vkdg_governance::{KeyScope, VirtualKeyId, VirtualKeyStore};
 
-use crate::metering::UsageMeter;
-use crate::pipeline::PendingLog;
+use crate::metering::{TokenUsage, UsageMeter};
+use crate::pipeline::{PendingLog, Replayed};
+
+/// The per-request cache override header, as `extract_vkdg_overrides` reads it.
+const CACHE_OVERRIDE_HEADER: &str = "x-vkdg-cache";
+/// Asks the gateway to keep a request's content out of everything it stores:
+/// the response cache, deduplication, compression memory and summaries.
+const NO_STORE_HEADER: &str = "x-vkdg-no-store";
 
 /// Who is calling, as established by [`require_api_key`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,6 +248,23 @@ pub async fn require_api_key(
 
     let key_id = key.id.clone();
     let log_history = !key.no_log;
+    if key.no_log {
+        // A key that opts out of history must not leave its content anywhere
+        // the gateway keeps it: the response cache, deduplication, compression
+        // memory, summaries. `x-vkdg-no-store` says so for all of them, and
+        // `x-vkdg-cache: none` keeps the response-cache bypass on every older
+        // path. Both are overwritten, so nothing the client sent can lift them,
+        // and the rule reaches every endpoint behind this middleware.
+        let headers = req.headers_mut();
+        headers.insert(
+            http::HeaderName::from_static(NO_STORE_HEADER),
+            http::HeaderValue::from_static("1"),
+        );
+        headers.insert(
+            http::HeaderName::from_static(CACHE_OVERRIDE_HEADER),
+            http::HeaderValue::from_static("none"),
+        );
+    }
     req.extensions_mut().insert(ClientIdentity {
         key_id: key.id.0,
         tenant_id: key.tenant_id,
@@ -281,20 +305,29 @@ fn until_next_month() -> Duration {
 /// what was sent): count its tokens against the key and complete its request
 /// history row. The row is written here, when headers leave, and never for a
 /// `no_log` key.
+///
+/// A [`Replayed`] body (response cache, deduplicated follower) repeats the usage
+/// frames of an earlier upstream call. They are not usage of this request: the
+/// key is not charged for them and the row records no tokens or cost.
 fn metered(
     mut response: Response,
     charge: Option<(Arc<VirtualKeyStore>, VirtualKeyId)>,
     log_history: bool,
 ) -> Response {
-    let history = response
+    let replayed = response.extensions_mut().remove::<Replayed>().is_some();
+    let charge = charge.filter(|_| !replayed);
+    let pending = response
         .extensions_mut()
         .remove::<PendingLog>()
-        .filter(|_| log_history)
-        .map(|p| {
-            let id = p.record.request_id.clone();
-            p.log.push(&p.record);
-            (p.log, id, p.price)
-        });
+        .filter(|_| log_history);
+    let clock = pending
+        .as_ref()
+        .map(|p| FirstClock::new(p.record.started_at_ms));
+    let history = pending.map(|p| {
+        let id = p.record.request_id.clone();
+        p.log.push(&p.record);
+        (p.log, id, p.price)
+    });
     if charge.is_none() && history.is_none() {
         return response;
     }
@@ -304,6 +337,8 @@ fn metered(
         meter: UsageMeter::default(),
         settle: Some(Settle { charge, history }),
         ended: false,
+        replayed,
+        clock,
     };
     Response::from_parts(parts, axum::body::Body::from_stream(stream))
 }
@@ -317,6 +352,54 @@ struct Settle {
     )>,
 }
 
+/// Time to the first body bytes and to the first content of a stream, counted
+/// from the start of the request as its history row records it. Only what the
+/// body showed is reported: a body that never streamed has no first-content time.
+struct FirstClock {
+    /// When the headers were ready, and how long the request had run by then.
+    origin: Instant,
+    elapsed_at_origin_ms: i64,
+    first_byte_ms: Option<i64>,
+    first_content_ms: Option<i64>,
+}
+
+impl FirstClock {
+    fn new(started_at_ms: i64) -> Self {
+        Self {
+            origin: Instant::now(),
+            elapsed_at_origin_ms: chrono::Utc::now()
+                .timestamp_millis()
+                .saturating_sub(started_at_ms)
+                .max(0),
+            first_byte_ms: None,
+            first_content_ms: None,
+        }
+    }
+
+    fn elapsed_ms(&self) -> i64 {
+        let since_headers = i64::try_from(self.origin.elapsed().as_millis()).unwrap_or(i64::MAX);
+        self.elapsed_at_origin_ms.saturating_add(since_headers)
+    }
+
+    /// A non-empty chunk is leaving for the client; `content` says whether the
+    /// stream has carried model output by now.
+    fn chunk(&mut self, content: bool) {
+        if self.first_byte_ms.is_none() {
+            self.first_byte_ms = Some(self.elapsed_ms());
+        }
+        if content && self.first_content_ms.is_none() {
+            self.first_content_ms = Some(self.elapsed_ms());
+        }
+    }
+
+    fn timing(&self) -> ResponseTiming {
+        ResponseTiming {
+            ttfb_ms: self.first_byte_ms,
+            ttft_ms: self.first_content_ms,
+        }
+    }
+}
+
 struct Metered {
     inner: axum::body::BodyDataStream,
     meter: UsageMeter,
@@ -324,6 +407,11 @@ struct Metered {
     settle: Option<Settle>,
     /// The body ran to its end (as opposed to the client hanging up).
     ended: bool,
+    /// The body replays an earlier upstream call: its usage is not this
+    /// request's.
+    replayed: bool,
+    /// Present when the response has a history row to put the times on.
+    clock: Option<FirstClock>,
 }
 
 impl Metered {
@@ -331,15 +419,26 @@ impl Metered {
         let Some(Settle { charge, history }) = self.settle.take() else {
             return;
         };
-        let usage = self.meter.finish();
+        // A replay is still decoded for its stop reason and how it ended; only
+        // its usage is dropped.
+        let reported = self.meter.finish();
+        let usage = if self.replayed {
+            TokenUsage::default()
+        } else {
+            reported
+        };
         let stop_reason = self.meter.stop_reason();
-        let context_usage_pct = self.meter.context_usage_pct();
+        let context_usage_pct = self.meter.context_usage_pct().filter(|_| !self.replayed);
         let final_status = match self.meter.stream_end() {
             crate::sse::StreamEnd::Completed => "completed",
             crate::sse::StreamEnd::Failed => "failed",
             crate::sse::StreamEnd::Open if self.ended => "completed",
             crate::sse::StreamEnd::Open => "cancelled",
         };
+        let timing = self
+            .clock
+            .as_ref()
+            .map_or_else(ResponseTiming::default, FirstClock::timing);
         let write = move || {
             if let Some((store, key_id)) = charge {
                 if let Err(e) = store.record_usage(&key_id, usage.input, usage.output) {
@@ -354,6 +453,7 @@ impl Metered {
                     price.as_ref(),
                     stop_reason,
                     context_usage_pct,
+                    timing,
                 );
             }
         };
@@ -371,7 +471,15 @@ impl Stream for Metered {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let polled = Pin::new(&mut self.inner).poll_next(cx);
         match &polled {
-            Poll::Ready(Some(Ok(chunk))) => self.meter.feed(chunk),
+            Poll::Ready(Some(Ok(chunk))) => {
+                self.meter.feed(chunk);
+                if !chunk.is_empty() {
+                    let content = self.meter.saw_content();
+                    if let Some(clock) = self.clock.as_mut() {
+                        clock.chunk(content);
+                    }
+                }
+            }
             Poll::Ready(None) => {
                 self.ended = true;
                 self.record();
@@ -744,6 +852,11 @@ mod tests {
                 cache_read_tokens: None,
                 cache_write_tokens: None,
                 context_usage_pct: None,
+                optimization: None,
+                session_ref: None,
+                model_requested: None,
+                ttfb_ms: None,
+                ttft_ms: None,
             },
             price,
         }
@@ -1004,6 +1117,234 @@ mod tests {
             let row = settled(&log, case.id).await.unwrap();
             assert_eq!(row.status, case.status, "{}", case.id);
             assert_eq!(row.stop_reason.as_deref(), case.stop, "{}", case.id);
+        }
+    }
+
+    type Log = Arc<vkdg_admin::handlers::requests::RequestLog>;
+
+    /// A router whose handler reports what reached it in `x-vkdg-cache` and
+    /// `x-vkdg-no-store`, as `cache|no-store` (`-` for an absent header).
+    fn storage_header_app(auth: DataAuth) -> Router {
+        async fn echo(headers: HeaderMap) -> String {
+            let seen = |name: &str| {
+                headers
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("-")
+                    .to_owned()
+            };
+            format!("{}|{}", seen("x-vkdg-cache"), seen("x-vkdg-no-store"))
+        }
+        Router::new()
+            .route("/v1/messages", post(echo))
+            .route_layer(axum::middleware::from_fn_with_state(auth, require_api_key))
+    }
+
+    /// What `storage_header_app` reports for `key` sending the extra `headers`.
+    async fn storage_headers_seen(app: &Router, key: &str, extra: &[(&str, &str)]) -> String {
+        let mut headers = vec![("x-api-key", key)];
+        headers.extend_from_slice(extra);
+        call(app.clone(), "/v1/messages", &headers).await.1
+    }
+
+    // Refutes: a no_log key whose requests still reach the response cache, the
+    // dedup table, the compression memory or a summary (it opted out of history,
+    // not out of content retention), and client headers that lift the opt-out
+    // after authentication.
+    #[tokio::test]
+    async fn no_log_keys_force_no_store_and_a_cache_bypass_clients_cannot_lift() {
+        let store = store();
+        let mut quiet_spec = vkdg_governance::NewKey::named("quiet");
+        quiet_spec.no_log = true;
+        let (_, quiet) = store.create(quiet_spec).unwrap();
+        let (_, loud) = store
+            .create(vkdg_governance::NewKey::named("loud"))
+            .unwrap();
+        let app = storage_header_app(DataAuth::required(store));
+
+        let client_headers: [&[(&str, &str)]; 4] = [
+            &[],
+            &[("x-vkdg-cache", "auto")],
+            &[("x-vkdg-no-store", "0"), ("x-vkdg-cache", "")],
+            &[("x-vkdg-no-store", "1"), ("x-vkdg-cache", "none")],
+        ];
+        for sent in client_headers {
+            let mut headers = vec![("x-api-key", quiet.as_str())];
+            headers.extend_from_slice(sent);
+            let (status, seen) = call(app.clone(), "/v1/messages", &headers).await;
+            assert_eq!(
+                (status, seen.as_str()),
+                (StatusCode::OK, "none|1"),
+                "no_log key sending {sent:?}"
+            );
+        }
+        // An ordinary key's headers stay the client's own business: they are
+        // neither added nor removed.
+        assert_eq!(storage_headers_seen(&app, &loud, &[]).await, "-|-");
+        let sent = [("x-vkdg-cache", "auto")];
+        assert_eq!(storage_headers_seen(&app, &loud, &sent).await, "auto|-");
+        let sent = [("x-vkdg-no-store", "1")];
+        assert_eq!(storage_headers_seen(&app, &loud, &sent).await, "-|1");
+    }
+
+    /// A router whose handler returns a usage-bearing JSON body with its
+    /// history row, as the pipeline does for a response of `delivery`.
+    fn delivery_app(
+        auth: DataAuth,
+        log: &Log,
+        delivery: vkdg_core::efficiency::DeliverySource,
+    ) -> Router {
+        let log = Arc::clone(log);
+        let handler = move || {
+            let log = Arc::clone(&log);
+            async move {
+                let body = r#"{"type":"message","stop_reason":"end_turn","usage":{"input_tokens":900,"output_tokens":40,"cache_read_input_tokens":800}}"#;
+                let mut response = Response::new(axum::body::Body::from(body));
+                let price = vkdg_core::pricing::ModelPrice::new("m", 3_000_000, 15_000_000);
+                let mut row = pending(&log, "req-delivery", Some(price));
+                row.record.optimization = Some(vkdg_core::efficiency::OptimizationReport {
+                    delivery,
+                    ..Default::default()
+                });
+                response.extensions_mut().insert(row);
+                if delivery != vkdg_core::efficiency::DeliverySource::Upstream {
+                    response.extensions_mut().insert(Replayed);
+                }
+                response
+            }
+        };
+        Router::new()
+            .route("/v1/messages", post(handler))
+            .route_layer(axum::middleware::from_fn_with_state(auth, require_api_key))
+    }
+
+    // Refutes: charging a key, and settling a history row, for the usage frames
+    // a cache hit or a deduplicated follower replays from an earlier call.
+    #[tokio::test]
+    async fn replayed_bodies_are_not_usage_but_upstream_ones_are() {
+        use vkdg_core::efficiency::DeliverySource;
+        for (delivery, tokens) in [
+            (DeliverySource::ResponseCache, None),
+            (DeliverySource::Deduplicated, None),
+            (DeliverySource::Upstream, Some((900, 40))),
+        ] {
+            let log = vkdg_admin::handlers::requests::RequestLog::new();
+            let (store, key, raw) = limited(|_| {});
+            let (status, _) = call(
+                delivery_app(DataAuth::required(Arc::clone(&store)), &log, delivery),
+                "/v1/messages",
+                &[("x-api-key", &raw)],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let row = settled(&log, "req-delivery").await.expect("row written");
+            assert_eq!(row.status, "completed", "{delivery:?}");
+            assert_eq!(row.stop_reason.as_deref(), Some("end_turn"), "{delivery:?}");
+            let used = store.usage_this_month(&key.id).unwrap();
+            match tokens {
+                None => {
+                    assert_eq!(
+                        (used.input_tokens, used.output_tokens, used.requests),
+                        (0, 0, 0),
+                        "{delivery:?} must not be charged to the key"
+                    );
+                    assert_eq!(
+                        (
+                            row.input_tokens,
+                            row.output_tokens,
+                            row.cost_microdollars,
+                            row.cache_read_tokens
+                        ),
+                        (None, None, None, None),
+                        "{delivery:?}"
+                    );
+                }
+                Some((input, output)) => {
+                    assert_eq!(
+                        (used.input_tokens, used.output_tokens, used.requests),
+                        // Key quota counts every input token the provider reports
+                        // (900 fresh + 800 cache read).
+                        (input + 800, output, 1)
+                    );
+                    assert_eq!(
+                        (row.input_tokens, row.output_tokens, row.cache_read_tokens),
+                        (Some(input + 800), Some(output), Some(800))
+                    );
+                    assert!(row.cost_microdollars.is_some());
+                }
+            }
+        }
+    }
+
+    const START: &str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11}}}\n\n";
+    const TEXT: &str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n";
+    const END: &str = "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\n";
+    const OPENAI_ROLE: &str =
+        "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n";
+    const OPENAI_TEXT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n";
+    const JSON_BODY: &str = "{\"type\":\"message\",\"content\":[{\"type\":\"text\",\"text\":\"Hi\"}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}";
+    const GAP_MS: u64 = 40;
+
+    /// A router whose handler streams `chunks`, each after its own delay in
+    /// milliseconds, with a history row named `id`.
+    fn timed_app(log: &Log, id: &'static str, chunks: &'static [(u64, &'static str)]) -> Router {
+        let log = Arc::clone(log);
+        let handler = move || {
+            let log = Arc::clone(&log);
+            async move {
+                let stream = futures::stream::unfold(0_usize, move |i| async move {
+                    let (delay_ms, chunk) = *chunks.get(i)?;
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    Some((Ok::<_, std::io::Error>(bytes::Bytes::from(chunk)), i + 1))
+                });
+                let mut response = Response::new(axum::body::Body::from_stream(stream));
+                response.extensions_mut().insert(pending(&log, id, None));
+                response
+            }
+        };
+        Router::new()
+            .route("/v1/messages", post(handler))
+            .route_layer(axum::middleware::from_fn_with_state(
+                DataAuth::disabled(),
+                require_api_key,
+            ))
+    }
+
+    // Refutes: first-byte time passed off as time-to-first-token, a first-token
+    // time invented for a body that never streamed or never carried content, an
+    // empty role delta counted as content, and times not counted from the
+    // request's start.
+    #[tokio::test]
+    async fn rows_record_first_byte_and_first_content_times_only_when_measured() {
+        type Frames = &'static [(u64, &'static str)];
+        const CASES: &[(&str, Frames, bool)] = &[
+            ("anthropic", &[(0, START), (GAP_MS, TEXT), (0, END)], true),
+            ("openai", &[(0, OPENAI_ROLE), (GAP_MS, OPENAI_TEXT)], true),
+            ("silent", &[(0, START), (GAP_MS, END)], false),
+            ("json", &[(0, JSON_BODY)], false),
+        ];
+        let gap = i64::try_from(GAP_MS).unwrap();
+        for &(id, chunks, has_content) in CASES {
+            let log = vkdg_admin::handlers::requests::RequestLog::new();
+            let (status, _) = call(timed_app(&log, id, chunks), "/v1/messages", &[]).await;
+            assert_eq!(status, StatusCode::OK);
+            let row = settled(&log, id).await.expect("row written");
+            let first_byte = row
+                .ttfb_ms
+                .unwrap_or_else(|| panic!("{id}: first byte unmeasured"));
+            if has_content {
+                let first_content = row
+                    .ttft_ms
+                    .unwrap_or_else(|| panic!("{id}: first content unmeasured"));
+                assert!(
+                    first_content - first_byte >= gap - 2,
+                    "{id}: first content at {first_content}ms is not a {GAP_MS}ms gap after the first byte at {first_byte}ms"
+                );
+            } else {
+                assert_eq!(row.ttft_ms, None, "{id}: no content was streamed");
+            }
         }
     }
 }

@@ -23,6 +23,8 @@ pub struct PipelineCtx {
     /// provider plugin. `None` = no per-token price (subscription, custom
     /// endpoint, or a model the plugin does not list).
     pub price: Option<crate::pricing::ModelPrice>,
+    /// Content-free provenance; replayed bytes are never new provider usage.
+    pub optimization: crate::efficiency::OptimizationReport,
 }
 
 impl PipelineCtx {
@@ -39,6 +41,7 @@ impl PipelineCtx {
             route_id: None,
             excluded: Vec::new(),
             price: None,
+            optimization: crate::efficiency::OptimizationReport::default(),
         }
     }
 
@@ -79,6 +82,7 @@ mod tests {
             mode_pack_override: None,
             compression_override: None,
             cache_bypass: false,
+            content_storage_bypass: false,
             include_think_tags: false,
             client_ip: None,
         }

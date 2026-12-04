@@ -19,14 +19,14 @@ use serde_json::Value;
 
 /// A refusal that says the account's budget is spent.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct BudgetExhausted {
+pub struct BudgetExhausted {
     /// When the upstream said access returns, if it said.
-    pub(super) reset: Option<DateTime<Utc>>,
+    pub reset: Option<DateTime<Utc>>,
 }
 
 /// Normalize a budget refusal into the existing account-capacity path.
 /// The body reset takes precedence over a generic retry header.
-pub(super) fn classify(
+pub fn classify(
     code: u16,
     message: &str,
     retry_after: Option<u32>,
@@ -45,7 +45,7 @@ pub(super) fn classify(
 
 /// `Some` when an upstream refusal (`code`, and the body text in `message`) says the
 /// account's budget is spent.
-pub(super) fn exhausted(code: u16, message: &str) -> Option<BudgetExhausted> {
+pub fn exhausted(code: u16, message: &str) -> Option<BudgetExhausted> {
     let body = Body::parse(message);
     let spent = match code {
         402 => true,

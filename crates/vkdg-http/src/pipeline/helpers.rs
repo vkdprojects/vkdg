@@ -1,41 +1,6 @@
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use axum::response::Response;
 use http::header;
 use vkdg_core::{ApiType, VkdgError};
-use vkdg_operations::{ContentBlock, MessageContent, Role};
-
-// ── Cache bypass helpers ──────────────────────────────────────────────────────
-
-/// True when the conversation has more than one assistant turn in its history.
-/// Multi-turn conversations are never cached: the response depends on prior
-/// assistant outputs that may not be stable across retries.
-pub(super) fn is_multiturn(op: &vkdg_operations::ConversationRequest) -> bool {
-    op.messages
-        .iter()
-        .filter(|m| matches!(m.role, Role::Assistant))
-        .count()
-        > 1
-}
-
-/// True when any message in the conversation contains `tool_use` or `tool_result`
-/// content blocks.  Tool-call conversations are non-deterministic.
-pub(super) fn has_tool_calls(op: &vkdg_operations::ConversationRequest) -> bool {
-    op.messages.iter().any(|m| {
-        matches!(
-            &m.content,
-            MessageContent::Blocks(blocks) if blocks.iter().any(|b|
-                matches!(b, ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. })
-            )
-        )
-    })
-}
-
-pub(super) fn unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
 
 // ── Failover classification ───────────────────────────────────────────────────
 

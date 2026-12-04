@@ -122,9 +122,9 @@ brew install lefthook && lefthook install
 | `vkdg-storage` | `JobStore` port, `InMemoryJobStore` |
 | `vkdg-jobs` | `JobManager`, `SqliteJobStore` (WAL), job state transitions, webhook dispatch |
 | `vkdg-artifacts` | `InMemoryArtifactStore` with per-tenant ACL, TTL, purge GC |
-| `vkdg-cache` | `CacheBackend` trait, `SqliteExactCache` (zero-infra default), Redis backend (feature-gated) |
+| `vkdg-cache` | `CacheBackend` trait, scoped request-contract key, `SqliteExactCache` (zero-infra default, per-tenant invalidation), Redis backend (feature-gated) |
 | `vkdg-combos` | Named routing plans with own strategy, compression, cache, and budget policies |
-| `vkdg-policy-compress` | Compression: `TruncateCompressor`, `CavemanCompressor`, `RtkCompressor`, `StackedCompressor` |
+| `vkdg-policy-compress` | Compression: per-tool-result `RtkCompressor`, atomic truncation and summary plans (`plan_truncation`, `plan_summary`), `CavemanCompressor`, `StackedCompressor` |
 | `vkdg-memory` | Conversational memory: `MemoryStore`, `extract_facts`, `inject_memories` |
 | `vkdg-eval` | `EvalScorer`: latency and content quality scoring per response |
 | `vkdg-admin` | Admin API (`/admin/v1/*`): session, keys, connections, routes, requests |

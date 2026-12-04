@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 use parking_lot::Mutex;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use vkdg_core::{Result, VkdgError};
 
 use crate::schema::{ConnectionDef, RouteDef};
@@ -143,6 +143,52 @@ impl GatewayStore {
             .collect::<Result<_>>()?;
 
         Ok((connections, routes))
+    }
+
+    /// Persisted console override. Absence means the file's policy is used.
+    /// A malformed stored policy is an error, never a silently disabled feature.
+    pub fn load_efficiency(&self) -> Result<Option<vkdg_core::efficiency::EfficiencyConfig>> {
+        let json: Option<String> = self
+            .lock()
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'efficiency'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| store_err("load efficiency", &e))?;
+        json.map(|json| {
+            let config: vkdg_core::efficiency::EfficiencyConfig = serde_json::from_str(&json)
+                .map_err(|e| {
+                    VkdgError::Internal(format!("gateway store: decode efficiency: {e}"))
+                })?;
+            config.validate().map_err(VkdgError::Internal)?;
+            Ok(config)
+        })
+        .transpose()
+    }
+
+    /// Save a validated policy atomically. No prompt, credential or response is stored here.
+    pub fn save_efficiency(&self, config: &vkdg_core::efficiency::EfficiencyConfig) -> Result<()> {
+        config.validate().map_err(VkdgError::Internal)?;
+        let json = serde_json::to_string(config)
+            .map_err(|e| VkdgError::Internal(format!("gateway store: encode efficiency: {e}")))?;
+        self.lock()
+            .execute(
+                "INSERT INTO meta(key, value) VALUES('efficiency', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [json],
+            )
+            .map_err(|e| store_err("save efficiency", &e))?;
+        Ok(())
+    }
+
+    /// Restore file defaults on this and subsequent starts.
+    pub fn clear_efficiency(&self) -> Result<()> {
+        self.lock()
+            .execute("DELETE FROM meta WHERE key = 'efficiency'", [])
+            .map_err(|e| store_err("clear efficiency", &e))?;
+        Ok(())
     }
 
     /// True when both tables are empty.
@@ -399,6 +445,27 @@ fn create_private_file(_path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::schema::AuthDef;
+
+    // Refutes a console setting lost on restart, and a rejected update replacing
+    // a previously valid policy or clearing unrelated gateway state.
+    #[test]
+    fn efficiency_overrides_survive_restart_reject_invalid_updates_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.db");
+        let store = GatewayStore::open(&path).unwrap();
+        assert!(store.load_efficiency().unwrap().is_none());
+        let mut config = vkdg_core::efficiency::EfficiencyConfig::default();
+        config.response_cache.enabled = true;
+        store.save_efficiency(&config).unwrap();
+        let mut invalid = config.clone();
+        invalid.response_cache.max_entries = 0;
+        assert!(store.save_efficiency(&invalid).is_err());
+        drop(store);
+        let store = GatewayStore::open(&path).unwrap();
+        assert_eq!(store.load_efficiency().unwrap(), Some(config));
+        store.clear_efficiency().unwrap();
+        assert!(store.load_efficiency().unwrap().is_none());
+    }
 
     fn sample_connection(id: &str) -> ConnectionDef {
         ConnectionDef {

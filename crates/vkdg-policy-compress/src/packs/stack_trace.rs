@@ -1,17 +1,36 @@
 //! Stack trace filter pack.
 //!
-//! Handles Java/JVM (`\tat `) and Python (`File "…"`) stack traces.
-//! Keeps the error message and the first 5 frames; elides the rest.
-//! Estimated reduction: 60-80% on deep call stacks.
+//! Handles JVM (`\tat ...`), Node (`    at ...`) and Python (`File "..."`) stack traces. The error
+//! header, every cause line and the first and last frames of each run of frames stay; the frames
+//! in between are cut and annotated with the bytes removed.
 
-use crate::class::ContentClass;
+use crate::class::{is_frame, ContentClass};
+use crate::mark::{render, Gaps};
 use crate::FilterPack;
+
+const HEAD: usize = 5;
+const TAIL: usize = 2;
 
 /// Compresses stack trace output.
 ///
-/// Retains the exception/error header and at most 5 stack frames.
-/// Deeper frames are replaced with a single `"... [stack truncated] ..."` marker.
+/// Within each run of consecutive frames only the first 5 and the last 2 stay. A Python frame
+/// travels with the source lines printed under it.
 pub struct StackTracePack;
+
+/// Python prints the source line under a `File` frame, indented deeper than the frame itself.
+fn is_frame_detail(line: &str) -> bool {
+    line.starts_with("    ") && !is_frame(line)
+}
+
+/// Flags every frame of `run` except the first `HEAD` and the last `TAIL` for removal.
+fn cut_run(run: &mut Vec<(usize, usize)>, keep: &mut [bool]) {
+    if run.len() > HEAD + TAIL {
+        for &(from, to) in &run[HEAD..run.len() - TAIL] {
+            keep[from..to].fill(false);
+        }
+    }
+    run.clear();
+}
 
 impl FilterPack for StackTracePack {
     fn id(&self) -> &'static str {
@@ -23,7 +42,7 @@ impl FilterPack for StackTracePack {
     }
 
     fn description(&self) -> &'static str {
-        "Compresses stack traces; keeps error header + first 5 frames"
+        "Shortens stack traces; keeps the header, cause lines and the first/last frames of each run"
     }
 
     fn estimated_reduction_pct(&self) -> u8 {
@@ -31,20 +50,25 @@ impl FilterPack for StackTracePack {
     }
 
     fn apply(&self, text: &str) -> String {
-        let mut kept: Vec<String> = Vec::new();
-        let mut frame_count = 0usize;
-        for line in text.lines() {
-            if line.contains("\tat ") || line.contains("  File \"") {
-                frame_count += 1;
-                if frame_count > 5 {
-                    if frame_count == 6 {
-                        kept.push("... [stack truncated] ...".to_string());
-                    }
-                    continue;
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let mut keep = vec![true; lines.len()];
+        // Line ranges of the frames in the current run.
+        let mut run: Vec<(usize, usize)> = Vec::new();
+        let mut index = 0;
+        while index < lines.len() {
+            if is_frame(lines[index]) {
+                let from = index;
+                index += 1;
+                while index < lines.len() && is_frame_detail(lines[index]) {
+                    index += 1;
                 }
+                run.push((from, index));
+            } else {
+                cut_run(&mut run, &mut keep);
+                index += 1;
             }
-            kept.push(line.to_string());
         }
-        kept.join("\n")
+        cut_run(&mut run, &mut keep);
+        render(&lines, &keep, Gaps::InPlace)
     }
 }

@@ -5,7 +5,7 @@
   import { page } from '$app/state';
   import { m } from '$lib/paraglide/messages.js';
     import { Toaster } from 'svelte-sonner';
-  import { Home, Combine, Route, List, Gamepad2, Key, Settings, Puzzle, LayoutGrid, Cable, Users, Gauge, PanelLeft, Menu } from 'lucide-svelte';
+  import { Home, Combine, Route, List, Gamepad2, Key, Settings, Puzzle, LayoutGrid, Cable, Users, Gauge, PanelLeft, Menu, Zap } from 'lucide-svelte';
   import { Logo, StatusDot, UserMenu } from '$lib/components/index.js';
   import { api } from '$lib/api.js';
   import { poll } from '$lib/live.svelte.js';
@@ -69,6 +69,7 @@
       label: () => m.nav_group_observe(),
       items: [
         { href: '/requests', icon: List, label: () => m.nav_requests() },
+        { href: '/efficiency', icon: Zap, label: () => m.nav_efficiency() },
         { href: '/playground', icon: Gamepad2, label: () => m.nav_playground() },
       ],
     },

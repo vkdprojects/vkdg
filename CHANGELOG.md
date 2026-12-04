@@ -7,6 +7,29 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Efficiency policies (opt-in, off by default):** an `efficiency` config block, editable from
+  the console Efficiency page, with four independent policies.
+  - *Exact response cache:* replays a stored answer for a byte-identical, deterministic
+    (`temperature: 0`), plain-text, single-turn request. The key covers tenant, API key, resolved
+    model, dialect and every request field except `cache_control`. No semantic matching. Stores
+    finished 2xx answers only; tools, images, thinking, streaming and multi-turn requests are never
+    replayed.
+  - *Request dedup:* identical requests in flight share one upstream call. A failed or cancelled
+    leader hands over to a follower; a definitive upstream 4xx is returned as that error.
+  - *Tool-output compression:* shortens new, long, plain tool results only (never errors, JSON,
+    code, diffs or images); every cut states the bytes removed; older results are replayed byte for
+    byte so the provider's prompt cache keeps matching.
+  - *Compaction (lossy):* `truncate` removes the oldest turns, never splitting a tool call from
+    its result; `summarize` makes a real, bounded model call and sends the summary as untrusted
+    user content. A failed summary leaves the request unchanged.
+  - `X-VKDG-No-Store: 1` (and API keys set to not log) keeps a request out of every policy.
+    `X-VKDG-Cache: none` skips only the cache and dedup. An unknown `X-VKDG-Compression` profile
+    is rejected with 400.
+  - Admin API: `GET/PUT/DELETE /admin/v1/efficiency/config`, `GET /admin/v1/efficiency/stats`,
+    `POST /admin/v1/efficiency/cache/invalidate`. Request history records what happened to each
+    request (delivery source, estimated tokens saved, summary spend, TTFB and time to first token)
+    and labels local estimates apart from provider-reported usage. `scripts/eval-efficiency.ts`
+    compares a baseline and an optimized request pair against a running gateway.
 - **Subscription-first routing:** new sessions spread across eligible subscription accounts and
   stay on their account while it remains eligible. API connections are fallbacks, including when
   a session was previously using the API and a subscription recovers. `fallback_chain` keeps its

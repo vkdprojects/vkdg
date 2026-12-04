@@ -1,19 +1,29 @@
 //! Lint output filter packs.
 //!
-//! Two packs cover common JS ecosystem linters:
-//! - `EslintOutputPack` — `ESLint` / Prettier / Biome output.
+//! Two packs cover common JS ecosystem output:
+//! - `EslintOutputPack` — `ESLint` stylish output.
 //! - `NpmAuditPack`     — `npm audit` vulnerability reports.
 //!
-//! Both filter to actionable lines only, capping output at a small limit.
+//! Both keep the lines that carry the findings and annotate the bytes they cut.
 
 use crate::class::ContentClass;
+use crate::mark::{head_tail, render, Gaps};
 use crate::FilterPack;
 
-/// Compresses `ESLint` (and Prettier/Biome) output.
+const MAX_DIAGNOSTICS: usize = 30;
+const AUDIT_HEAD: usize = 40;
+const AUDIT_TAIL: usize = 10;
+
+/// The `✖ N problems (...)` line of the stylish formatter.
+fn is_summary(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with('✖') || trimmed.contains("problems (") || trimmed.contains("problem (")
+}
+
+/// Shortens `ESLint` output.
 ///
-/// Retains only lines that mention `"error"`, `"warning"`, or `"problem"`.
-/// At most 20 lines are kept.
-/// Estimated reduction: 60-80% on large lint runs.
+/// Keeps the summary line, the first 30 diagnostics (lines mentioning `error` or `warning`) and
+/// the file header above each kept diagnostic. Everything else is cut with one trailing marker.
 pub struct EslintOutputPack;
 
 impl FilterPack for EslintOutputPack {
@@ -26,7 +36,7 @@ impl FilterPack for EslintOutputPack {
     }
 
     fn description(&self) -> &'static str {
-        "Compresses ESLint/Prettier/Biome output; keeps first 20 error/warning lines"
+        "Shortens ESLint output; keeps the summary, the first 30 diagnostics and their file headers"
     }
 
     fn estimated_reduction_pct(&self) -> u8 {
@@ -34,22 +44,33 @@ impl FilterPack for EslintOutputPack {
     }
 
     fn apply(&self, text: &str) -> String {
-        let lines: Vec<&str> = text.lines().collect();
-        lines
-            .iter()
-            .filter(|l| l.contains("error") || l.contains("warning") || l.contains("problem"))
-            .take(20)
-            .map(|s| (*s).to_string())
-            .collect::<Vec<_>>()
-            .join("\n")
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let mut keep = vec![false; lines.len()];
+        let mut header: Option<usize> = None;
+        let mut diagnostics = 0_usize;
+        for (index, line) in lines.iter().enumerate() {
+            if is_summary(line) {
+                keep[index] = true;
+                continue;
+            }
+            if !line.trim().is_empty() && !line.starts_with(char::is_whitespace) {
+                header = Some(index);
+            }
+            if (line.contains("error") || line.contains("warning")) && diagnostics < MAX_DIAGNOSTICS
+            {
+                diagnostics += 1;
+                keep[index] = true;
+                if let Some(at) = header {
+                    keep[at] = true;
+                }
+            }
+        }
+        render(&lines, &keep, Gaps::Trailing)
     }
 }
 
-/// Compresses `npm audit` output.
-///
-/// Retains only lines containing severity keywords or the fix command.
-/// At most 15 lines are kept.
-/// Estimated reduction: 60-75% on verbose audit reports.
+/// Shortens `npm audit` output to its first 40 and last 10 lines (the summary and the fix
+/// command are at the end).
 pub struct NpmAuditPack;
 
 impl FilterPack for NpmAuditPack {
@@ -62,7 +83,7 @@ impl FilterPack for NpmAuditPack {
     }
 
     fn description(&self) -> &'static str {
-        "Compresses npm audit output; keeps severity/vulnerability summary lines"
+        "Shortens npm audit output; keeps the first 40 and last 10 lines"
     }
 
     fn estimated_reduction_pct(&self) -> u8 {
@@ -70,19 +91,6 @@ impl FilterPack for NpmAuditPack {
     }
 
     fn apply(&self, text: &str) -> String {
-        let lines: Vec<&str> = text.lines().collect();
-        lines
-            .iter()
-            .filter(|l| {
-                l.contains("critical")
-                    || l.contains("high")
-                    || l.contains("moderate")
-                    || l.contains("vulnerabilities")
-                    || l.contains("npm audit fix")
-            })
-            .take(15)
-            .map(|s| (*s).to_string())
-            .collect::<Vec<_>>()
-            .join("\n")
+        head_tail(text, AUDIT_HEAD, AUDIT_TAIL, 0)
     }
 }

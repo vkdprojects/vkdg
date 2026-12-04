@@ -1,15 +1,18 @@
 //! TypeScript build output filter pack.
 //!
-//! Handles `tsc` compiler output: filters to error lines only and caps at 20.
-//! Estimated reduction: 70-85% on builds with many info/verbose lines.
+//! Handles `tsc` compiler output: keeps the first 20 errors with their continuation lines and the
+//! `Found N errors` summary, and annotates the bytes of everything else with one trailing marker.
 
 use crate::class::ContentClass;
+use crate::mark::{render, Gaps};
 use crate::FilterPack;
 
-/// Compresses TypeScript compiler (`tsc`) output.
+const MAX_ERRORS: usize = 20;
+
+/// Shortens TypeScript compiler (`tsc`) output.
 ///
-/// Retains only lines containing `"error TS"` or `"error:"`.
-/// At most 20 error lines are kept; a count of suppressed errors is appended.
+/// An error is a line containing `error TS` or `error:`. The first 20 stay together with the
+/// indented lines that explain them; later errors and unrelated lines are cut.
 pub struct TypeScriptBuildPack;
 
 impl FilterPack for TypeScriptBuildPack {
@@ -22,7 +25,7 @@ impl FilterPack for TypeScriptBuildPack {
     }
 
     fn description(&self) -> &'static str {
-        "Compresses tsc output; keeps first 20 error lines"
+        "Shortens tsc output; keeps the first 20 errors and the summary line"
     }
 
     fn estimated_reduction_pct(&self) -> u8 {
@@ -30,17 +33,23 @@ impl FilterPack for TypeScriptBuildPack {
     }
 
     fn apply(&self, text: &str) -> String {
-        let lines: Vec<&str> = text.lines().collect();
-        let total_errors = lines.iter().filter(|l| l.contains("error TS")).count();
-        let mut out: Vec<String> = lines
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let mut errors = 0_usize;
+        let mut in_kept_error = false;
+        let keep: Vec<bool> = lines
             .iter()
-            .filter(|l| l.contains("error TS") || l.contains("error:"))
-            .take(20)
-            .map(|s| (*s).to_string())
+            .map(|line| {
+                if line.contains("error TS") || line.contains("error:") {
+                    errors += 1;
+                    in_kept_error = errors <= MAX_ERRORS;
+                    in_kept_error
+                } else if line.starts_with(char::is_whitespace) && !line.trim().is_empty() {
+                    in_kept_error
+                } else {
+                    line.starts_with("Found ") || line.starts_with("Errors ")
+                }
+            })
             .collect();
-        if total_errors > 20 {
-            out.push(format!("... {} more errors", total_errors - 20));
-        }
-        out.join("\n")
+        render(&lines, &keep, Gaps::Trailing)
     }
 }

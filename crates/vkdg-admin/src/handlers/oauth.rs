@@ -1243,6 +1243,7 @@ mod tests {
             )),
             gateway_store: None,
             config_tx: None,
+            efficiency: None,
         };
         (state, store)
     }
@@ -1928,6 +1929,7 @@ mod tests {
             )),
             gateway_store: None,
             config_tx: None,
+            efficiency: None,
         };
         (state, store)
     }
@@ -2156,6 +2158,7 @@ mod tests {
             )),
             gateway_store: Some(Arc::clone(&gw)),
             config_tx: Some(tx),
+            efficiency: None,
         };
         (state, store, gw, rx)
     }
@@ -2437,6 +2440,7 @@ mod tests {
             )),
             gateway_store: Some(Arc::new(vkdg_config::GatewayStore::in_memory().unwrap())),
             config_tx: Some(tx),
+            efficiency: None,
         };
         (state, store)
     }
@@ -2498,7 +2502,15 @@ mod tests {
             output,
             ..Default::default()
         };
-        log.finish(id, billed, Some(status), price, None, None);
+        log.finish(
+            id,
+            billed,
+            Some(status),
+            price,
+            None,
+            None,
+            crate::handlers::requests::ResponseTiming::default(),
+        );
     }
 
     // Refutes: usage shown on the wrong account or shared between accounts, a

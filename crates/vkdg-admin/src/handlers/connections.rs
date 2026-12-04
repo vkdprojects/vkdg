@@ -343,14 +343,16 @@ pub fn ensure_account_connection(
     let models = account
         .as_ref()
         .and_then(|a| a.extra.get("account_models"))
-        .map(|s| {
-            s.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_else(|| provider.default_models());
+        .map_or_else(
+            || provider.default_models(),
+            |s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            },
+        );
     let base_url = account
         .as_ref()
         .and_then(|a| a.extra.get("account_base_url"))
@@ -713,6 +715,7 @@ mod tests {
             logins: None,
             gateway_store: None,
             config_tx: None,
+            efficiency: None,
         }
     }
 
@@ -746,6 +749,7 @@ mod tests {
             limits: None,
             observe: None,
             global_system_prompt: None,
+            efficiency: Default::default(),
         };
         let snap = ConfigSnapshot::build(1, gateway_cfg).expect("build snapshot");
         let (_tx, rx) = watch::channel(Arc::new(snap));
@@ -765,6 +769,7 @@ mod tests {
             logins: None,
             gateway_store: None,
             config_tx: None,
+            efficiency: None,
         };
 
         let mut headers = HeaderMap::new();
@@ -836,6 +841,7 @@ mod tests {
             limits: None,
             observe: None,
             global_system_prompt: None,
+            efficiency: Default::default(),
         };
         let snap = ConfigSnapshot::build(1, gateway_cfg).expect("build snapshot");
         let (_tx, rx) = watch::channel(Arc::new(snap));
@@ -855,6 +861,7 @@ mod tests {
             connection_tester: None,
             gateway_store: None,
             config_tx: None,
+            efficiency: None,
         };
 
         let mut headers = HeaderMap::new();
@@ -909,6 +916,7 @@ mod tests {
             limits: None,
             observe: None,
             global_system_prompt: None,
+            efficiency: Default::default(),
         };
         let snap = ConfigSnapshot::build(1, gateway_cfg).expect("build snapshot");
         let (_tx, rx) = watch::channel(Arc::new(snap));
@@ -928,6 +936,7 @@ mod tests {
             logins: None,
             gateway_store: None,
             config_tx: None,
+            efficiency: None,
         };
 
         let mut headers = HeaderMap::new();
@@ -1021,6 +1030,7 @@ mod tests {
             limits: None,
             observe: None,
             global_system_prompt: None,
+            efficiency: Default::default(),
         };
         let snap = ConfigSnapshot::build(1, gateway_cfg).expect("build snapshot");
         let (_tx, rx) = watch::channel(Arc::new(snap));
@@ -1044,6 +1054,7 @@ mod tests {
             )),
             gateway_store: None,
             config_tx: None,
+            efficiency: None,
         };
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1088,6 +1099,7 @@ mod tests {
             limits: None,
             observe: None,
             global_system_prompt: None,
+            efficiency: Default::default(),
         };
         let snap = ConfigSnapshot::build(1, cfg).unwrap();
         let catalog = Arc::new(vkdg_connections::ConnectionCatalog::new(
@@ -1113,6 +1125,7 @@ mod tests {
             logins: None,
             gateway_store: None,
             config_tx: None,
+            efficiency: None,
         };
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1152,6 +1165,7 @@ mod tests {
             logins: None,
             gateway_store: Some(store),
             config_tx: Some(tx.clone()),
+            efficiency: None,
         };
         (state, tx)
     }
@@ -1215,6 +1229,7 @@ mod tests {
             limits: None,
             observe: None,
             global_system_prompt: None,
+            efficiency: Default::default(),
         };
         let snap = ConfigSnapshot::build(1, cfg).unwrap();
         let (tx, rx) = tokio::sync::watch::channel(Arc::new(snap));
@@ -1248,6 +1263,7 @@ mod tests {
             logins: None,
             gateway_store: Some(store),
             config_tx: Some(tx),
+            efficiency: None,
         };
         let headers = authed_headers(&state);
         let resp = delete_connection(State(state), headers, Path("del-me".into())).await;

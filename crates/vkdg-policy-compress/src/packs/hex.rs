@@ -1,16 +1,15 @@
 //! Hex dump filter pack.
 //!
-//! Handles `xxd` / `hexdump` output. Shows only the first 8 rows since
-//! hex dumps are rarely useful past the magic bytes / header region.
-//! Estimated reduction: 80-95% on large binary blobs.
+//! Handles `xxd` / `hexdump` output. Keeps the first 8 rows (magic bytes and header region) and
+//! annotates how many bytes of the rest were removed.
 
 use crate::class::ContentClass;
+use crate::mark::head_tail;
 use crate::FilterPack;
 
-/// Compresses hex dump output.
-///
-/// Keeps the first 8 lines and appends `"... [hex dump truncated]"` when the
-/// dump is longer.
+const ROWS: usize = 8;
+
+/// Shortens hex dump output to its first 8 rows.
 pub struct HexDumpPack;
 
 impl FilterPack for HexDumpPack {
@@ -23,7 +22,7 @@ impl FilterPack for HexDumpPack {
     }
 
     fn description(&self) -> &'static str {
-        "Compresses hex dumps; keeps first 8 rows only"
+        "Shortens hex dumps; keeps the first 8 rows only"
     }
 
     fn estimated_reduction_pct(&self) -> u8 {
@@ -31,13 +30,6 @@ impl FilterPack for HexDumpPack {
     }
 
     fn apply(&self, text: &str) -> String {
-        let lines: Vec<&str> = text.lines().collect();
-        if lines.len() > 8 {
-            let mut out: Vec<String> = lines[..8].iter().map(|s| (*s).to_string()).collect();
-            out.push("... [hex dump truncated]".to_string());
-            out.join("\n")
-        } else {
-            text.to_string()
-        }
+        head_tail(text, ROWS, 0, 0)
     }
 }

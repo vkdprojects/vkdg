@@ -4564,6 +4564,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "vkdg-core",
  "vkdg-operations",
@@ -4683,6 +4684,7 @@ name = "vkdg-http"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum 0.8.9",
  "bytes",
  "chrono",
@@ -4696,6 +4698,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tower 0.5.3",
@@ -4836,6 +4839,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "vkdg-core",
  "vkdg-operations",

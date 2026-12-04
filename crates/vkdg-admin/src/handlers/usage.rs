@@ -14,11 +14,18 @@
 //!   kept as recorded. A request that reported tokens but had no list price is
 //!   counted as unpriced: its cost is unknown, never `0`.
 //! - A request counts for a connection only when it used that connection's
-//!   upstream. A gateway cache hit, a fusion or prompt-chain route (several
-//!   upstreams behind one row) and a request that failed before an upstream
-//!   request was built say nothing about an account and are left out.
+//!   upstream. A response replayed from the gateway's response cache or shared
+//!   by deduplication, a fusion or prompt-chain route (several upstreams
+//!   behind one row) and a request that failed before an upstream request was
+//!   built say nothing about an account and are left out.
 //! - A key that opts out of history (`no_log`) writes no row, so its requests
 //!   are not counted.
+//! - The gateway's own calls on behalf of a request, such as summarising a long
+//!   conversation, are usage of the account they ran on. They are counted
+//!   apart (`internal`), on the connection the summary used and under the
+//!   summary's model, once with the request that caused them, even when that
+//!   request was itself a replay. They are never folded into the request's own
+//!   tokens or cost, and a reused or skipped summary adds nothing.
 
 use super::requests::{RequestRecord, STATUS_PENDING};
 use chrono::{Datelike, TimeZone, Utc};
@@ -40,6 +47,8 @@ const UNKNOWN_MODEL: &str = "(unknown)";
 const MAX_MODEL_CHARS: usize = 128;
 /// Unpriced models named per window.
 const MAX_UNPRICED_MODELS: usize = 5;
+const ROOT_TABLE: &str = "usage_totals";
+const INTERNAL_TABLE: &str = "usage_internal_totals";
 
 const TOTALS_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS usage_totals (
@@ -55,6 +64,21 @@ const TOTALS_SCHEMA: &str = "
         cache_write_tokens INTEGER NOT NULL DEFAULT 0,
         priced_requests    INTEGER NOT NULL DEFAULT 0,
         unpriced_requests  INTEGER NOT NULL DEFAULT 0,
+        cost_microdollars  INTEGER NOT NULL DEFAULT 0,
+        first_at_ms        INTEGER NOT NULL,
+        PRIMARY KEY (connection_id, month, model)
+    ) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS usage_internal_totals (
+        connection_id      TEXT    NOT NULL,
+        month              INTEGER NOT NULL,
+        model              TEXT    NOT NULL,
+        calls              INTEGER NOT NULL DEFAULT 0,
+        input_tokens       INTEGER NOT NULL DEFAULT 0,
+        output_tokens      INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens  INTEGER NOT NULL DEFAULT 0,
+        cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        priced_calls       INTEGER NOT NULL DEFAULT 0,
+        unpriced_calls     INTEGER NOT NULL DEFAULT 0,
         cost_microdollars  INTEGER NOT NULL DEFAULT 0,
         first_at_ms        INTEGER NOT NULL,
         PRIMARY KEY (connection_id, month, model)
@@ -79,11 +103,34 @@ const UPSERT: &str = "
         cost_microdollars  = cost_microdollars + excluded.cost_microdollars,
         first_at_ms        = MIN(first_at_ms, excluded.first_at_ms)";
 
+const UPSERT_INTERNAL: &str = "
+    INSERT INTO usage_internal_totals (
+        connection_id, month, model, calls,
+        input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+        priced_calls, unpriced_calls, cost_microdollars, first_at_ms
+    ) VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+    ON CONFLICT (connection_id, month, model) DO UPDATE SET
+        calls              = calls + 1,
+        input_tokens       = input_tokens + excluded.input_tokens,
+        output_tokens      = output_tokens + excluded.output_tokens,
+        cache_read_tokens  = cache_read_tokens + excluded.cache_read_tokens,
+        cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+        priced_calls       = priced_calls + excluded.priced_calls,
+        unpriced_calls     = unpriced_calls + excluded.unpriced_calls,
+        cost_microdollars  = cost_microdollars + excluded.cost_microdollars,
+        first_at_ms        = MIN(first_at_ms, excluded.first_at_ms)";
+
 const SELECT_BUCKETS: &str = "
     SELECT month, model, completed, failed, cancelled,
            input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
            priced_requests, unpriced_requests, cost_microdollars, first_at_ms
     FROM usage_totals WHERE connection_id = ?1";
+
+const SELECT_INTERNAL_BUCKETS: &str = "
+    SELECT month, model, calls,
+           input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+           priced_calls, unpriced_calls, cost_microdollars, first_at_ms
+    FROM usage_internal_totals WHERE connection_id = ?1";
 
 // ── Wire types ────────────────────────────────────────────────────────────────
 
@@ -118,12 +165,26 @@ pub struct CostTotals {
     pub unpriced_models: Vec<String>,
 }
 
+/// The gateway's own calls on an account for the requests it served, such as
+/// summarising a long conversation. Counted from the same finished rows and
+/// kept apart from the client requests above: nothing here is in `requests`,
+/// `tokens` or `cost` of the same period. In `cost`, the `*_requests` figures
+/// count calls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InternalUsage {
+    pub calls: u64,
+    pub tokens: TokenTotals,
+    pub cost: CostTotals,
+}
+
 /// One window of usage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UsagePeriod {
     pub requests: RequestCounts,
     pub tokens: TokenTotals,
     pub cost: CostTotals,
+    /// The gateway's own calls on this account in the same window.
+    pub internal: InternalUsage,
 }
 
 /// What this gateway counted for an account, with its provenance and scope.
@@ -188,6 +249,22 @@ struct Delta {
     cost: u64,
 }
 
+/// What a summary call the gateway made adds to the totals of the connection
+/// it ran on.
+struct InternalDelta {
+    connection_id: String,
+    month: i64,
+    model: String,
+    started_at_ms: i64,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    priced: u64,
+    unpriced: u64,
+    cost: u64,
+}
+
 /// True when the row shows the request reached `stage` on its final attempt.
 /// Transitions accumulate across retries, so only those after the last
 /// `AccountReserved` belong to the connection the row names. A row written
@@ -222,7 +299,7 @@ fn month_start_ms(month: i64) -> i64 {
         .map_or(0, |t| t.timestamp_millis())
 }
 
-fn model_key(model: &str) -> String {
+pub(super) fn model_key(model: &str) -> String {
     let model = model.trim();
     if model.is_empty() {
         UNKNOWN_MODEL.to_owned()
@@ -234,6 +311,11 @@ fn model_key(model: &str) -> String {
 /// The totals entry a finished row adds, or `None` when it says nothing about
 /// an account (see the module docs).
 fn delta(r: &RequestRecord) -> Option<Delta> {
+    // A replay (response cache, deduplicated follower) used no upstream, whatever
+    // connection or transitions its row carries.
+    if r.replayed() {
+        return None;
+    }
     let connection_id = r.connection_id.as_deref().filter(|c| !c.is_empty())?;
     let outcome = Outcome::of(&r.status)?;
     if !reached(r, &outcome.stage()) {
@@ -267,37 +349,78 @@ fn delta(r: &RequestRecord) -> Option<Delta> {
     })
 }
 
+/// The internal-call entry a finished row adds: the summary the gateway made
+/// for it, on the connection that summary used, whatever became of the request
+/// itself (a replayed request still paid for a summary made before it was
+/// replayed). A reused or skipped summary made no call and adds nothing.
+fn internal_delta(r: &RequestRecord) -> Option<InternalDelta> {
+    let summary = r.optimization.as_ref()?.summary.as_ref()?;
+    if !matches!(summary.status.as_str(), "completed" | "failed") {
+        return None;
+    }
+    let connection_id = summary.connection_id.as_deref().filter(|c| !c.is_empty())?;
+    let input = summary.input_tokens.unwrap_or(0);
+    let output = summary.output_tokens.unwrap_or(0);
+    let reported = input.saturating_add(output) > 0;
+    let (priced, unpriced, cost) = match (reported, summary.cost_microdollars) {
+        (true, Some(cost)) => (1, 0, cost),
+        (true, None) => (0, 1, 0),
+        (false, _) => (0, 0, 0),
+    };
+    Some(InternalDelta {
+        connection_id: connection_id.to_owned(),
+        month: month_of(r.started_at_ms),
+        model: model_key(&summary.model),
+        started_at_ms: r.started_at_ms,
+        input,
+        output,
+        cache_read: summary.cache_read_tokens.unwrap_or(0),
+        cache_write: summary.cache_write_tokens.unwrap_or(0),
+        priced,
+        unpriced,
+        cost,
+    })
+}
+
 fn db(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-/// The model the row is filed under: its own, unless the connection already
-/// has [`MAX_MODELS_PER_MONTH`] others this month.
-fn bucket_model(tx: &Transaction<'_>, d: &Delta) -> rusqlite::Result<String> {
+/// The model a row is filed under in `table`: its own, unless the connection
+/// already has [`MAX_MODELS_PER_MONTH`] others this month.
+fn bucket_model(
+    tx: &Transaction<'_>,
+    table: &str,
+    connection_id: &str,
+    month: i64,
+    model: &str,
+) -> rusqlite::Result<String> {
     let known: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM usage_totals
-                        WHERE connection_id = ?1 AND month = ?2 AND model = ?3)",
-        params![d.connection_id, d.month, d.model],
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM {table}
+                            WHERE connection_id = ?1 AND month = ?2 AND model = ?3)"
+        ),
+        params![connection_id, month, model],
         |row| row.get(0),
     )?;
     if known {
-        return Ok(d.model.clone());
+        return Ok(model.to_owned());
     }
     let kept: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM usage_totals WHERE connection_id = ?1 AND month = ?2",
-        params![d.connection_id, d.month],
+        &format!("SELECT COUNT(*) FROM {table} WHERE connection_id = ?1 AND month = ?2"),
+        params![connection_id, month],
         |row| row.get(0),
     )?;
     Ok(if kept >= MAX_MODELS_PER_MONTH {
         OTHER_MODEL.to_owned()
     } else {
-        d.model.clone()
+        model.to_owned()
     })
 }
 
 /// Add a finished row to the totals. Callers go through [`settle_once`].
 fn settle(tx: &Transaction<'_>, d: &Delta) -> rusqlite::Result<()> {
-    let model = bucket_model(tx, d)?;
+    let model = bucket_model(tx, ROOT_TABLE, &d.connection_id, d.month, &d.model)?;
     tx.execute(
         UPSERT,
         params![
@@ -320,6 +443,28 @@ fn settle(tx: &Transaction<'_>, d: &Delta) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Add a summary call to the internal totals. Callers go through [`settle_once`].
+fn settle_internal(tx: &Transaction<'_>, d: &InternalDelta) -> rusqlite::Result<()> {
+    let model = bucket_model(tx, INTERNAL_TABLE, &d.connection_id, d.month, &d.model)?;
+    tx.execute(
+        UPSERT_INTERNAL,
+        params![
+            d.connection_id,
+            d.month,
+            model,
+            db(d.input),
+            db(d.output),
+            db(d.cache_read),
+            db(d.cache_write),
+            db(d.priced),
+            db(d.unpriced),
+            db(d.cost),
+            d.started_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
 /// Settle a finished row into the totals exactly once. The `usage_settled`
 /// marker is claimed in the same transaction as the addition, so a repeated
 /// call (a second `finish`, a rewritten row, a restart) adds nothing.
@@ -329,8 +474,13 @@ pub(super) fn settle_once(tx: &Transaction<'_>, r: &RequestRecord) -> rusqlite::
         [&r.request_id],
     )?;
     if claimed == 1 {
+        // Both additions share the claim above, so a request and the summary
+        // made for it are counted together, once.
         if let Some(d) = delta(r) {
             settle(tx, &d)?;
+        }
+        if let Some(d) = internal_delta(r) {
+            settle_internal(tx, &d)?;
         }
     }
     Ok(())
@@ -424,6 +574,20 @@ struct Bucket {
     first_at_ms: i64,
 }
 
+struct InternalBucket {
+    month: i64,
+    model: String,
+    calls: u64,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    priced: u64,
+    unpriced: u64,
+    cost: u64,
+    first_at_ms: i64,
+}
+
 fn count(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<u64> {
     Ok(u64::try_from(row.get::<_, i64>(idx)?).unwrap_or(0))
 }
@@ -446,6 +610,22 @@ fn bucket(row: &rusqlite::Row<'_>) -> rusqlite::Result<Bucket> {
     })
 }
 
+fn internal_bucket(row: &rusqlite::Row<'_>) -> rusqlite::Result<InternalBucket> {
+    Ok(InternalBucket {
+        month: row.get(0)?,
+        model: row.get(1)?,
+        calls: count(row, 2)?,
+        input: count(row, 3)?,
+        output: count(row, 4)?,
+        cache_read: count(row, 5)?,
+        cache_write: count(row, 6)?,
+        priced: count(row, 7)?,
+        unpriced: count(row, 8)?,
+        cost: count(row, 9)?,
+        first_at_ms: row.get(10)?,
+    })
+}
+
 #[derive(Default)]
 struct Sum {
     completed: u64,
@@ -459,6 +639,7 @@ struct Sum {
     unpriced: u64,
     cost: u64,
     unpriced_by_model: BTreeMap<String, u64>,
+    internal: InternalSum,
 }
 
 impl Sum {
@@ -480,10 +661,6 @@ impl Sum {
     }
 
     fn into_period(self) -> UsagePeriod {
-        let mut models: Vec<(String, u64)> = self.unpriced_by_model.into_iter().collect();
-        // Most requests first; the stable sort keeps ties in name order.
-        models.sort_by(|a, b| b.1.cmp(&a.1));
-        models.truncate(MAX_UNPRICED_MODELS);
         UsagePeriod {
             requests: RequestCounts {
                 completed: self.completed,
@@ -501,10 +678,70 @@ impl Sum {
                 estimated_microdollars: (self.priced > 0).then_some(self.cost),
                 priced_requests: self.priced,
                 unpriced_requests: self.unpriced,
-                unpriced_models: models.into_iter().map(|(model, _)| model).collect(),
+                unpriced_models: top_models(self.unpriced_by_model),
+            },
+            internal: self.internal.into_usage(),
+        }
+    }
+}
+
+/// Running totals of the gateway's own calls over a window.
+#[derive(Default)]
+struct InternalSum {
+    calls: u64,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    priced: u64,
+    unpriced: u64,
+    cost: u64,
+    unpriced_by_model: BTreeMap<String, u64>,
+}
+
+impl InternalSum {
+    fn add(&mut self, b: &InternalBucket) {
+        self.calls = self.calls.saturating_add(b.calls);
+        self.input = self.input.saturating_add(b.input);
+        self.output = self.output.saturating_add(b.output);
+        self.cache_read = self.cache_read.saturating_add(b.cache_read);
+        self.cache_write = self.cache_write.saturating_add(b.cache_write);
+        self.priced = self.priced.saturating_add(b.priced);
+        self.unpriced = self.unpriced.saturating_add(b.unpriced);
+        self.cost = self.cost.saturating_add(b.cost);
+        if b.unpriced > 0 {
+            let n = self.unpriced_by_model.entry(b.model.clone()).or_insert(0);
+            *n = n.saturating_add(b.unpriced);
+        }
+    }
+
+    fn into_usage(self) -> InternalUsage {
+        InternalUsage {
+            calls: self.calls,
+            tokens: TokenTotals {
+                input: self.input,
+                output: self.output,
+                cache_read: self.cache_read,
+                cache_write: self.cache_write,
+            },
+            cost: CostTotals {
+                currency: "USD",
+                estimated_microdollars: (self.priced > 0).then_some(self.cost),
+                priced_requests: self.priced,
+                unpriced_requests: self.unpriced,
+                unpriced_models: top_models(self.unpriced_by_model),
             },
         }
     }
+}
+
+/// The models with the most unpriced requests, at most [`MAX_UNPRICED_MODELS`].
+fn top_models(unpriced_by_model: BTreeMap<String, u64>) -> Vec<String> {
+    let mut models: Vec<(String, u64)> = unpriced_by_model.into_iter().collect();
+    // Most requests first; the stable sort keeps ties in name order.
+    models.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+    models.truncate(MAX_UNPRICED_MODELS);
+    models.into_iter().map(|(model, _)| model).collect()
 }
 
 /// Totals for the connections that make up one account. Reads the few rows of
@@ -519,6 +756,7 @@ pub(super) fn local_usage(
     let mut month = Sum::default();
     let mut since: Option<i64> = None;
     let mut statement = conn.prepare(SELECT_BUCKETS)?;
+    let mut internal_statement = conn.prepare(SELECT_INTERNAL_BUCKETS)?;
     let mut seen = HashSet::new();
     for id in connection_ids.iter().copied().filter(|id| seen.insert(*id)) {
         for row in statement.query_map([id], bucket)? {
@@ -527,6 +765,14 @@ pub(super) fn local_usage(
             all_time.add(&b);
             if b.month == current {
                 month.add(&b);
+            }
+        }
+        for row in internal_statement.query_map([id], internal_bucket)? {
+            let b = row?;
+            since = Some(since.map_or(b.first_at_ms, |s| s.min(b.first_at_ms)));
+            all_time.internal.add(&b);
+            if b.month == current {
+                month.internal.add(&b);
             }
         }
     }
@@ -542,7 +788,7 @@ pub(super) fn local_usage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handlers::requests::RequestLog;
+    use crate::handlers::requests::{RequestLog, ResponseTiming};
     use vkdg_core::pricing::{BilledTokens, ModelPrice};
 
     const OPUS: &str = "claude-opus-5-5";
@@ -627,6 +873,11 @@ mod tests {
             cache_read_tokens: None,
             cache_write_tokens: None,
             context_usage_pct: None,
+            optimization: None,
+            session_ref: None,
+            model_requested: None,
+            ttfb_ms: None,
+            ttft_ms: None,
         }
     }
 
@@ -649,7 +900,15 @@ mod tests {
         billed: BilledTokens,
         price: Option<&ModelPrice>,
     ) {
-        log.finish(id, billed, Some(status), price, None, None);
+        log.finish(
+            id,
+            billed,
+            Some(status),
+            price,
+            None,
+            None,
+            ResponseTiming::default(),
+        );
     }
 
     fn usage(log: &RequestLog, connections: &[&str]) -> LocalUsage {
@@ -1118,5 +1377,247 @@ mod tests {
             .cost
             .unpriced_models
             .contains(&OTHER_MODEL.to_owned()));
+    }
+
+    // A replay's row can look exactly like an upstream one (it may name a
+    // connection and carry every upstream transition) and its body repeats the
+    // usage frames of the call that produced it. Neither makes it the account's
+    // usage: counting it would bill one upstream call once per cache hit.
+    #[test]
+    fn replayed_responses_are_never_account_usage() {
+        use vkdg_core::efficiency::{DeliverySource, OptimizationReport};
+        let log = RequestLog::new();
+        let price = opus_price();
+        for (id, delivery) in [
+            ("cache", DeliverySource::ResponseCache),
+            ("follower", DeliverySource::Deduplicated),
+            ("origin", DeliverySource::Upstream),
+        ] {
+            let mut r = row(
+                id,
+                Some("acct"),
+                OPUS,
+                STATUS_PENDING,
+                Some(UPSTREAM),
+                at(2026, 12, 1),
+            );
+            r.optimization = Some(OptimizationReport {
+                delivery,
+                ..OptimizationReport::default()
+            });
+            log.push(&r);
+            end(&log, id, "completed", tokens(1000, 100), Some(&price));
+        }
+
+        let u = usage(&log, &["acct"]);
+        assert_eq!(
+            u.all_time.requests,
+            counts(1, 0, 0),
+            "only the upstream call counts"
+        );
+        assert_eq!(
+            (u.all_time.tokens.input, u.all_time.tokens.output),
+            (1000, 100)
+        );
+        assert_eq!(u.all_time.cost.priced_requests, 1);
+    }
+
+    /// A summary call as the pipeline reports it.
+    fn summary(
+        connection: &str,
+        model: &str,
+        status: &str,
+        extra: serde_json::Value,
+    ) -> vkdg_core::efficiency::SummaryOutcome {
+        let mut outcome = serde_json::json!({
+            "model": model, "connection_id": connection, "status": status, "latency_ms": 700
+        });
+        if let (Some(base), serde_json::Value::Object(extra)) = (outcome.as_object_mut(), extra) {
+            base.extend(extra);
+        }
+        serde_json::from_value(outcome).expect("summary outcome")
+    }
+
+    /// One settled request on `acct` whose delivery was `delivery` and for which
+    /// the gateway made `summary`.
+    fn with_summary(
+        log: &RequestLog,
+        id: &str,
+        delivery: vkdg_core::efficiency::DeliverySource,
+        summary: vkdg_core::efficiency::SummaryOutcome,
+        at_ms: i64,
+    ) {
+        use vkdg_core::efficiency::OptimizationReport;
+        let mut r = row(
+            id,
+            Some("acct"),
+            OPUS,
+            STATUS_PENDING,
+            Some(UPSTREAM),
+            at_ms,
+        );
+        r.optimization = Some(OptimizationReport {
+            delivery,
+            summary: Some(summary),
+            ..OptimizationReport::default()
+        });
+        log.push(&r);
+        end(log, id, "completed", tokens(1000, 100), Some(&opus_price()));
+    }
+
+    // Refutes: summary usage folded into the request's own tokens or cost,
+    // charged to the request's connection instead of the one the summary ran
+    // on, lost because the request was itself a replay, or counted twice.
+    #[test]
+    fn a_summary_is_the_usage_of_the_connection_it_ran_on_counted_once() {
+        use serde_json::json;
+        use vkdg_core::efficiency::DeliverySource;
+        let first = || {
+            summary(
+                "summarizer",
+                "haiku-4-5",
+                "completed",
+                json!({
+                    "input_tokens": 8_000, "output_tokens": 600,
+                    "cache_read_tokens": 5_000, "cache_write_tokens": 100,
+                    "cost_microdollars": 1_200
+                }),
+            )
+        };
+        let (dir, path) = temp_db();
+        {
+            let log = RequestLog::open(&path, 100).unwrap();
+            with_summary(
+                &log,
+                "r1",
+                DeliverySource::Upstream,
+                first(),
+                at(2026, 12, 1),
+            );
+            // A replayed request: its own usage is nobody's, but the summary
+            // made before it was replayed was still spent.
+            let replay_summary = summary(
+                "summarizer",
+                "haiku-4-5",
+                "completed",
+                json!({"input_tokens": 2_000, "output_tokens": 100, "cost_microdollars": 300}),
+            );
+            with_summary(
+                &log,
+                "r2",
+                DeliverySource::ResponseCache,
+                replay_summary,
+                at(2026, 12, 2),
+            );
+            // The same request written and settled again changes nothing.
+            with_summary(
+                &log,
+                "r1",
+                DeliverySource::Upstream,
+                first(),
+                at(2026, 12, 1),
+            );
+        }
+        for _ in 0..2 {
+            let log = RequestLog::open(&path, 100).unwrap();
+            let acct = usage(&log, &["acct"]);
+            assert_eq!(acct.all_time.requests, counts(1, 0, 0), "r2 was a replay");
+            assert_eq!(
+                (acct.all_time.tokens.input, acct.all_time.tokens.output),
+                (1000, 100),
+                "the request's own usage excludes its summary"
+            );
+            assert_eq!(acct.all_time.cost.estimated_microdollars, Some(6_000));
+            assert_eq!(acct.all_time.internal.calls, 0, "acct ran no summary");
+
+            let summarizer = usage(&log, &["summarizer"]);
+            assert_eq!(
+                summarizer.all_time.requests,
+                counts(0, 0, 0),
+                "the summarizer served no client request"
+            );
+            let i = &summarizer.all_time.internal;
+            assert_eq!(i.calls, 2);
+            assert_eq!(
+                (
+                    i.tokens.input,
+                    i.tokens.output,
+                    i.tokens.cache_read,
+                    i.tokens.cache_write
+                ),
+                (10_000, 700, 5_000, 100)
+            );
+            assert_eq!(
+                (
+                    i.cost.estimated_microdollars,
+                    i.cost.priced_requests,
+                    i.cost.unpriced_requests
+                ),
+                (Some(1_500), 2, 0)
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Refutes: charging a reused or skipped summary (its usage belongs to the
+    // call that produced it), hiding a failed call's reported usage, a cost
+    // invented for an unpriced model, and a summary with no connection landing
+    // on some account.
+    #[test]
+    fn only_summaries_that_called_a_connection_count_and_unpriced_ones_stay_unknown() {
+        use serde_json::json;
+        use vkdg_core::efficiency::DeliverySource;
+        let log = RequestLog::new();
+        let stale = json!({"input_tokens": 100, "output_tokens": 10, "cost_microdollars": 50});
+        let cases = [
+            ("completed", "completed", stale.clone()),
+            ("failed-usage", "failed", json!({"input_tokens": 40})),
+            ("failed-silent", "failed", json!({})),
+            ("cached", "cached", stale),
+            ("skipped", "skipped", json!({})),
+            (
+                "no-connection",
+                "completed",
+                json!({"connection_id": null, "input_tokens": 9}),
+            ),
+        ];
+        for (id, status, extra) in cases {
+            let outcome = summary("s", "haiku", status, extra);
+            with_summary(&log, id, DeliverySource::Upstream, outcome, at(2026, 12, 1));
+        }
+
+        let i = usage(&log, &["s"]).all_time.internal;
+        assert_eq!(i.calls, 3, "completed, failed with usage, failed without");
+        assert_eq!((i.tokens.input, i.tokens.output), (140, 10));
+        assert_eq!(i.cost.estimated_microdollars, Some(50));
+        assert_eq!((i.cost.priced_requests, i.cost.unpriced_requests), (1, 1));
+        assert_eq!(i.cost.unpriced_models, ["haiku"]);
+        assert_eq!(
+            usage(&log, &["acct"]).all_time.internal.calls,
+            0,
+            "a summary with no connection is not any account's"
+        );
+    }
+
+    // `month` is the current UTC month for internal calls as it is for requests.
+    #[test]
+    fn internal_usage_has_its_own_month_window() {
+        use serde_json::json;
+        use vkdg_core::efficiency::DeliverySource;
+        let log = RequestLog::new();
+        for (id, input, day) in [("nov", 10, at(2026, 11, 30)), ("dec", 20, at(2026, 12, 2))] {
+            let outcome = summary(
+                "s",
+                "haiku",
+                "completed",
+                json!({"input_tokens": input, "output_tokens": 1, "cost_microdollars": 5}),
+            );
+            with_summary(&log, id, DeliverySource::Upstream, outcome, day);
+        }
+        let u = usage(&log, &["s"]);
+        assert_eq!(u.all_time.internal.calls, 2);
+        assert_eq!(u.month.internal.calls, 1);
+        assert_eq!(u.month.internal.tokens.input, 20);
+        assert_eq!(u.since_ms, Some(at(2026, 11, 30)));
     }
 }

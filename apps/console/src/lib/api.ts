@@ -4,6 +4,25 @@
 
 const BASE = import.meta.env.VITE_ADMIN_URL ?? '';
 
+/**
+ * A failed admin call. `message` is the server's own text (or `HTTP <status>`),
+ * so existing handlers keep working; `code` and `details` let a screen react to
+ * a specific refusal, such as a stale revision, in the user's language.
+ */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string | null;
+  readonly details: unknown;
+
+  constructor(message: string, status: number, code: string | null = null, details: unknown = null) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
+
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
   const r = await fetch(`${BASE}${path}`, {
     method,
@@ -13,10 +32,13 @@ async function req<T>(method: string, path: string, body?: unknown): Promise<T> 
   });
   if (!r.ok) {
     const err: unknown = await r.json().catch(() => null);
-    const message = err && typeof err === 'object' && 'message' in err && typeof err.message === 'string'
-      ? err.message
-      : `HTTP ${r.status}`;
-    throw new Error(message);
+    const fields: Record<string, unknown> = err && typeof err === 'object' ? (err as Record<string, unknown>) : {};
+    throw new ApiError(
+      typeof fields.message === 'string' ? fields.message : `HTTP ${r.status}`,
+      r.status,
+      typeof fields.code === 'string' ? fields.code : null,
+      fields.details ?? null,
+    );
   }
   // DELETE endpoints answer 204 with no body.
   if (r.status === 204) return undefined as T;
@@ -348,9 +370,271 @@ export interface RequestSummary {
   cache_write_tokens?: number | null;
   /** Kiro context window usage (0–100+%). Only present for Kiro-backed requests. */
   context_usage_pct?: number | null;
+  /**
+   * What the gateway did besides forwarding the request: where the response
+   * came from, cache and dedup outcomes, compression, summarisation. Absent
+   * for a plain upstream request and for rows written by an older gateway.
+   */
+  optimization?: OptimizationReport | null;
+  /** Short hash of the conversation (never the client's own session id). */
+  session_ref?: string | null;
+  /** The model name exactly as the client sent it. */
+  model_requested?: string | null;
+  /** Milliseconds to the first response-body bytes. Measured; absent when no body was sent. */
+  ttfb_ms?: number | null;
+  /** Milliseconds to the first streamed content. Measured; absent for responses that were not streamed. */
+  ttft_ms?: number | null;
 }
 
 export type RequestStatusFilter = 'all' | 'completed' | 'cancelled' | 'failed';
+
+// ── Efficiency ─────────────────────────────────────────────────────────────
+
+/** Where a response came from. A replay carries no provider usage of its own. */
+export type DeliverySource = 'upstream' | 'response_cache' | 'deduplicated';
+export type CacheOutcome = 'hit' | 'miss' | 'bypass' | 'stored';
+export type DedupOutcome = 'leader' | 'follower' | 'timed_out' | 'leader_cancelled' | 'bypass';
+
+/** Bytes are counted by the gateway; tokens are the compressor's estimate, not the provider's count. */
+export interface CompressionOutcome {
+  strategy: string;
+  input_bytes_before: number;
+  input_bytes_after: number;
+  estimated_tokens_before: number;
+  estimated_tokens_after: number;
+  messages_before: number;
+  messages_after: number;
+  lossless: boolean;
+  elapsed_us: number;
+}
+
+/** A summarisation call the gateway made: extra spend, never part of the request's own usage. */
+export interface SummaryOutcome {
+  model: string;
+  connection_id: string | null;
+  /** `completed`, `failed`, `cached` (reused, no new call) or `skipped`. */
+  status: string;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read_tokens: number | null;
+  cache_write_tokens: number | null;
+  cost_microdollars: number | null;
+  latency_ms: number;
+  error_code: string | null;
+}
+
+export interface OptimizationReport {
+  delivery: DeliverySource;
+  cache: CacheOutcome | null;
+  cache_bypass_reason: string | null;
+  dedup: DedupOutcome | null;
+  dedup_wait_ms: number | null;
+  compression: CompressionOutcome | null;
+  summary: SummaryOutcome | null;
+}
+
+export interface ResponseCacheConfig {
+  enabled: boolean;
+  /** `null` keeps the cache in memory. */
+  path: string | null;
+  ttl_secs: number;
+  max_entries: number;
+  max_body_bytes: number;
+  max_bytes: number;
+}
+
+export interface DedupConfig {
+  enabled: boolean;
+  wait_timeout_ms: number;
+  max_in_flight: number;
+  max_response_bytes: number;
+}
+
+export interface CompressionConfig {
+  enabled: boolean;
+  min_chars: number;
+  max_state_entries: number;
+  max_state_bytes: number;
+  state_ttl_secs: number;
+}
+
+export type CompactionStrategy = 'truncate' | 'summarize';
+
+export interface SummaryConfig {
+  model: string;
+  max_tokens: number;
+  timeout_ms: number;
+  max_input_bytes: number;
+  max_concurrent: number;
+}
+
+export interface CompactionConfig {
+  enabled: boolean;
+  trigger_tokens: number;
+  target_tokens: number;
+  keep_recent_turns: number;
+  strategy: CompactionStrategy;
+  summary: SummaryConfig;
+}
+
+export interface EfficiencyConfig {
+  response_cache: ResponseCacheConfig;
+  dedup: DedupConfig;
+  compression: CompressionConfig;
+  compaction: CompactionConfig;
+}
+
+/** `file`: the config file's policy. `admin`: an override saved from the console. */
+export type EfficiencySource = 'file' | 'admin';
+
+export interface EfficiencySettings {
+  /** Counts accepted changes; a change names the revision it was edited from. */
+  revision: number;
+  source: EfficiencySource;
+  config: EfficiencyConfig;
+}
+
+export interface EfficiencyView extends EfficiencySettings {
+  /** `false` when the gateway has no control to change the policy: the view is the config file, read-only. */
+  editable: boolean;
+}
+
+/** Percentiles over the rows that measured the value; `samples: 0` means unmeasured and every percentile is `null`. */
+export interface Percentiles {
+  samples: number;
+  p50: number | null;
+  p95: number | null;
+  p99: number | null;
+}
+
+export interface DeliveryCounts {
+  upstream: number;
+  response_cache: number;
+  deduplicated: number;
+}
+
+export interface EfficiencyCacheStats {
+  hits: number;
+  misses: number;
+  stored: number;
+  bypassed: number;
+  /** hits / (hits + misses + stored); `null` when nothing was looked up. */
+  hit_rate: number | null;
+}
+
+export interface EfficiencyDedupStats {
+  leaders: number;
+  followers: number;
+  timed_out: number;
+  leader_cancelled: number;
+  bypassed: number;
+  follower_rate: number | null;
+  wait_ms: Percentiles;
+}
+
+export interface EfficiencyCost {
+  currency: 'USD';
+  /** Sum over the priced ones only; `null` (never 0) when none was priced. */
+  estimated_microdollars: number | null;
+  priced: number;
+  /** Reported tokens for a model with no list price: unknown, not free. */
+  unpriced: number;
+}
+
+/** What the provider reported, over the requests an upstream call served. */
+export interface EfficiencyProviderStats {
+  reported_requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  /** cache_read_tokens / input_tokens; `null` when nothing was reported. */
+  cached_input_share: number | null;
+  cost: EfficiencyCost;
+}
+
+/** The gateway's own measurement: bytes are counted, tokens are an estimate. */
+export interface EfficiencyCompressionStats {
+  requests: number;
+  lossless_requests: number;
+  lossy_requests: number;
+  bytes_before: number;
+  bytes_after: number;
+  bytes_saved: number;
+  estimated_tokens_before: number;
+  estimated_tokens_after: number;
+  estimated_tokens_saved: number;
+  messages_removed: number;
+  elapsed_us_total: number;
+}
+
+/** Summarisation calls: extra spend, kept apart from the requests' own usage. */
+export interface EfficiencySummaryStats {
+  requests: number;
+  completed: number;
+  failed: number;
+  cached: number;
+  skipped: number;
+  other: number;
+  /** Summaries that reached the model; only these carry tokens, cost and latency. */
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  cost: EfficiencyCost;
+  latency_ms: Percentiles;
+}
+
+/** Everything measured for one set of rows: the whole window, one model or one session. */
+export interface EfficiencyRollup {
+  requests: number;
+  delivery: DeliveryCounts;
+  cache: EfficiencyCacheStats;
+  dedup: EfficiencyDedupStats;
+  provider: EfficiencyProviderStats;
+  compression: EfficiencyCompressionStats;
+  summary: EfficiencySummaryStats;
+  latency_ms: Percentiles;
+  ttfb_ms: Percentiles;
+  ttft_ms: Percentiles;
+}
+
+export interface EfficiencyGroup extends EfficiencyRollup {
+  /** The model name, or a session reference. */
+  key: string;
+}
+
+export interface EfficiencyGroups {
+  total: number;
+  omitted: number;
+  unassigned_requests: number;
+  items: EfficiencyGroup[];
+}
+
+export interface EfficiencyStats {
+  /** Counted from this gateway's own request history, not from the provider. */
+  source: 'gateway_requests';
+  window: {
+    requests: number;
+    limit: number;
+    /** Older finished rows exist beyond the window. */
+    truncated: boolean;
+    since_ms: number | null;
+    until_ms: number | null;
+  };
+  totals: EfficiencyRollup;
+  latency_by_delivery: Record<DeliverySource, Percentiles>;
+  cache_bypass_reasons: { label: string; requests: number }[];
+  compression_strategies: {
+    strategy: string;
+    requests: number;
+    bytes_saved: number;
+    estimated_tokens_saved: number;
+  }[];
+  by_model: EfficiencyGroups;
+  by_session: EfficiencyGroups;
+}
 
 /** Strategies a combo can run. Snake-case strings; `scored`/`fusion` carry fields. */
 export type ComboStrategy =
@@ -482,4 +766,22 @@ export const api = {
     }),
   removePlugin: (name: string) =>
     req<void>('DELETE', `/admin/v1/plugins/${encodeURIComponent(name)}`),
+  efficiencyConfig: () =>
+    req<EfficiencyView>('GET', '/admin/v1/efficiency/config'),
+  /** Replaces the policy. 409 `revision_conflict` carries the live settings in `details`. */
+  saveEfficiencyConfig: (expectedRevision: number, config: EfficiencyConfig) =>
+    req<EfficiencyView>('PUT', '/admin/v1/efficiency/config', {
+      expected_revision: expectedRevision,
+      config,
+    }),
+  /** Drops the console override so the config file's policy applies again. */
+  clearEfficiencyOverride: (expectedRevision: number) =>
+    req<EfficiencyView>('DELETE', `/admin/v1/efficiency/config?expected_revision=${expectedRevision}`),
+  /** Drops one tenant's cached responses; no other tenant is touched. */
+  invalidateResponseCache: (tenantId: string) =>
+    req<{ tenant_id: string; removed: number }>('POST', '/admin/v1/efficiency/cache/invalidate', {
+      tenant_id: tenantId,
+    }),
+  efficiencyStats: (limit = 2000, groupLimit = 10) =>
+    req<EfficiencyStats>('GET', `/admin/v1/efficiency/stats?limit=${limit}&group_limit=${groupLimit}`),
 };

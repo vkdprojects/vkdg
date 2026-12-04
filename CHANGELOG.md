@@ -43,9 +43,6 @@ Versioning: [Semantic Versioning](https://semver.org/).
 - **Cache for models without `temperature`:** `response_cache.unset_temperature_models` lets listed
   models (Claude 5.x reject `temperature`) use the exact cache and dedup without it. Opt-in per model;
   it replays one sampled answer.
-- **Compressed request bodies:** the data-plane endpoints decode `Content-Encoding` gzip, deflate (zlib)
-  and zstd with limits on both the wire and the decoded size. This saves upload bandwidth and time,
-  not tokens or cost; request history records wire and decoded sizes when a client sends one.
 - **Efficiency policies (opt-in, off by default):** an `efficiency` config block, editable from
   the console Efficiency page, with four independent policies.
   - *Exact response cache:* replays a stored answer for a byte-identical, deterministic

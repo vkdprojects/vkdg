@@ -2,13 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tokio::sync::watch;
-use vkdg_connections::{AuthKind, ConnectionConfig, ProviderKind, SpendLimit};
+use vkdg_connections::{AuthKind, ConnectionConfig, ProviderKind, SpendLimits};
 use vkdg_core::net::{parse_ip_list, IpRules};
 use vkdg_core::{CapabilitySet, ConnectionId};
 use vkdg_routing::{RouteConfig, RouteId, StrategyKind, Tier};
 
 use crate::error::ConfigError;
-use crate::schema::{GatewayConfig, LimitsDef, ObserveDef};
+use crate::schema::{GatewayConfig, LimitsDef, ObserveDef, SpendLimitDef};
 
 /// Immutable validated configuration snapshot.
 /// Version monotonically increases with each reload.
@@ -18,9 +18,10 @@ pub struct ConfigSnapshot {
     pub version: u64,
     pub gateway: Arc<GatewayConfig>,
     pub connections: Arc<Vec<ConnectionConfig>>,
-    /// Spend caps by connection id, checked here. The data plane applies them to
-    /// the live catalog's spend tracker on every reload.
-    pub spend_limits: Arc<HashMap<ConnectionId, SpendLimit>>,
+    /// Spend limits by connection id, checked here. The data plane applies them to
+    /// the live catalog's spend tracker on every reload. Only connections that
+    /// have at least one limit are present.
+    pub spend_limits: Arc<HashMap<ConnectionId, SpendLimits>>,
     pub routes: Arc<Vec<RouteConfig>>,
     pub limits: Arc<LimitsDef>,
     /// `limits.ip_allowlist`/`ip_blocklist`, parsed once at load.
@@ -180,21 +181,21 @@ fn build_connections(cfg: &GatewayConfig) -> Result<Vec<ConnectionConfig>, Confi
     Ok(out)
 }
 
-/// The spend caps of the connections that have one, checked. A bad number names
-/// its connection and field; nothing is clamped or ignored, because a cap that
-/// quietly does not apply is worse than a refused config.
+/// The spend limits of the connections that have any, checked. A bad number names
+/// its connection and the period at fault; nothing is clamped or ignored, because
+/// a limit that quietly does not apply is worse than a refused config.
 fn build_spend_limits(
     cfg: &GatewayConfig,
-) -> Result<HashMap<ConnectionId, SpendLimit>, ConfigError> {
+) -> Result<HashMap<ConnectionId, SpendLimits>, ConfigError> {
     let mut out = HashMap::new();
     for def in &cfg.connections {
-        let Some(spend) = &def.spend_limit else {
+        if def.spend_limits.is_empty() {
             continue;
-        };
-        let limit = SpendLimit::new(spend.usd, spend.window_hours).map_err(|reason| {
-            ConfigError::Validation(format!("connection '{}': spend_limit: {reason}", def.id))
+        }
+        let limits = SpendLimitDef::build_all(&def.spend_limits).map_err(|reason| {
+            ConfigError::Validation(format!("connection '{}': spend_limits: {reason}", def.id))
         })?;
-        out.insert(ConnectionId(def.id.clone()), limit);
+        out.insert(ConnectionId(def.id.clone()), limits);
     }
     Ok(out)
 }
@@ -358,6 +359,7 @@ fn parse_strategy(s: &str) -> Option<StrategyKind> {
 mod tests {
     use super::*;
     use crate::schema::{ConnectionDef, SpendLimitDef};
+    use vkdg_connections::SpendPeriod;
 
     #[test]
     fn plugin_provider_id_resolves_to_its_own_adapter() {
@@ -562,93 +564,129 @@ mod tests {
         )
     }
 
-    // Plausible wrong impl: `spend_limit` accepted by serde but never reaching the snapshot
-    // (the cap parses and silently does nothing), or a default window other than 24 hours.
+    // Plausible wrong impl: `spend_limits` accepted by serde but never reaching the snapshot (the
+    // limits parse and silently do nothing), a period attached to the wrong amount, or the amount
+    // truncated instead of rounded to whole microdollars.
     #[test]
-    fn a_spend_limit_reaches_the_snapshot_with_its_window() {
+    fn spend_limits_reach_the_snapshot_by_period() {
         let yaml = format!(
             "{}{}{}",
-            conn_with("capped", "    spend_limit: { usd: 25 }\n"),
-            "  - id: weekly\n    provider: anthropic\n    auth: { type: api_key, env_var: K }\n    models: [\"claude-*\"]\n    spend_limit: { usd: 0.5, window_hours: 168 }\n",
+            conn_with(
+                "capped",
+                "    spend_limits:\n      - { usd: 100.5, per: total }\n      - { usd: 25, per: day }\n"
+            ),
+            "  - id: hourly\n    provider: anthropic\n    auth: { type: api_key, env_var: K }\n    models: [\"claude-*\"]\n    spend_limits: [{ usd: 0.5, per: hour }]\n",
             "  - id: free\n    provider: anthropic\n    auth: { type: api_key, env_var: K }\n    models: [\"claude-*\"]\n",
         );
         let snap = load(&yaml).unwrap();
-        let cap = |id: &str| {
-            snap.spend_limits
-                .get(&ConnectionId(id.into()))
-                .map(|l| (l.limit_microdollars(), l.window_hours()))
+        let limits = |id: &str| {
+            snap.spend_limits.get(&ConnectionId(id.into())).map(|set| {
+                set.iter()
+                    .map(|limit| (limit.period(), limit.limit_microdollars()))
+                    .collect::<Vec<_>>()
+            })
         };
-        assert_eq!(cap("capped"), Some((25_000_000, 24)));
-        assert_eq!(cap("weekly"), Some((500_000, 168)));
-        assert_eq!(cap("free"), None, "no spend_limit means no cap");
+        assert_eq!(
+            limits("capped"),
+            Some(vec![
+                (SpendPeriod::Day, 25_000_000),
+                (SpendPeriod::Total, 100_500_000)
+            ]),
+            "sorted by period, whatever order the file lists them in"
+        );
+        assert_eq!(limits("hourly"), Some(vec![(SpendPeriod::Hour, 500_000)]));
+        assert_eq!(limits("free"), None, "no spend_limits means no limit");
         assert!(ConfigSnapshot::default_empty().spend_limits.is_empty());
     }
 
     // Plausible wrong impl: out-of-range numbers clamped or ignored, so `usd: 0` reads as "no
-    // cap" or a window of 0 hours caps on nothing; the error must name what to fix.
+    // limit"; a repeated period silently keeping one of the two; a sixth entry accepted. The
+    // error must name the connection and what to fix.
     #[test]
-    fn a_bad_spend_limit_is_refused_naming_the_connection_and_field() {
+    fn bad_spend_limits_are_refused_naming_the_connection_and_the_period() {
         let cases = [
-            ("{ usd: 0 }", "usd"),
-            ("{ usd: -3 }", "usd"),
-            ("{ usd: 5, window_hours: 0 }", "window_hours"),
-            ("{ usd: 5, window_hours: 721 }", "window_hours"),
+            ("[{ usd: 0, per: day }]", "day"),
+            ("[{ usd: -3, per: week }]", "week"),
+            ("[{ usd: 10000001, per: total }]", "total"),
+            ("[{ usd: 5, per: month }, { usd: 6, per: month }]", "month"),
+            (
+                "[{usd: 1, per: hour}, {usd: 1, per: day}, {usd: 1, per: week}, {usd: 1, per: month}, {usd: 1, per: total}, {usd: 1, per: hour}]",
+                "at most 5",
+            ),
         ];
-        for (limit, field) in cases {
-            let err = load(&conn_with("c", &format!("    spend_limit: {limit}\n")))
+        for (limits, expected) in cases {
+            let err = load(&conn_with("c", &format!("    spend_limits: {limits}\n")))
                 .unwrap_err()
                 .to_string();
             assert!(
                 err.contains("connection 'c'")
-                    && err.contains("spend_limit")
-                    && err.contains(field),
-                "{limit}: {err}"
+                    && err.contains("spend_limits")
+                    && err.contains(expected),
+                "{limits}: {err}"
             );
         }
     }
 
-    // Plausible wrong impl: an unknown key inside spend_limit dropped (`window_hour: 1` would
-    // mean 24 hours), a missing `usd` read as 0, or a bare number accepted for the object.
+    // Plausible wrong impl: an unknown key inside an entry dropped (`pe: day` would mean no
+    // period), an unknown period read as the default, a missing `usd` read as 0, the removed
+    // single `spend_limit` still accepted next to the list, or a bare number accepted for the list.
     #[test]
-    fn spend_limit_typos_and_a_missing_usd_are_errors() {
-        for limit in [
-            "{ usd: 5, window_hour: 1 }",
-            "{ window_hours: 24 }",
-            "{ usd: 5, hours: 24 }",
-            "\"25\"",
+    fn spend_limits_typos_and_missing_fields_are_errors() {
+        for limits in [
+            "[{ usd: 5, per: year }]",
+            "[{ usd: 5 }]",
+            "[{ per: day }]",
+            "[{ usd: 5, pe: day }]",
+            "[{ usd: 5, per: day, window_hours: 24 }]",
+            "{ usd: 5, per: day }",
+            "[5]",
             "25",
         ] {
-            let yaml = conn_with("c", &format!("    spend_limit: {limit}\n"));
-            assert!(load(&yaml).is_err(), "accepted: {limit}");
+            let yaml = conn_with("c", &format!("    spend_limits: {limits}\n"));
+            assert!(load(&yaml).is_err(), "accepted: {limits}");
         }
+        let old = conn_with("c", "    spend_limit: { usd: 5 }\n");
+        assert!(load(&old).is_err(), "the single spend_limit key is gone");
+        // An empty list is the same as no limits.
+        let none = load(&conn_with("c", "    spend_limits: []\n")).unwrap();
+        assert!(none.spend_limits.is_empty());
     }
 
-    // Plausible wrong impl: `spend_limit: null` written for every connection, so a binary that
+    // Plausible wrong impl: `spend_limits: []` written for every connection, so a binary that
     // predates the field (deny_unknown_fields) refuses the saved store after a rollback.
     #[test]
-    fn an_absent_spend_limit_is_not_written_so_older_binaries_still_read_the_store() {
+    fn absent_spend_limits_are_not_written_so_older_binaries_still_read_the_store() {
         let def: ConnectionDef = serde_yaml::from_str(
             "id: c\nprovider: anthropic\nauth: { type: api_key, env_var: K }\nmodels: [m]\n",
         )
         .unwrap();
-        assert!(!serde_json::to_string(&def).unwrap().contains("spend_limit"));
+        assert!(!serde_json::to_string(&def)
+            .unwrap()
+            .contains("spend_limits"));
 
         let mut capped = def;
-        capped.spend_limit = Some(SpendLimitDef {
-            usd: 5.0,
-            window_hours: 12,
-        });
+        capped.spend_limits = vec![
+            SpendLimitDef {
+                usd: 5.0,
+                per: SpendPeriod::Hour,
+            },
+            SpendLimitDef {
+                usd: 90.0,
+                per: SpendPeriod::Total,
+            },
+        ];
         let stored = serde_json::to_string(&capped).unwrap();
+        assert!(stored.contains(r#""per":"total""#), "{stored}");
         let back: ConnectionDef = serde_json::from_str(&stored).unwrap();
-        assert_eq!(back.spend_limit, capped.spend_limit);
+        assert_eq!(back.spend_limits, capped.spend_limits);
     }
 
     // The snippet in the config reference is read from the guide itself: if the doc drifts
     // from the schema this fails instead of the operator who copies it.
     #[test]
-    fn spend_limit_snippet_in_the_config_reference_loads() {
+    fn spend_limits_snippet_in_the_config_reference_loads() {
         let doc = include_str!("../../../docs/sdk/config-reference.md");
-        let section = &doc[doc.find("### spend_limit").expect("spend_limit section")..];
+        let section = &doc[doc.find("### spend_limits").expect("spend_limits section")..];
         let start = section.find("```yaml\n").expect("yaml block") + "```yaml\n".len();
         let end = start + section[start..].find("```").expect("block end");
         let snap = load(&format!(
@@ -656,6 +694,11 @@ mod tests {
             &section[start..end]
         ))
         .expect("doc snippet");
-        assert_eq!(snap.spend_limits.len(), 1);
+        let limits = snap
+            .spend_limits
+            .values()
+            .next()
+            .expect("a connection with limits");
+        assert_eq!(limits.iter().count(), 3, "the snippet shows three periods");
     }
 }

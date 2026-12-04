@@ -50,7 +50,7 @@ connections:
 | `max_concurrent` | integer | no | `u32::MAX` | Maximum simultaneous in-flight requests |
 | `weight` | integer | no | `1` | Relative weight for `weighted` strategy |
 | `endpoint` | string | no | — | Which endpoint of the provider to use, when it has more than one. Only `kiro` today: `runtime` or `codewhisperer`. Refused for every other provider. |
-| `spend_limit` | object | no | none | Stops routing to this connection once its priced spend in a trailing window reaches a limit. See [spend_limit](#spend_limit). |
+| `spend_limits` | list of objects | no | none | Stops routing to this connection once its priced spend reaches any of these limits: one per period (`hour`, `day`, `week`, `month`, `total`), at most five. See [spend_limits](#spend_limits). |
 
 ### provider values
 
@@ -70,9 +70,9 @@ Any registered provider plugin id is also accepted — see [providers.md](../plu
 - Prefix match: `"claude-*"` matches any model name starting with `claude-`.
 - Multiple patterns are OR-ed: a request matches the connection if any pattern matches.
 
-### spend_limit
+### spend_limits
 
-A cap on what one connection may cost. Off unless set. It exists for an API-key connection that an unattended agent loop can drain while nobody is watching.
+Caps on what one connection may cost. Off unless set. They exist for an API-key connection that an unattended agent loop can drain while nobody is watching.
 
 ```yaml
 connections:
@@ -82,27 +82,54 @@ connections:
       type: api_key
       env_var: ANTHROPIC_API_KEY
     models: ["claude-*"]
-    spend_limit:
-      usd: 25            # stop at $25 of priced spend...
-      window_hours: 24   # ...inside any trailing 24 hours (1 to 720, default 24)
+    spend_limits:
+      - { usd: 5, per: hour }      # at most $5 in any rolling 60 minutes
+      - { usd: 25, per: day }      # at most $25 in any rolling 24 hours
+      - { usd: 300, per: total }   # at most $300 since this limit was created or its counter was last reset
 ```
 
-| Field | Type | Required | Default | Description |
-|---|---|---|---|---|
-| `usd` | number | yes | none | Dollars of priced spend at which the connection stops taking requests. Greater than 0. |
-| `window_hours` | integer | no | `24` | Length of the trailing window, 1 to 720 (30 days). |
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `usd` | number | yes | Dollars of priced spend at which the connection stops taking requests. Greater than 0, at most 10,000,000. |
+| `per` | string | yes | What the amount counts over: `hour`, `day`, `week`, `month` or `total`. |
 
-- Spend is the list-price cost the request history records for each finished response, plus the gateway's own summary calls made on that connection. A model with no list price counts as 0. Only the `anthropic` and `openai` providers declare prices, so subscription connections and compatible endpoints never trip a cap, and neither does an unpriced model of those two (Haiku 5.5 today).
-- Once the window holds `usd` or more, routing skips the connection and falls through to the next target. It returns when old spend leaves the window; spend is kept in one-minute steps and counted until its minute has fully aged out, so a cap never frees capacity early.
-- When every target for a request is capped, the client gets HTTP 402 with `error.type` `spend_cap_exceeded_error` (`spend_cap_exceeded` for OpenAI clients). The message names the connection that frees first, what it spent and how long until capacity returns. Anthropic and OpenAI SDKs do not retry a 402, unlike 429 and 5xx. A connection test from the console ignores the cap.
-- A cap changed in the file applies on reload without forgetting what was spent. `GET /admin/v1/connections` reports `spend_cap` (`limit_usd`, `window_hours`, `spent_usd`, `capped`, `resets_in_secs`; `null` without a cap) and `GET /admin/v1/accounts` reports the tightest one per API-key account. `PUT` and `PATCH` on `/admin/v1/connections/{id}` keep an existing cap. Set or change it in the config file; a gateway started from environment variables alone has no file and no cap.
+At most one entry per period and at most five entries; a list that breaks either rule, or an amount out of range, is refused with the period named.
 
-Limits you should know about:
+| `per` | Counts |
+|---|---|
+| `hour` | The last 60 minutes. |
+| `day` | The last 24 hours. |
+| `week` | The last 7 days. |
+| `month` | The last 30 days. |
+| `total` | Everything since the limit was created or its counter was last reset. No window. |
 
-- A request already in flight is never cut, and the cap is checked when a request is routed, not while it runs. A burst can overshoot by the cost of whatever was in flight when the cap was reached.
-- Spend is the gateway's own count at list price, not the provider's bill. Fast mode, batch discounts and 1-hour cache writes are not reflected.
-- The count lives in memory. At startup it is refilled from the request history (the newest 10,000 finished rows by default), so spend older than that history is not counted after a restart. Live traffic from API keys with logging off (`no_log`) is counted, but their spend from before a restart is not, because they leave no history.
-- Fusion and prompt-chain routes are not priced, so they add nothing to the count; a prompt-chain step that names a capped connection is refused.
+`hour`, `day`, `week` and `month` are rolling windows, not calendar periods: "day" is the last 24 hours, not "since midnight", and "month" is 30 days, not the calendar month. Spend is kept in one-minute steps and counted until its minute has fully aged out, so a window never frees capacity early.
+
+What a limit does:
+
+- When the spend counted for a connection reaches ANY of its limits, routing skips the connection and falls through to the next target. A windowed limit frees by itself as old spend leaves its window. A `total` limit never does: raise it, reset its counter or remove it.
+- When every target for a request is closed, the client gets HTTP 402 with `error.type` `spend_cap_exceeded_error` (`spend_cap_exceeded` for OpenAI clients). The message names the connection that frees first, which limit was reached (`day limit reached: ...`), what was spent against it, and how long until capacity returns; for a `total` limit it says the limit does not free by itself. Anthropic and OpenAI SDKs do not retry a 402, unlike 429 and 5xx. A connection test from the console ignores the limits.
+- Removing or raising a `total` limit keeps its counter, which keeps counting; only a reset zeroes it and starts a new period. The counter belongs to the connection id, so deleting a connection and creating one with the same id keeps it. A `total` limit counts from the moment it is created: spend from before is not in it. The rolling windows, by contrast, see all spend still inside them, so a limit added now counts what was spent in its window already.
+
+Setting them:
+
+- In the console: the API-key account card has a Spend limits section with a row per period (switch, amount, progress, time until it frees), Save, Discard, Reset total counter and Remove all. Adding an API key has an optional Spend limits step. Changes apply at once, with no restart.
+- Over the admin API (session required): `PUT /admin/v1/connections/{id}/spend-limits` with `{"spend_limits": [{"usd": 25, "per": "day"}]}` replaces the whole list; `DELETE` on the same path removes every limit; `POST /admin/v1/connections/{id}/spend-limits/reset-total` zeroes the `total` counter. Each answers with the connection as `GET /admin/v1/connections` shows it: `spend_limits[]` with `per`, `limit_usd`, `spent_usd`, `remaining_usd`, `capped`, `resets_in_secs` (`null` while under the limit, and for `total`) and `since_ms` on `total`, plus `spend_total` (`spent_usd`, `since_ms`, `reset_at_ms`) when the connection has a counter. API-key accounts in `GET /admin/v1/accounts` carry `connection_id`, `spend_limits` and `spend_total` for their connection. `POST /admin/v1/oauth/{provider}/import` (API-key accounts) and `POST /admin/v1/connections` take `spend_limits` too; `PUT /admin/v1/connections/{id}` replaces them when its body has `spend_limits` and keeps them when it has none; `PATCH` keeps them. A reset answers 409 for a connection that never had a `total` limit.
+- In the config file, as above.
+
+Where limits come from: the file seeds a connection like the rest of its entry, on the first start and when you save the file while the gateway runs. After that limits follow the last edit. Saving the file replaces a connection's saved limits only when that connection's `spend_limits` in the file changed since the file was last applied; a save that leaves them alone never undoes a console save, whatever else in the entry changed, and a file that never lists limits for a connection leaves the console's alone. Taking the list out of the file removes the limits. At start, saved limits stand and the file's are not applied (the log says so when they differ). A connection the file does not define is never touched by the file.
+
+What the numbers are, and are not:
+
+- Spend is the list-price cost the request history records for each finished response, plus the gateway's own summary calls made on that connection. A model with no list price counts as 0. Only the `anthropic` and `openai` providers declare prices, so subscription connections and compatible endpoints never reach a limit, and neither does an unpriced model of those two (Haiku 5.5 today).
+- It is the gateway's own count at list price, not the provider's bill. Fast mode, batch discounts and 1-hour cache writes are not reflected.
+- A request already in flight is never cut, and limits are checked when a request is routed, not while it runs. A burst can overshoot a limit by the cost of whatever was in flight when it was reached.
+- Fusion and prompt-chain routes are not priced, so they add nothing to the count; a prompt-chain step that names a closed connection is refused.
+
+What survives a restart:
+
+- The `total` counter, exactly. It is saved in `gateway.db` (table `spend_totals`) right after each response that adds to it, off the request path, by one writer that always saves the newest value, so a slow write cannot overwrite a newer one. A failed save is logged and retried with the next spend. Only a crash between a response and its save can lose that last amount. A gateway that cannot read the saved counters at start does not start.
+- The rolling windows are in memory and are refilled at start from the request history (the newest 10,000 finished rows by default): spend older than that history is not counted after a restart. Live traffic from API keys with logging off (`no_log`) is counted, but their spend from before a restart is not, because they leave no history.
 
 ---
 

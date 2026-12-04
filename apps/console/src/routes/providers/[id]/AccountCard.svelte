@@ -51,7 +51,7 @@
     {/if}
   </div>
 
-  <AccountCredits account={a} />
+  <AccountCredits account={a} onchanged={onChanged} />
 
   <div class="connections-block"><AccountRouting account={a} {connections} onchanged={onChanged} /></div>
 

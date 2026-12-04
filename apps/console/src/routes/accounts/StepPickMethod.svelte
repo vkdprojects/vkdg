@@ -2,7 +2,9 @@
   import { Check } from 'lucide-svelte';
   import type { LoginMethod } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
-  import { Button, Select, Spinner } from '$lib/components/index.js';
+  import { Button, Select, SpendLimitInputs, Spinner } from '$lib/components/index.js';
+  import { draftProblems } from '$lib/spend-limits.js';
+  import type { Draft } from '$lib/spend-limits.js';
 
   interface Props {
     providers: { value: string; label: string }[];
@@ -12,6 +14,12 @@
     /** The currently chosen method; `undefined` until methods load. */
     method: LoginMethod | undefined;
     params: Record<string, string>;
+    /** Spend limits to set on the connection a new API key gets (the optional step below the fields). */
+    spendDraft: Draft;
+    /** A submit was tried with limits the gateway would refuse: the step opens and says why. */
+    spendAttempted: boolean;
+    /** Limits can be set only when a key is added, not when an existing account is reconnected. */
+    spendEnabled: boolean;
     loadingMethods: boolean;
     busy: boolean;
     onpick: (id: string) => void;
@@ -26,12 +34,20 @@
     methodId,
     method,
     params = $bindable(),
+    spendDraft = $bindable(),
+    spendAttempted,
+    spendEnabled,
     loadingMethods,
     busy,
     onpick,
     onsubmit,
     oncancel,
   }: Props = $props();
+
+  let spendOpen = $state(false);
+  $effect(() => {
+    if (spendAttempted && Object.keys(draftProblems(spendDraft)).length > 0) spendOpen = true;
+  });
 </script>
 
 <form {onsubmit} class="fields">
@@ -103,6 +119,13 @@
         </div>
       {/if}
     {/each}
+    {#if spendEnabled && method?.id === 'api_key'}
+      <details class="spend-step" bind:open={spendOpen}>
+        <summary>{m.spend_step_summary()}</summary>
+        <p class="spend-hint">{m.spend_step_hint()}</p>
+        <SpendLimitInputs bind:draft={spendDraft} attempted={spendAttempted} disabled={busy} idPrefix="connect-spend" />
+      </details>
+    {/if}
   {/if}
   <div class="dialog-footer">
     <Button variant="outline" onclick={oncancel}>{m.common_cancel()}</Button>
@@ -229,5 +252,24 @@
 
   :global(.social-check) {
     color: var(--accent);
+  }
+
+  .spend-step {
+    border: var(--border-w) solid var(--border);
+    border-radius: var(--radius);
+    padding: var(--space-2) var(--space-3);
+  }
+
+  .spend-step summary {
+    cursor: pointer;
+    color: var(--text-1);
+    font-size: var(--text-sm);
+    font-weight: var(--weight-medium);
+  }
+
+  .spend-hint {
+    color: var(--text-2);
+    font-size: var(--text-xs);
+    margin: var(--space-2) 0 var(--space-3);
   }
 </style>

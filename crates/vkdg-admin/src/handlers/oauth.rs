@@ -25,7 +25,7 @@ use crate::{
     error::{AdminError, AdminErrorResponse},
     handlers::{
         session::get_session,
-        spend::{spend_cap_view, tightest, SpendCapView},
+        spend::{account_spend, check_limits, SpendLimitView, SpendTotalView},
         usage::LocalUsage,
     },
     router::AdminState,
@@ -257,11 +257,19 @@ pub struct AccountSummary {
     /// accounts and when the totals could not be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     local_usage: Option<LocalUsage>,
-    /// The spend cap of the connection an API-key account is served by, with what
-    /// has been spent against it; when several connections serve the account, the
-    /// one that is capped or closest to its cap. Omitted when none has a cap.
+    /// The connection an API-key account is served by, which its spend limits apply
+    /// to. With several connections, the first that has limits or a counter. Omitted
+    /// for other accounts and for an API-key account that has no connection.
     #[serde(skip_serializing_if = "Option::is_none")]
-    spend_cap: Option<SpendCapView>,
+    connection_id: Option<String>,
+    /// That connection's `spend_limits` and where each stands (`per`, `limit_usd`,
+    /// `spent_usd`, `remaining_usd`, `capped`, `resets_in_secs`, `since_ms` on
+    /// `total`). Present, possibly empty, whenever `connection_id` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spend_limits: Option<Vec<SpendLimitView>>,
+    /// The running `total` counter of that connection, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spend_total: Option<SpendTotalView>,
 }
 
 #[derive(Serialize)]
@@ -298,7 +306,9 @@ impl From<&Account> for AccountSummary {
             auth_method: (a.extra.get("auth_method").map(String::as_str) == Some("api_key"))
                 .then_some("api_key"),
             local_usage: None,
-            spend_cap: None,
+            connection_id: None,
+            spend_limits: None,
+            spend_total: None,
         }
     }
 }
@@ -345,6 +355,13 @@ pub struct StartBody {
     /// so connections that reference it (`auth: { type: account }`) recover.
     #[serde(default)]
     pub account_id: Option<String>,
+    /// API key accounts only: spend limits for the connection created for the
+    /// account (at most one per period). Ignored when the account already has a
+    /// connection, which keeps its own; change those with
+    /// `PUT /admin/v1/connections/{id}/spend-limits`. Refused on anything that
+    /// is not an API key account.
+    #[serde(default)]
+    pub spend_limits: Vec<vkdg_config::SpendLimitDef>,
 }
 
 #[derive(Deserialize)]
@@ -481,8 +498,25 @@ fn connect_account(
     state: &AdminState,
     adapter: &dyn ProviderAdapter,
     account: &Account,
+    spend_limits: &[vkdg_config::SpendLimitDef],
 ) -> Result<Option<String>, AdminError> {
-    crate::handlers::connections::ensure_account_connection(state, adapter, &account.id)
+    crate::handlers::connections::ensure_account_connection(
+        state,
+        adapter,
+        &account.id,
+        spend_limits,
+    )
+}
+
+/// Spend limits on a request that creates no priced account are refused, not ignored.
+fn refuse_spend_limits(body: &StartBody) -> Option<Response> {
+    (!body.spend_limits.is_empty()).then(|| {
+        err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation_error",
+            "spend_limits are for API key accounts: a login uses a plan, not a priced key",
+        )
+    })
 }
 
 fn done(account: &Account, connection: Result<Option<String>, AdminError>) -> Response {
@@ -559,6 +593,9 @@ pub async fn start_login(
         Ok(v) => v,
         Err(r) => return *r,
     };
+    if let Some(refused) = refuse_spend_limits(&body) {
+        return refused;
+    }
     let oauth = oauth(adapter.as_ref());
     let method = match find_login_method(oauth, body.method.as_deref()) {
         Ok(m) => m,
@@ -702,7 +739,7 @@ pub async fn poll_login(
             match svc.save(&provider, result, replaces.as_deref()) {
                 Ok(account) => {
                     svc.evict(&account.id).await;
-                    let connection = connect_account(&state, adapter.as_ref(), &account);
+                    let connection = connect_account(&state, adapter.as_ref(), &account, &[]);
                     done(&account, connection)
                 }
                 Err(r) => *r,
@@ -729,6 +766,9 @@ pub async fn import_token(
                 "invalid_input",
                 "unknown API key login method",
             );
+        }
+        if let Err(reason) = check_limits(&body.spend_limits) {
+            return err(StatusCode::UNPROCESSABLE_ENTITY, "validation_error", reason);
         }
         let method = api_key_method(adapter.as_ref());
         let params = match resolve_login_params(&method, &body.params) {
@@ -797,13 +837,17 @@ pub async fn import_token(
         return match svc.save(&provider, result, body.account_id.as_deref()) {
             Ok(account) => {
                 svc.evict(&account.id).await;
-                let connection = connect_account(&state, adapter.as_ref(), &account);
+                let connection =
+                    connect_account(&state, adapter.as_ref(), &account, &body.spend_limits);
                 (StatusCode::CREATED, done(&account, connection)).into_response()
             }
             Err(r) => *r,
         };
     }
     let oauth = oauth(adapter.as_ref());
+    if let Some(refused) = refuse_spend_limits(&body) {
+        return refused;
+    }
     let method = match find_login_method(oauth, body.method.as_deref()) {
         Ok(m) if m.flow == OAuthFlow::ImportToken => m,
         Ok(m) => {
@@ -823,7 +867,7 @@ pub async fn import_token(
         Ok(result) => match svc.save(&provider, result, body.account_id.as_deref()) {
             Ok(account) => {
                 svc.evict(&account.id).await;
-                let connection = connect_account(&state, adapter.as_ref(), &account);
+                let connection = connect_account(&state, adapter.as_ref(), &account, &[]);
                 (StatusCode::CREATED, done(&account, connection)).into_response()
             }
             Err(r) => *r,
@@ -893,9 +937,11 @@ pub async fn list_accounts(State(state): State<AdminState>, headers: HeaderMap) 
                     .map(|c| c.id.0.as_str())
                     .collect();
                 item.local_usage = state.request_log.local_usage(&connections, now_ms);
-                item.spend_cap = tightest(connections.iter().filter_map(|id| {
-                    spend_cap_view(&state, &vkdg_core::ConnectionId((*id).to_owned()))
-                }));
+                if let Some((connection, view)) = account_spend(&state, &connections) {
+                    item.connection_id = Some(connection);
+                    item.spend_limits = Some(view.limits);
+                    item.spend_total = view.total;
+                }
             }
             let total = items.len();
             Json(serde_json::json!({ "items": items, "total": total })).into_response()
@@ -1081,7 +1127,12 @@ pub async fn enable_account(
             format!("provider '{}' is not installed", account.provider),
         );
     };
-    match crate::handlers::connections::ensure_account_connection(&state, adapter.as_ref(), &id) {
+    match crate::handlers::connections::ensure_account_connection(
+        &state,
+        adapter.as_ref(),
+        &id,
+        &[],
+    ) {
         Ok(Some(connection_id)) => (
             StatusCode::CREATED,
             Json(serde_json::json!({ "connection_id": connection_id })),
@@ -1291,6 +1342,7 @@ mod tests {
                 .map(|r| HashMap::from([("region".to_string(), r.to_string())]))
                 .unwrap_or_default(),
             account_id: None,
+            spend_limits: Vec::new(),
         })
     }
 
@@ -1829,6 +1881,7 @@ mod tests {
                             ("models".into(), "test-*".into()),
                         ]),
                         account_id: id.clone(),
+                        spend_limits: Vec::new(),
                     }),
                 )
                 .await,
@@ -1864,6 +1917,7 @@ mod tests {
                         ("models".into(), "test-*".into()),
                     ]),
                     account_id: None,
+                    spend_limits: Vec::new(),
                 }),
             )
             .await;
@@ -2274,7 +2328,7 @@ mod tests {
             max_concurrent: None,
             weight: None,
             tags: vec![],
-            spend_limit: None,
+            spend_limits: vec![],
         })
         .unwrap();
         let done = login(&state, &h, Some(&other.id)).await;
@@ -2473,6 +2527,7 @@ mod tests {
                         ("models".into(), "keyed-*".into()),
                     ]),
                     account_id: None,
+                    spend_limits: Vec::new(),
                 }),
             )
             .await,
@@ -2601,43 +2656,52 @@ mod tests {
         assert!(third.get("auth_method").is_none(), "{third}");
     }
 
-    // Refutes: the cap missing from the account card (the spend line the card shows would then
-    // sit beside no limit), shown on an account whose connection has none, or built from a
-    // connection that belongs to another account.
+    // Refutes: the limits missing from the account card (the editor would show an empty form
+    // over a connection that is closed), shown on an account whose connection has none, built
+    // from a connection that belongs to another account, or a counter that is absent once a
+    // total limit exists.
     #[tokio::test]
-    async fn api_key_accounts_carry_their_connections_spend_cap() {
+    async fn api_key_accounts_carry_their_connections_spend_limits() {
+        use vkdg_config::SpendLimitDef;
+        use vkdg_connections::SpendPeriod;
         let (mut state, _store) = keyed_state_with_gateway();
+        state.catalog = Some(Arc::new(vkdg_connections::ConnectionCatalog::new(vec![])));
         let h = authed(&state);
-        let (capped, conn_capped) = add_api_key(&state, &h, "key-one-secret").await;
+        let (limited, conn_limited) = add_api_key(&state, &h, "key-one-secret").await;
         let (plain, conn_plain) = add_api_key(&state, &h, "key-two-secret").await;
 
-        // The config file gives the first account's connection a cap.
+        // The first account's connection gets a day limit and a total limit.
         let gateway = state.gateway_store.clone().unwrap();
         let mut def = gateway
             .load()
             .unwrap()
             .0
             .into_iter()
-            .find(|c| c.id == conn_capped)
+            .find(|c| c.id == conn_limited)
             .unwrap();
-        def.spend_limit = Some(vkdg_config::SpendLimitDef {
-            usd: 5.0,
-            window_hours: 24,
-        });
+        def.spend_limits = vec![
+            SpendLimitDef {
+                usd: 5.0,
+                per: SpendPeriod::Day,
+            },
+            SpendLimitDef {
+                usd: 100.0,
+                per: SpendPeriod::Total,
+            },
+        ];
         gateway.upsert_connection(&def).unwrap();
         crate::handlers::connections::rebuild_and_push(&state).unwrap();
 
-        // The data plane has spent more than that on it, and on the other connection too.
-        let catalog = Arc::new(vkdg_connections::ConnectionCatalog::new(vec![]));
+        // The data plane has spent more than the day limit on it, and on the other connection too.
+        let spend = state.catalog.as_ref().unwrap().spend();
         let now = vkdg_connections::spend::now_ms();
-        for (connection, microdollars) in [(&conn_capped, 6_000_000), (&conn_plain, 90_000_000)] {
-            catalog.spend().record(
+        for (connection, microdollars) in [(&conn_limited, 6_000_000), (&conn_plain, 90_000_000)] {
+            spend.record(
                 &vkdg_core::ConnectionId(connection.clone()),
                 microdollars,
                 now,
             );
         }
-        state.catalog = Some(catalog);
 
         let (status, list, raw) = body_json(list_accounts(State(state.clone()), h).await).await;
         assert_eq!(status, StatusCode::OK, "{raw}");
@@ -2650,14 +2714,162 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        let cap = find(&capped)["spend_cap"].clone();
-        assert_eq!(cap["limit_usd"], 5.0);
-        assert_eq!(cap["window_hours"], 24);
-        assert_eq!(cap["spent_usd"], 6.0);
-        assert_eq!(cap["capped"], true);
-        assert!(cap["resets_in_secs"].is_u64(), "{cap}");
+        let first = find(&limited);
+        assert_eq!(first["connection_id"], conn_limited.as_str());
+        let limits = first["spend_limits"].as_array().expect(&raw);
+        assert_eq!(limits.len(), 2, "{first}");
+        let day = &limits[0];
+        assert_eq!(day["per"], "day");
+        assert_eq!(day["limit_usd"], 5.0);
+        assert_eq!(day["spent_usd"], 6.0);
+        assert_eq!(day["remaining_usd"], 0.0);
+        assert_eq!(day["capped"], true);
+        assert!(day["resets_in_secs"].is_u64(), "{day}");
+        assert!(day.get("since_ms").is_none(), "{day}");
+        let total = &limits[1];
+        assert_eq!(total["per"], "total");
+        assert_eq!(total["spent_usd"], 6.0);
+        assert_eq!(total["remaining_usd"], 94.0);
+        assert_eq!(total["capped"], false);
+        assert!(total["resets_in_secs"].is_null(), "{total}");
+        assert!(total["since_ms"].is_i64(), "{total}");
+        assert_eq!(first["spend_total"]["spent_usd"], 6.0);
 
+        // The other account's connection has no limit: present and empty, and no counter.
         let other = find(&plain);
-        assert!(other.get("spend_cap").is_none(), "{other}");
+        assert_eq!(other["connection_id"], conn_plain.as_str());
+        assert_eq!(other["spend_limits"], serde_json::json!([]));
+        assert!(other.get("spend_total").is_none(), "{other}");
+    }
+
+    /// Register an API key with `limits`; with `account_id`, reconnect that account.
+    async fn add_api_key_with(
+        state: &AdminState,
+        h: &HeaderMap,
+        limits: Vec<vkdg_config::SpendLimitDef>,
+        account_id: Option<String>,
+    ) -> (StatusCode, serde_json::Value, String) {
+        body_json(
+            import_token(
+                State(state.clone()),
+                h.clone(),
+                Path("keyed".into()),
+                Json(StartBody {
+                    method: Some("api_key".into()),
+                    params: HashMap::from([
+                        ("api_key".into(), "key-secret".into()),
+                        ("models".into(), "keyed-*".into()),
+                    ]),
+                    account_id,
+                    spend_limits: limits,
+                }),
+            )
+            .await,
+        )
+        .await
+    }
+
+    // Refutes: limits sent when registering a key dropped (the account is created uncapped
+    // and the operator believes it is capped), applied over an existing connection on a
+    // reconnect, left out of the running data plane until a restart, or accepted when they
+    // cannot be built (the account would be saved without its connection).
+    #[tokio::test]
+    async fn an_api_key_registered_with_spend_limits_gets_them_on_its_connection() {
+        use vkdg_config::SpendLimitDef;
+        use vkdg_connections::SpendPeriod;
+        let (mut state, store) = keyed_state_with_gateway();
+        state.catalog = Some(Arc::new(vkdg_connections::ConnectionCatalog::new(vec![])));
+        let h = authed(&state);
+        let limits = vec![
+            SpendLimitDef {
+                usd: 25.0,
+                per: SpendPeriod::Day,
+            },
+            SpendLimitDef {
+                usd: 300.0,
+                per: SpendPeriod::Total,
+            },
+        ];
+
+        let (status, done, raw) = add_api_key_with(&state, &h, limits.clone(), None).await;
+        assert_eq!(status, StatusCode::CREATED, "{raw}");
+        let connection = done["connection_id"].as_str().expect(&raw).to_owned();
+        let stored_limits = |state: &AdminState| {
+            state
+                .gateway_store
+                .as_ref()
+                .unwrap()
+                .load()
+                .unwrap()
+                .0
+                .into_iter()
+                .find(|c| c.id == connection)
+                .unwrap()
+                .spend_limits
+        };
+        assert_eq!(stored_limits(&state), limits);
+        // Applied to the running data plane before the answer: limits in force, counter started.
+        let live = state.catalog.as_ref().unwrap().spend();
+        let id = vkdg_core::ConnectionId(connection.clone());
+        let in_force = live
+            .status(&id, vkdg_connections::spend::now_ms())
+            .expect("limits in force");
+        assert_eq!(in_force.limits.len(), 2);
+        assert!(live.total(&id).is_some());
+
+        // Reconnecting the account leaves its connection as it is: the limits are the operator's.
+        let account = done["account"]["id"].as_str().unwrap().to_owned();
+        let other = vec![SpendLimitDef {
+            usd: 1.0,
+            per: SpendPeriod::Hour,
+        }];
+        let (status, _, raw) = add_api_key_with(&state, &h, other, Some(account)).await;
+        assert_eq!(status, StatusCode::CREATED, "{raw}");
+        assert_eq!(stored_limits(&state), limits);
+
+        // A list that cannot be built is refused before anything is saved.
+        let accounts = store.list().unwrap().len();
+        let twice = vec![
+            SpendLimitDef {
+                usd: 1.0,
+                per: SpendPeriod::Day,
+            },
+            SpendLimitDef {
+                usd: 2.0,
+                per: SpendPeriod::Day,
+            },
+        ];
+        let zero = vec![SpendLimitDef {
+            usd: 0.0,
+            per: SpendPeriod::Total,
+        }];
+        for bad in [twice, zero] {
+            let (status, _, raw) = add_api_key_with(&state, &h, bad, None).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{raw}");
+            assert!(raw.contains("spend_limits"), "{raw}");
+        }
+        assert_eq!(
+            store.list().unwrap().len(),
+            accounts,
+            "no account was saved"
+        );
+    }
+
+    // Refutes: limits sent with a login accepted and dropped, so the operator believes a
+    // subscription connection is limited when nothing was set.
+    #[tokio::test]
+    async fn spend_limits_are_refused_on_logins_not_ignored() {
+        let (state, store) = make_state();
+        let h = authed(&state);
+        let mut body = start_body(None);
+        body.0.spend_limits = vec![vkdg_config::SpendLimitDef {
+            usd: 5.0,
+            per: vkdg_connections::SpendPeriod::Day,
+        }];
+        let (status, _, raw) =
+            body_json(start_login(State(state.clone()), h, Path("fake".into()), body).await).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{raw}");
+        assert!(raw.contains("API key"), "{raw}");
+        assert!(store.list().unwrap().is_empty());
     }
 }

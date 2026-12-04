@@ -25,4 +25,7 @@ pub use egress::{error_chain, outbound_ip, parse_outbound_ip, SourceClients, OUT
 pub use latency::{EwmaLatency, LatencyTracker};
 pub use quota::{QuotaTracker, QuotaWindow};
 pub use session::{SessionPin, SessionRegistry};
-pub use spend::{SpendLimit, SpendStatus, SpendTracker, SPEND_CAP};
+pub use spend::{
+    LimitStatus, SpendLimit, SpendLimits, SpendPeriod, SpendStatus, SpendTracker, TotalCounter,
+    TotalStore, SPEND_CAP,
+};

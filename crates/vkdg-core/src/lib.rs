@@ -142,19 +142,22 @@ pub enum VkdgError {
     #[error("budget exceeded: request estimated cost {estimated_usd} exceeds limit {limit_usd}")]
     BudgetExceeded { estimated_usd: f64, limit_usd: f64 },
 
-    /// Every connection that could have served the request has spent its
-    /// `spend_limit` for the trailing window. A cap is the operator's decision,
-    /// so the gateway refuses instead of routing around it, and the answer does
-    /// not change until old spend leaves the window (`resets_in_secs`). Mapped
-    /// to 402, which clients do not retry, unlike 429 and 5xx.
+    /// Every connection that could have served the request has reached one of its
+    /// `spend_limits`. A limit is the operator's decision, so the gateway refuses
+    /// instead of routing around it, and the answer does not change until old
+    /// spend leaves the window of the limit (`resets_in_secs`), or for a `total`
+    /// limit until the operator raises it, resets the counter or removes it.
+    /// Mapped to 402, which clients do not retry, unlike 429 and 5xx.
     #[error("spend cap reached on connection {connection}: {detail}")]
     SpendCapReached {
         /// The capped connection that frees capacity first.
         connection: String,
-        /// What was spent against the cap and when capacity returns, in words.
+        /// Which limit was reached, what was spent against it and when capacity
+        /// returns, in words.
         detail: String,
-        /// Seconds until that connection is under its cap again.
-        resets_in_secs: u64,
+        /// Seconds until that connection is under its limits again. `None` when it
+        /// stays closed until the operator acts (a `total` limit).
+        resets_in_secs: Option<u64>,
     },
 
     #[error("no eligible connection")]

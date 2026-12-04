@@ -2,7 +2,7 @@
   import { RefreshCwIcon, Trash2Icon, ZapIcon } from 'lucide-svelte';
   import type { Account, ConnectionSummary, ConnectionTestResult } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
-  import { Badge, Button, Meter, Spinner, SpendCapLine, StatusDot } from '$lib/components/index.js';
+  import { Badge, Button, Meter, Spinner, SpendLimitLine, StatusDot } from '$lib/components/index.js';
   import { connectionStatusLabel } from '$lib/status.js';
 
   interface Props {
@@ -31,7 +31,7 @@
       <span class="chip" title={c.models.join('\n')}>{c.model_count === 1 ? m.pd_models_count_one() : m.pd_models_count({ n: c.model_count })}</span>
       {#if acct}<span class="muted conn-acct">{m.pd_account_label({ label: acct.label })}</span>{/if}
     </div>
-    {#if c.spend_cap}<SpendCapLine cap={c.spend_cap} />{/if}
+    {#if c.spend_limits && c.spend_limits.length > 0}<SpendLimitLine limits={c.spend_limits} />{/if}
   </div>
 
   <div class="conn-load">

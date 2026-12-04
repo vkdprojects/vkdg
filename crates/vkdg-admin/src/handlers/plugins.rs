@@ -297,7 +297,7 @@ mod tests {
                 base_url: None,
                 tags: vec![],
                 endpoint: None,
-                spend_limit: None,
+                spend_limits: vec![],
             }],
             routes: vec![RouteDef {
                 id: "guarded".into(),

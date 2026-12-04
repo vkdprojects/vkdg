@@ -293,7 +293,7 @@ mod tests {
                     max_concurrent: Some(7),
                     weight: Some(3),
                     tags: vec!["keep".into()],
-                    spend_limit: None,
+                    spend_limits: vec![],
                 })
                 .unwrap();
         }

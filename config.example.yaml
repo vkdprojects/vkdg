@@ -24,9 +24,10 @@ connections:
     max_concurrent: 50
     weight: 1
     tags: [primary]
-    # spend_limit:                     # optional: stop routing here once priced spend reaches this
-    #   usd: 25                        # dollars inside the trailing window, greater than 0
-    #   window_hours: 24               # 1 to 720, default 24; models with no list price count as 0
+    # spend_limits:                    # optional: stop routing here once priced spend reaches ANY of these
+    #   - { usd: 5, per: hour }        # per: hour | day | week | month (rolling windows, not calendar) | total
+    #   - { usd: 25, per: day }        # usd > 0, at most 10000000; one entry per period, at most five
+    #   - { usd: 300, per: total }     # total = since set or last reset; models with no list price count as 0
 
   # OpenAI — GPT + o-series models
   - id: openai-default

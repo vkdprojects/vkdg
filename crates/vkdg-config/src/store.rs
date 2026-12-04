@@ -1,4 +1,4 @@
-//! Persistent store for connections and routes.
+//! Persistent store for connections, routes and spend totals.
 //!
 //! [`GatewayStore`] is the single source of truth for connections and routes
 //! at runtime. It follows the same pattern as `AccountStore` in
@@ -9,7 +9,8 @@ use std::path::Path;
 
 use parking_lot::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
-use vkdg_core::{Result, VkdgError};
+use vkdg_connections::{TotalCounter, TotalStore};
+use vkdg_core::{ConnectionId, Result, VkdgError};
 
 use crate::schema::{ConnectionDef, RouteDef};
 
@@ -64,6 +65,12 @@ impl GatewayStore {
                  display_name TEXT,
                  updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ','now')),
                  PRIMARY KEY (provider_id, model_id)
+             );
+             CREATE TABLE IF NOT EXISTS spend_totals (
+                 connection_id      TEXT PRIMARY KEY NOT NULL,
+                 spent_microdollars INTEGER NOT NULL,
+                 since_ms           INTEGER NOT NULL,
+                 reset_at_ms        INTEGER
              );",
         )
         .map_err(|e| store_err("init", &e))?;
@@ -365,8 +372,83 @@ impl GatewayStore {
         Ok(map)
     }
 
+    // ── Spend totals ──────────────────────────────────────────────────────────
+
+    /// Every saved `total` spend counter, by connection id. Counters belong to
+    /// the connection id, not to the connection row: deleting a connection or
+    /// replacing all connections leaves them alone.
+    pub fn load_spend_totals(&self) -> Result<Vec<(ConnectionId, TotalCounter)>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT connection_id, spent_microdollars, since_ms, reset_at_ms \
+                 FROM spend_totals ORDER BY connection_id",
+            )
+            .map_err(|e| store_err("load spend totals", &e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })
+            .map_err(|e| store_err("load spend totals", &e))?;
+        let totals = rows
+            .map(|row| {
+                let (id, spent, since_ms, reset_at_ms) =
+                    row.map_err(|e| store_err("load spend totals row", &e))?;
+                Ok((
+                    ConnectionId(id),
+                    TotalCounter {
+                        spent_microdollars: u64::try_from(spent).unwrap_or(0),
+                        since_ms,
+                        reset_at_ms,
+                    },
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(totals)
+    }
+
+    /// Save the counter of one connection, replacing what was saved for it.
+    pub fn save_spend_total(&self, id: &ConnectionId, counter: &TotalCounter) -> Result<()> {
+        // SQLite integers are signed 64-bit. A total this large is a saturated one,
+        // and wrapping it to a negative number would read back as zero.
+        let spent = i64::try_from(counter.spent_microdollars).unwrap_or(i64::MAX);
+        self.lock()
+            .execute(
+                "INSERT INTO spend_totals (connection_id, spent_microdollars, since_ms, reset_at_ms) \
+                 VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(connection_id) DO UPDATE SET \
+                     spent_microdollars = excluded.spent_microdollars, \
+                     since_ms = excluded.since_ms, \
+                     reset_at_ms = excluded.reset_at_ms",
+                params![id.0, spent, counter.since_ms, counter.reset_at_ms],
+            )
+            .map_err(|e| store_err("save spend total", &e))?;
+        Ok(())
+    }
+
     fn lock(&self) -> parking_lot::MutexGuard<'_, Connection> {
         self.conn.lock()
+    }
+}
+
+/// The spend tracker saves its `total` counters here.
+impl TotalStore for GatewayStore {
+    fn load_totals(&self) -> std::result::Result<Vec<(ConnectionId, TotalCounter)>, String> {
+        self.load_spend_totals().map_err(|e| e.to_string())
+    }
+
+    fn save_total(
+        &self,
+        id: &ConnectionId,
+        counter: &TotalCounter,
+    ) -> std::result::Result<(), String> {
+        self.save_spend_total(id, counter)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -445,6 +527,10 @@ fn create_private_file(_path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::schema::AuthDef;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use vkdg_connections::spend::now_ms;
+    use vkdg_connections::{SpendLimits, SpendPeriod, SpendTracker};
 
     // Refutes a console setting lost on restart, and a rejected update replacing
     // a previously valid policy or clearing unrelated gateway state.
@@ -480,7 +566,7 @@ mod tests {
             max_concurrent: Some(4),
             weight: Some(1),
             tags: vec!["primary".to_string()],
-            spend_limit: None,
+            spend_limits: vec![],
         }
     }
 
@@ -619,5 +705,115 @@ mod tests {
         let round: vkdg_core::efficiency::EfficiencyConfig =
             serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
         assert_eq!(round, config);
+    }
+
+    fn counter(spent: u64, since_ms: i64, reset_at_ms: Option<i64>) -> TotalCounter {
+        TotalCounter {
+            spent_microdollars: spent,
+            since_ms,
+            reset_at_ms,
+        }
+    }
+
+    // Plausible wrong impl: rows keyed by something other than the connection id (two
+    // connections share a counter), a second save inserting a second row instead of replacing
+    // the first, the reset time dropped, or a counter at zero read back as absent.
+    #[test]
+    fn spend_totals_round_trip_replace_and_survive_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.db");
+        let store = GatewayStore::open(&path).unwrap();
+        assert!(store
+            .load_spend_totals()
+            .unwrap()
+            .into_iter()
+            .next()
+            .is_none());
+
+        let a = ConnectionId("a".into());
+        let b = ConnectionId("b".into());
+        let first = counter(7_000_123, 1_764_000_000_000, None);
+        let zero = counter(0, 5, Some(9));
+        store.save_spend_total(&a, &first).unwrap();
+        store.save_spend_total(&b, &zero).unwrap();
+        let second = counter(9_000_000, first.since_ms, Some(1_764_000_100_000));
+        store.save_spend_total(&a, &second).unwrap();
+        drop(store);
+
+        let store = GatewayStore::open(&path).unwrap();
+        assert_eq!(
+            store.load_spend_totals().unwrap(),
+            vec![(a, second), (b, zero)]
+        );
+    }
+
+    // Plausible wrong impl: `as i64` on a saturated total, which wraps u64::MAX to -1 and reads
+    // back as zero: a connection that spent everything reopens after a restart.
+    #[test]
+    fn a_saturated_total_is_saved_without_wrapping_to_a_small_number() {
+        let store = GatewayStore::in_memory().unwrap();
+        let id = ConnectionId("a".into());
+        store
+            .save_spend_total(&id, &counter(u64::MAX, 1, None))
+            .unwrap();
+        let loaded = store.load_spend_totals().unwrap();
+        assert_eq!(
+            loaded[0].1.spent_microdollars,
+            u64::try_from(i64::MAX).unwrap()
+        );
+    }
+
+    // Plausible wrong impl: counters stored on the connection row, or removed with it, so the
+    // console's delete (or a config reload, which replaces every connection row) resets what a
+    // connection has spent.
+    #[test]
+    fn connection_deletes_and_replacements_keep_the_spend_totals() {
+        let store = GatewayStore::in_memory().unwrap();
+        let id = ConnectionId("a".into());
+        store.upsert_connection(&sample_connection("a")).unwrap();
+        store.save_spend_total(&id, &counter(1, 2, None)).unwrap();
+        store.delete_connection("a").unwrap();
+        store.set_connections(&[sample_connection("a")]).unwrap();
+        store.set_connections(&[]).unwrap();
+        assert_eq!(
+            store.load_spend_totals().unwrap(),
+            vec![(id, counter(1, 2, None))]
+        );
+    }
+
+    // Plausible wrong impl: a total that lives only in the tracker (a restart reopens a
+    // connection that reached its total limit), or one the tracker saves but never reads back
+    // through this store.
+    #[test]
+    fn the_tracker_total_survives_closing_and_reopening_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.db");
+        let id = ConnectionId("claude-api".into());
+        let limits = || {
+            HashMap::from([(
+                id.clone(),
+                SpendLimits::new([(SpendPeriod::Total, 50.0)]).unwrap(),
+            )])
+        };
+
+        let tracker = SpendTracker::default();
+        tracker
+            .attach_store(Arc::new(GatewayStore::open(&path).unwrap()))
+            .unwrap();
+        tracker.set_limits(limits());
+        tracker.record(&id, 12_345_678, now_ms());
+        tracker.flush().unwrap();
+        let since = tracker.total(&id).unwrap().since_ms;
+        drop(tracker);
+
+        let tracker = SpendTracker::default();
+        let loaded = tracker.attach_store(Arc::new(GatewayStore::open(&path).unwrap()));
+        assert_eq!(loaded, Ok(1));
+        tracker.set_limits(limits());
+        let restored = tracker.total(&id).unwrap();
+        assert_eq!(
+            (restored.spent_microdollars, restored.since_ms),
+            (12_345_678, since)
+        );
     }
 }

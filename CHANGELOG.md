@@ -17,19 +17,19 @@ Versioning: [Semantic Versioning](https://semver.org/).
   requests that arrived encoded. This saves upload bandwidth and latency only: providers bill
   tokens, so a request costs the same compressed or not. The gateway does not compress what it
   sends to providers, or SSE responses.
-- **Per-connection spend cap (opt-in):** `spend_limit: { usd, window_hours }` on a connection stops
-  routing to it once the priced spend counted for it in a trailing window (1 to 720 hours, default
-  24) reaches `usd`. Routing falls through to the next target; when every target is capped the
-  client gets HTTP 402 (`spend_cap_exceeded_error`) naming the connection and when capacity
-  returns. Spend is the gateway's own list-price count (models with no price count as 0), kept in
-  memory and refilled from the request history at startup; a request in flight is never cut, so a
-  burst can overshoot. `GET /admin/v1/connections` and `GET /admin/v1/accounts` report
-  `spend_cap`, and the console shows it on connection and account cards.
-- **Spend cap per connection:** `spend_limit: { usd, window_hours }` on a connection stops routing to
-  it once its priced spend in a trailing window reaches the limit, falls through to the next target,
-  and answers HTTP 402 (`spend_cap_exceeded_error`) when every target is capped. The count is refilled
-  from request history at startup, shows in `GET /admin/v1/connections` and on the account card, and
-  ignores unpriced models. A burst can overshoot by what was already in flight.
+- **Per-connection spend limits (opt-in):** `spend_limits` on a connection is a list of up to five
+  limits, one per period: `hour`, `day`, `week` and `month` (rolling windows of 60 minutes, 24 hours,
+  7 days and 30 days, not calendar periods) and `total` (everything counted since the limit was set or
+  its counter was last reset). Once the priced spend counted for a connection reaches any of them,
+  routing skips it and falls through to the next target; when every target is closed the client gets
+  HTTP 402 (`spend_cap_exceeded_error`) naming the connection, the limit reached and when capacity
+  returns (a `total` limit never frees by itself). Spend is the gateway's own list-price count, not
+  provider billing: models with no price count as 0. The windows are refilled from the request
+  history at startup and the `total` counter is saved as it changes, so a restart resets neither. A
+  request in flight is never cut, so a burst can overshoot a limit by what was in flight. Limits are
+  set in the config file, on the API-key account card in the console, or when adding an API key, and
+  apply without a restart. `GET /admin/v1/connections` and `GET /admin/v1/accounts` report where each
+  limit stands, and the console shows it on connection and account cards.
 - **Prefix warm-up (opt-in):** parallel requests that share a long prompt prefix on one account wait for
   the first to start, so they read the provider's prompt cache instead of each rewriting the prefix. In
   the production history 65 of 2584 requests (2.5%) rewrote nearly the whole prompt and cost 30% of the

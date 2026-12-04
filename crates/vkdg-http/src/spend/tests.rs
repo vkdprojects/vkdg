@@ -10,8 +10,8 @@ use bytes::Bytes;
 use serde_json::{json, Value};
 use vkdg_admin::handlers::requests::{RequestLog, RequestRecord, ResponseTiming, STATUS_PENDING};
 use vkdg_connections::{
-    AuthKind, ConnectionCatalog, ConnectionConfig, CredentialManager, ProviderKind, SpendLimit,
-    SpendTracker,
+    AuthKind, ConnectionCatalog, ConnectionConfig, CredentialManager, ProviderKind, SpendLimits,
+    SpendPeriod, SpendTracker,
 };
 use vkdg_core::pipeline::PipelineCtx;
 use vkdg_core::pricing::{BilledTokens, ModelPrice};
@@ -69,14 +69,22 @@ fn money_and_waits_read_the_way_a_client_expects() {
     }
 }
 
-// Plausible wrong impl: an error that names no connection, no amount or no time (the client
-// cannot tell a cap from an outage), or that carries the wait only as prose.
+/// The `detail` of the cap error for `status`.
+fn detail_of(status: &SpendStatus) -> String {
+    match cap_error(&cid("c"), status) {
+        VkdgError::SpendCapReached { detail, .. } => detail,
+        other => panic!("not a spend cap error: {other}"),
+    }
+}
+
+// Plausible wrong impl: an error that names no connection, no limit, no amount or no time (the
+// client cannot tell a limit from an outage), or that carries the wait only as prose.
 #[test]
-fn the_cap_error_names_the_connection_the_spend_and_the_wait() {
+fn the_cap_error_names_the_connection_the_limit_the_spend_and_the_wait() {
     let tracker = SpendTracker::default();
-    let cap = SpendLimit::new(10.0, 24).unwrap();
+    let limits = SpendLimits::new([(SpendPeriod::Day, 10.0)]).unwrap();
     tracker.record(&cid("claude-api"), 10_120_000, T0);
-    let status = tracker.status_against(&cid("claude-api"), cap, T0);
+    let status = tracker.status_against(&cid("claude-api"), &limits, T0);
     let VkdgError::SpendCapReached {
         connection,
         detail,
@@ -87,15 +95,86 @@ fn the_cap_error_names_the_connection_the_spend_and_the_wait() {
     };
     assert_eq!(connection, "claude-api");
     assert_eq!(
-        resets_in_secs, 86_460,
+        resets_in_secs,
+        Some(86_460),
         "24 hours and the minute it ended in"
     );
     assert!(
-        detail.contains("$10.12 of $10.00 spent in the last 24h")
+        detail.contains("day limit reached: $10.12 of $10.00 spent in the last 24 hours")
             && detail.contains("capacity returns in 1d 0h")
             && detail.contains("retrying sooner will fail"),
         "{detail}"
     );
+}
+
+// Plausible wrong impl: every period described with the day's words (or the period left out),
+// so an hour limit reads "last 24 hours" and the operator looks at the wrong setting.
+#[test]
+fn each_period_is_named_with_its_own_window() {
+    for (period, window) in [
+        (SpendPeriod::Hour, "last hour"),
+        (SpendPeriod::Day, "last 24 hours"),
+        (SpendPeriod::Week, "last 7 days"),
+        (SpendPeriod::Month, "last 30 days"),
+    ] {
+        let tracker = SpendTracker::default();
+        let limits = SpendLimits::new([(period, 1.0)]).unwrap();
+        tracker.record(&cid("c"), USD, T0);
+        let detail = detail_of(&tracker.status_against(&cid("c"), &limits, T0));
+        assert!(
+            detail.starts_with(&format!("{} limit reached:", period.as_str()))
+                && detail.contains(window),
+            "{period:?}: {detail}"
+        );
+    }
+}
+
+// Plausible wrong impl: a total limit described with a wait ("capacity returns in 0s"), which
+// sends the client into a retry loop for a limit nothing will lift on its own; or one that does
+// not say what the operator can do about it.
+#[test]
+fn a_total_limit_says_it_does_not_free_by_itself() {
+    let tracker = SpendTracker::default();
+    let limits = SpendLimits::new([(SpendPeriod::Total, 5.0)]).unwrap();
+    tracker.set_limits(HashMap::from([(cid("c"), limits)]));
+    tracker.record(&cid("c"), 5 * USD, T0);
+    let status = tracker.status(&cid("c"), T0).unwrap();
+    let VkdgError::SpendCapReached {
+        detail,
+        resets_in_secs,
+        ..
+    } = cap_error(&cid("c"), &status)
+    else {
+        panic!("not a spend cap error");
+    };
+    assert_eq!(resets_in_secs, None);
+    assert!(
+        detail.starts_with("total limit reached: $5.00 of $5.00 spent since 20"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("it does not free by itself")
+            && detail.contains("raised")
+            && detail.contains("reset")
+            && detail.contains("removed")
+            && !detail.contains("capacity returns in"),
+        "{detail}"
+    );
+}
+
+// Plausible wrong impl: the error names the limit that frees first, so the client waits for the
+// hour while the day (which decides) is still closed; or leaves the other limits unmentioned.
+#[test]
+fn the_slowest_limit_is_named_and_the_others_are_listed() {
+    let tracker = SpendTracker::default();
+    let limits = SpendLimits::new([(SpendPeriod::Hour, 1.0), (SpendPeriod::Day, 5.0)]).unwrap();
+    tracker.record(&cid("c"), 5 * USD, T0);
+    let detail = detail_of(&tracker.status_against(&cid("c"), &limits, T0));
+    assert!(
+        detail.starts_with("day limit reached: $5.00 of $5.00 spent in the last 24 hours"),
+        "{detail}"
+    );
+    assert!(detail.contains("Also reached: hour."), "{detail}");
 }
 
 // Plausible wrong impl: pricing the tokens a second way, so the cap counts a figure the
@@ -160,10 +239,7 @@ fn a_summary_counts_only_when_it_made_a_priced_call_on_a_connection() {
     let counted = |outcome: SummaryOutcome| {
         let tracker = SpendTracker::default();
         record_summary(&tracker, &outcome, T0);
-        let any = SpendLimit::new(1_000.0, 24).unwrap();
-        tracker
-            .status_against(&cid("summarizer"), any, T0)
-            .spent_microdollars
+        tracker.spent(&cid("summarizer"), SpendPeriod::Day, T0)
     };
     let on = Some("summarizer");
     assert_eq!(counted(summary("completed", on, Some(900), Some(700))), 700);
@@ -233,19 +309,40 @@ fn a_restart_refills_the_window_where_the_spend_happened() {
     assert_eq!(report.oldest_ms, Some(now - 5 * HOUR));
 
     let acct = cid("acct");
-    let spent = |hours: u32| {
-        let window = SpendLimit::new(1_000.0, hours).unwrap();
-        tracker
-            .status_against(&acct, window, now)
-            .spent_microdollars
-    };
+    let spent = |period| tracker.spent(&acct, period, now);
     assert_eq!(
-        spent(1),
+        spent(SpendPeriod::Hour),
         3 * USD,
         "the recent request finished inside the hour"
     );
-    assert_eq!(spent(6), 6 * USD, "both are inside six hours");
-    assert_eq!(spent(2), 3 * USD, "the old one is out of two hours");
+    assert_eq!(spent(SpendPeriod::Day), 6 * USD, "both are inside the day");
+    assert_eq!(spent(SpendPeriod::Week), 6 * USD);
+}
+
+// Plausible wrong impl: the refill goes through the call live spend uses, so every restart adds
+// the whole request history to the saved total again and a connection reaches its total limit
+// just by being restarted.
+#[test]
+fn the_refill_fills_the_windows_and_leaves_the_total_to_its_own_store() {
+    let now = vkdg_connections::spend::now_ms();
+    let log = RequestLog::new();
+    let mut finished = row("r", "acct", "completed", now - 2 * HOUR, MIN);
+    finished.input_tokens = Some(1_000_000);
+    finished.output_tokens = Some(0);
+    finished.cost_microdollars = Some(3 * USD);
+    log.push(&finished);
+
+    let tracker = SpendTracker::default();
+    let limits = SpendLimits::new([(SpendPeriod::Total, 100.0)]).unwrap();
+    tracker.set_limits(HashMap::from([(cid("acct"), limits)]));
+    let report = warm_from_history(&tracker, &log);
+    assert_eq!(report.counted, 1);
+    assert_eq!(tracker.spent(&cid("acct"), SpendPeriod::Day, now), 3 * USD);
+    assert_eq!(
+        tracker.total(&cid("acct")).map(|c| c.spent_microdollars),
+        Some(0),
+        "the history is not the total's source"
+    );
 }
 
 // ── The pipeline ──────────────────────────────────────────────────────────────
@@ -422,12 +519,20 @@ async fn two_upstreams() -> (Arc<PipelineState>, Arc<AtomicUsize>, Arc<AtomicUsi
     (p, first_hits, second_hits)
 }
 
-/// Caps in force: `(connection, dollars, window hours)`.
-fn caps(p: &PipelineState, list: &[(&str, f64, u32)]) {
+/// Limits in force: `(connection, period, dollars)`; several entries may name one connection.
+fn caps(p: &PipelineState, list: &[(&str, SpendPeriod, f64)]) {
+    let mut by_connection: HashMap<ConnectionId, Vec<(SpendPeriod, f64)>> = HashMap::new();
+    for (id, period, usd) in list {
+        by_connection
+            .entry(cid(id))
+            .or_default()
+            .push((*period, *usd));
+    }
     p.catalog.spend().set_limits(
-        list.iter()
-            .map(|(id, usd, hours)| (cid(id), SpendLimit::new(*usd, *hours).unwrap()))
-            .collect::<HashMap<_, _>>(),
+        by_connection
+            .into_iter()
+            .map(|(id, entries)| (id, SpendLimits::new(entries).unwrap()))
+            .collect(),
     );
 }
 
@@ -484,7 +589,7 @@ async fn read(response: axum::response::Response) -> (u16, http::HeaderMap, Valu
 #[tokio::test]
 async fn a_capped_connection_is_skipped_for_the_next_target() {
     let (p, first, second) = two_upstreams().await;
-    caps(&p, &[("first", 1.0, 24)]);
+    caps(&p, &[("first", SpendPeriod::Day, 1.0)]);
     spend(&p, "first", USD, 0);
 
     for _ in 0..3 {
@@ -504,7 +609,7 @@ async fn without_a_cap_or_under_it_routing_is_unchanged() {
     let (p, first, second) = two_upstreams().await;
     spend(&p, "first", 1_000 * USD, 0);
     assert_eq!(ask(&p).await.status(), 200);
-    caps(&p, &[("first", 2_000.0, 24)]);
+    caps(&p, &[("first", SpendPeriod::Day, 2_000.0)]);
     assert_eq!(ask(&p).await.status(), 200);
     assert_eq!((hits(&first), hits(&second)), (2, 0));
 }
@@ -515,7 +620,13 @@ async fn without_a_cap_or_under_it_routing_is_unchanged() {
 #[tokio::test]
 async fn when_every_target_is_capped_the_client_gets_a_402_naming_the_cap() {
     let (p, first, second) = two_upstreams().await;
-    caps(&p, &[("first", 2.0, 24), ("second", 1.0, 24)]);
+    caps(
+        &p,
+        &[
+            ("first", SpendPeriod::Day, 2.0),
+            ("second", SpendPeriod::Day, 1.0),
+        ],
+    );
     // `first` is the route's preference; `second` spent an hour earlier, so it frees first.
     spend(&p, "first", 2 * USD, 0);
     spend(&p, "second", USD, HOUR);
@@ -531,7 +642,7 @@ async fn when_every_target_is_capped_the_client_gets_a_402_naming_the_cap() {
     let message = body["error"]["message"].as_str().unwrap();
     assert!(
         message.contains("connection second:")
-            && message.contains("$1.00 of $1.00 spent in the last 24h")
+            && message.contains("day limit reached: $1.00 of $1.00 spent in the last 24 hours")
             && message.contains("capacity returns in 23h"),
         "{message}"
     );
@@ -554,7 +665,13 @@ async fn a_cap_is_named_only_when_lifting_it_would_let_the_request_through() {
         ],
         Some(&["first", "second"]),
     );
-    caps(&p, &[("first", 1.0, 24), ("outside", 1.0, 24)]);
+    caps(
+        &p,
+        &[
+            ("first", SpendPeriod::Day, 1.0),
+            ("outside", SpendPeriod::Day, 1.0),
+        ],
+    );
     spend(&p, "first", USD, 0);
     spend(&p, "outside", USD, 0);
     let cool = |id: &'static str| {
@@ -594,7 +711,10 @@ async fn without_a_route_the_cap_still_applies() {
         vec![connection("a", &a_url, true), connection("b", &b_url, true)],
         None,
     );
-    caps(&p, &[("a", 1.0, 24), ("b", 1.0, 24)]);
+    caps(
+        &p,
+        &[("a", SpendPeriod::Day, 1.0), ("b", SpendPeriod::Day, 1.0)],
+    );
     spend(&p, "a", USD, 0);
     for _ in 0..4 {
         assert_eq!(ask(&p).await.status(), 200);
@@ -613,7 +733,7 @@ async fn without_a_route_the_cap_still_applies() {
 #[tokio::test]
 async fn a_pinned_connection_ignores_the_cap() {
     let (p, first, second) = two_upstreams().await;
-    caps(&p, &[("first", 1.0, 24)]);
+    caps(&p, &[("first", SpendPeriod::Day, 1.0)]);
     spend(&p, "first", 5 * USD, 0);
 
     let mut pinned = ctx("claude-sonnet-5");
@@ -663,11 +783,125 @@ async fn the_spend_of_a_summary_is_counted_even_when_the_request_fails() {
     let response = run_conversation_pipeline(Arc::clone(&p), with_summary, op()).await;
     assert_eq!(response.status(), 502, "no connection serves it");
 
-    let any = SpendLimit::new(1_000.0, 24).unwrap();
-    let status = p.catalog.spend().status_against(
+    let spent = p.catalog.spend().spent(
         &cid("summarizer"),
-        any,
+        SpendPeriod::Day,
         vkdg_connections::spend::now_ms(),
     );
-    assert_eq!(status.spent_microdollars, 700);
+    assert_eq!(spent, 700);
+}
+
+// Plausible wrong impl: a limit changed from the console takes effect at the next reload tick
+// or restart instead of on the next request; the request after a save must already see it,
+// whether the save lowered the limit or raised it again.
+#[tokio::test]
+async fn a_limit_replaced_between_two_requests_applies_to_the_second() {
+    let (p, first, second) = two_upstreams().await;
+    spend(&p, "first", 3 * USD, 0);
+    caps(&p, &[("first", SpendPeriod::Hour, 10.0)]);
+    assert_eq!(ask(&p).await.status(), 200);
+    assert_eq!((hits(&first), hits(&second)), (1, 0), "under its limit");
+
+    caps(&p, &[("first", SpendPeriod::Hour, 2.0)]);
+    assert_eq!(ask(&p).await.status(), 200);
+    assert_eq!(
+        (hits(&first), hits(&second)),
+        (1, 1),
+        "lowered below what it spent: skipped at once"
+    );
+
+    caps(&p, &[("first", SpendPeriod::Hour, 4.0)]);
+    assert_eq!(ask(&p).await.status(), 200);
+    assert_eq!(
+        (hits(&first), hits(&second)),
+        (2, 1),
+        "raised again: back at once"
+    );
+}
+
+// Plausible wrong impl: routing consults only one limit (the first, or the longest window), so
+// an hour limit that is reached while the day and the total have room still sends traffic to
+// the connection.
+#[tokio::test]
+async fn any_period_reached_skips_the_connection() {
+    let (p, first, second) = two_upstreams().await;
+    caps(
+        &p,
+        &[
+            ("first", SpendPeriod::Hour, 1.0),
+            ("first", SpendPeriod::Day, 100.0),
+            ("first", SpendPeriod::Total, 1_000.0),
+        ],
+    );
+    spend(&p, "first", USD, 0);
+    assert_eq!(ask(&p).await.status(), 200);
+    assert_eq!((hits(&first), hits(&second)), (0, 1));
+}
+
+// Plausible wrong impl: a total limit treated as a window (it frees by itself and the connection
+// comes back), or a reset the routing never sees. A total keeps the connection out until the
+// operator acts, and a reset brings it back on the next request.
+#[tokio::test]
+async fn a_total_limit_holds_a_connection_out_until_it_is_reset() {
+    let (p, first, second) = two_upstreams().await;
+    caps(&p, &[("first", SpendPeriod::Total, 5.0)]);
+    spend(&p, "first", 5 * USD, 0);
+    for _ in 0..2 {
+        assert_eq!(ask(&p).await.status(), 200);
+    }
+    assert_eq!((hits(&first), hits(&second)), (0, 2));
+
+    let now = vkdg_connections::spend::now_ms();
+    let reset = p.catalog.spend().reset_total(&cid("first"), now);
+    assert!(matches!(reset, Ok(Some(_))), "{reset:?}");
+    assert_eq!(ask(&p).await.status(), 200);
+    assert_eq!(
+        (hits(&first), hits(&second)),
+        (1, 2),
+        "the reset reopens it"
+    );
+}
+
+// Plausible wrong impl: the 402 names a connection held by a total as the one that frees first
+// (it never does), or promises a wait when nothing but the operator can lift the limit.
+#[tokio::test]
+async fn the_connection_that_frees_first_is_named_and_a_total_never_is() {
+    let (p, first, second) = two_upstreams().await;
+    caps(
+        &p,
+        &[
+            ("first", SpendPeriod::Total, 1.0),
+            ("second", SpendPeriod::Day, 1.0),
+        ],
+    );
+    spend(&p, "first", USD, 0);
+    spend(&p, "second", USD, 0);
+    let (status, _, body) = read(ask(&p).await).await;
+    assert_eq!(status, 402, "{body}");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("connection second:") && message.contains("capacity returns in"),
+        "{message}"
+    );
+
+    caps(
+        &p,
+        &[
+            ("first", SpendPeriod::Total, 1.0),
+            ("second", SpendPeriod::Total, 1.0),
+        ],
+    );
+    // `second` had no total counter until now: it counts from this limit on.
+    spend(&p, "second", USD, 0);
+    let (status, headers, body) = read(ask(&p).await).await;
+    assert_eq!(status, 402, "{body}");
+    assert!(headers.get("retry-after").is_none());
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("total limit reached")
+            && message.contains("does not free by itself")
+            && !message.contains("capacity returns in"),
+        "{message}"
+    );
+    assert_eq!((hits(&first), hits(&second)), (0, 0));
 }

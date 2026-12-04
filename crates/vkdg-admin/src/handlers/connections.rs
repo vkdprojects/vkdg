@@ -3,7 +3,7 @@ use crate::{
     handlers::{
         response as resp,
         session::get_session,
-        spend::{spend_cap_view, SpendCapView},
+        spend::{check_limits, spend_view, SpendLimitView, SpendTotalView},
     },
     router::AdminState,
 };
@@ -48,11 +48,17 @@ pub struct ConnectionSummary {
     outbound_ip: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failure_count: Option<u32>,
-    /// The connection's `spend_limit` and what has been spent against it:
-    /// `limit_usd`, `window_hours`, `spent_usd`, `capped` and `resets_in_secs`
-    /// (`null` while under the cap). `null` for a connection without a cap.
-    /// Spend is the gateway's own count at list price; unpriced models count as 0.
-    spend_cap: Option<SpendCapView>,
+    /// The connection's `spend_limits` and where each stands, shortest period
+    /// first: `per`, `limit_usd`, `spent_usd`, `remaining_usd`, `capped` and
+    /// `resets_in_secs` (`null` while under the limit, and always for `total`, which
+    /// never frees by itself), plus `since_ms` on `total`. Empty for a connection
+    /// without limits. Spend is the gateway's own count at list price; unpriced
+    /// models count as 0.
+    spend_limits: Vec<SpendLimitView>,
+    /// The running `total` counter, when the connection has one: it keeps counting
+    /// after its `total` limit is removed, until it is reset. Omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spend_total: Option<SpendTotalView>,
 }
 
 #[derive(Serialize)]
@@ -97,7 +103,7 @@ fn chain_insert_index(targets: &[String], tier: Tier, tier_of: impl Fn(&str) -> 
 }
 
 /// Summary with live state from the data plane's catalog when it has this id.
-async fn summarize(
+pub async fn summarize(
     state: &AdminState,
     conn: &vkdg_connections::ConnectionConfig,
 ) -> ConnectionSummary {
@@ -109,6 +115,7 @@ async fn summarize(
     let outbound_ip = account_id
         .as_deref()
         .and_then(|id| account_outbound_ip(state, id));
+    let spend = spend_view(state, &conn.id);
     let mut summary = ConnectionSummary {
         id: conn.id.0.clone(),
         provider: conn.provider.as_str().to_string(),
@@ -128,7 +135,8 @@ async fn summarize(
         account_id,
         outbound_ip,
         failure_count: None,
-        spend_cap: spend_cap_view(state, &conn.id),
+        spend_limits: spend.limits,
+        spend_total: spend.total,
     };
     let Some(live) = state.catalog.as_ref().and_then(|c| c.get(&conn.id)) else {
         return summary;
@@ -236,13 +244,19 @@ pub struct CreateConnectionBody {
     pub weight: Option<u32>,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Spend limits: at most one per period (`hour`, `day`, `week`, `month`,
+    /// `total`). Absent, a new connection has none and an update keeps the ones the
+    /// connection has. Present, they replace those (`[]` removes them all).
+    #[serde(default)]
+    pub spend_limits: Option<Vec<SpendLimitDef>>,
 }
 
 impl CreateConnectionBody {
-    /// `spend_limit` is not part of the body: a new connection has none, and an
-    /// update keeps the one the connection already has. Dropping a cap because a
-    /// client did not resend it would be silent and costly.
-    fn into_def(self, id: String, spend_limit: Option<SpendLimitDef>) -> ConnectionDef {
+    /// `fallback` stands in when the body names no `spend_limits`: nothing for a
+    /// new connection, and for an update the limits the connection already has.
+    /// Dropping a limit because a client did not resend it would be silent and
+    /// costly.
+    fn into_def(self, id: String, fallback: Vec<SpendLimitDef>) -> ConnectionDef {
         ConnectionDef {
             id,
             provider: self.provider,
@@ -253,7 +267,7 @@ impl CreateConnectionBody {
             max_concurrent: self.max_concurrent,
             weight: self.weight,
             tags: self.tags,
-            spend_limit,
+            spend_limits: self.spend_limits.unwrap_or(fallback),
         }
     }
 }
@@ -279,6 +293,13 @@ pub fn rebuild_and_push(
     let snap = Arc::new(snap);
     if let Some(tx) = &state.config_tx {
         let _ = tx.send(snap.clone());
+        // The data plane applies the snapshot a moment later. The limits are applied
+        // here, before this call returns, so the next request already runs under them.
+        if let Some(catalog) = &state.catalog {
+            catalog
+                .spend()
+                .set_limits(snap.spend_limits.as_ref().clone());
+        }
     }
     Ok(snap)
 }
@@ -335,10 +356,14 @@ pub fn connection_id_for_account(
 ///
 /// All route mutations happen before `rebuild_and_push`; on rebuild failure the
 /// connection AND any route mutations are rolled back.
+///
+/// `spend_limits` are set on a connection this call creates; an existing one
+/// keeps its own.
 pub fn ensure_account_connection(
     state: &AdminState,
     provider: &dyn vkdg_provider_sdk::ProviderAdapter,
     account_id: &str,
+    spend_limits: &[SpendLimitDef],
 ) -> Result<Option<String>, AdminError> {
     let Some(store) = &state.gateway_store else {
         return Ok(None);
@@ -408,7 +433,7 @@ pub fn ensure_account_connection(
             max_concurrent: None,
             weight: None,
             tags,
-            spend_limit: None,
+            spend_limits: spend_limits.to_vec(),
         })
         .map_err(store_error)?;
     // --- Route wiring -------------------------------------------------------
@@ -581,8 +606,11 @@ pub async fn create_connection(
     if body.models.is_empty() {
         return resp::validation("models must not be empty");
     }
+    if let Some(Err(reason)) = body.spend_limits.as_deref().map(check_limits) {
+        return resp::validation(&reason);
+    }
     let id = body.id.clone();
-    let def = body.into_def(id, None);
+    let def = body.into_def(id, Vec::new());
     persist_connection(&state, def, StatusCode::CREATED).await
 }
 
@@ -598,15 +626,19 @@ pub async fn update_connection(
     if body.models.is_empty() {
         return resp::validation("models must not be empty");
     }
-    // 404 if not in current snapshot; otherwise the connection keeps its spend cap.
-    let spend_limit = {
+    if let Some(Err(reason)) = body.spend_limits.as_deref().map(check_limits) {
+        return resp::validation(&reason);
+    }
+    // 404 if not in current snapshot; otherwise the connection keeps its spend limits
+    // unless the body names new ones.
+    let kept = {
         let snapshot = state.config_rx.borrow().clone();
         let Some(existing) = snapshot.gateway.connections.iter().find(|c| c.id == id) else {
             return resp::not_found(&id);
         };
-        existing.spend_limit.clone()
+        existing.spend_limits.clone()
     };
-    let def = body.into_def(id, spend_limit);
+    let def = body.into_def(id, kept);
     persist_connection(&state, def, StatusCode::OK).await
 }
 
@@ -760,7 +792,7 @@ mod tests {
                 base_url: None,
                 tags: vec![],
                 endpoint: None,
-                spend_limit: None,
+                spend_limits: vec![],
             }],
             routes: vec![],
             limits: None,
@@ -853,7 +885,7 @@ mod tests {
                 base_url: None,
                 tags: vec![],
                 endpoint: None,
-                spend_limit: None,
+                spend_limits: vec![],
             }],
             routes: vec![],
             limits: None,
@@ -915,7 +947,7 @@ mod tests {
                     base_url: None,
                     tags: vec![],
                     endpoint: None,
-                    spend_limit: None,
+                    spend_limits: vec![],
                 },
                 ConnectionDef {
                     id: "key-conn".into(),
@@ -929,7 +961,7 @@ mod tests {
                     base_url: None,
                     tags: vec![],
                     endpoint: None,
-                    spend_limit: None,
+                    spend_limits: vec![],
                 },
             ],
             routes: vec![],
@@ -1023,7 +1055,7 @@ mod tests {
             base_url: None,
             tags: vec![],
             endpoint: None,
-            spend_limit: None,
+            spend_limits: vec![],
         };
         let gateway_cfg = GatewayConfig {
             listen: "0.0.0.0:8080".into(),
@@ -1115,7 +1147,7 @@ mod tests {
                 base_url: None,
                 tags: vec![],
                 endpoint: None,
-                spend_limit: None,
+                spend_limits: vec![],
             }],
             routes: vec![],
             limits: None,
@@ -1218,6 +1250,7 @@ mod tests {
             max_concurrent: None,
             weight: None,
             tags: vec![],
+            spend_limits: None,
         };
         let resp = create_connection(State(state), headers, Json(body)).await;
         assert_eq!(resp.status(), StatusCode::CREATED);
@@ -1246,7 +1279,7 @@ mod tests {
                 base_url: None,
                 tags: vec![],
                 endpoint: None,
-                spend_limit: None,
+                spend_limits: vec![],
             }],
             routes: vec![],
             limits: None,
@@ -1271,7 +1304,7 @@ mod tests {
                 base_url: None,
                 tags: vec![],
                 endpoint: None,
-                spend_limit: None,
+                spend_limits: vec![],
             })
             .unwrap();
         let state = AdminState {
@@ -1313,7 +1346,7 @@ mod tests {
                 max_concurrent: Some(10),
                 weight: Some(1),
                 tags: vec!["x".into()],
-                spend_limit: None,
+                spend_limits: vec![],
             })
             .unwrap();
         rebuild_and_push(&state).unwrap();
@@ -1420,16 +1453,80 @@ mod tests {
         assert_eq!(v["items"][0]["weight"], 1);
     }
 
-    // Plausible wrong impl: the cap is dropped from the list (the console cannot show it), shown
-    // for a connection that has none, or its spend comes from nowhere (always 0) instead of the
-    // data plane's tracker; or `resets_in_secs` is invented while the connection is under its cap.
+    /// A limit on `per`, for building bodies and expectations.
+    fn limit(usd: f64, per: vkdg_connections::SpendPeriod) -> SpendLimitDef {
+        SpendLimitDef { usd, per }
+    }
+
+    async fn body_of(resp: Response) -> (StatusCode, serde_json::Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    async fn put_limits(
+        state: &AdminState,
+        headers: &HeaderMap,
+        id: &str,
+        limits: Vec<SpendLimitDef>,
+    ) -> (StatusCode, serde_json::Value) {
+        body_of(
+            crate::handlers::spend::put_spend_limits(
+                State(state.clone()),
+                headers.clone(),
+                Path(id.into()),
+                Json(crate::handlers::spend::SpendLimitsBody {
+                    spend_limits: limits,
+                }),
+            )
+            .await,
+        )
+        .await
+    }
+
+    /// A state whose store holds one API-key connection, `claude-api`, with a data plane's
+    /// catalog (no live connections) whose tracker the admin handlers drive.
+    fn state_with_tracker() -> (AdminState, Arc<vkdg_config::GatewayStore>) {
+        let (mut state, _tx) = make_state_with_store();
+        let store = state.gateway_store.clone().unwrap();
+        store
+            .upsert_connection(&ConnectionDef {
+                id: "claude-api".into(),
+                provider: "anthropic".into(),
+                base_url: None,
+                endpoint: None,
+                auth: AuthDef::ApiKey {
+                    env_var: "K".into(),
+                },
+                models: vec!["claude-*".into()],
+                max_concurrent: None,
+                weight: None,
+                tags: vec![],
+                spend_limits: vec![],
+            })
+            .unwrap();
+        state.catalog = Some(Arc::new(vkdg_connections::ConnectionCatalog::new(vec![])));
+        rebuild_and_push(&state).unwrap();
+        (state, store)
+    }
+
+    fn now() -> i64 {
+        vkdg_connections::spend::now_ms()
+    }
+
+    // Plausible wrong impl: limits dropped from the list (the console cannot show them), shown
+    // for a connection that has none, spend that comes from nowhere (always 0) instead of the
+    // data plane's tracker, `resets_in_secs` invented while under a limit, or the start of a
+    // total missing.
     #[tokio::test]
-    async fn list_reports_spend_cap_state_and_null_without_a_cap() {
-        use vkdg_connections::{AuthKind, ConnectionCatalog, ConnectionConfig, ProviderKind};
+    async fn list_reports_every_limit_and_an_empty_list_without_limits() {
+        use vkdg_connections::SpendPeriod::{Day, Hour, Total};
         use vkdg_core::ConnectionId;
         let (mut state, _tx) = make_state_with_store();
         let store = state.gateway_store.clone().unwrap();
-        let def = |id: &str, cap: Option<(f64, u32)>| ConnectionDef {
+        let def = |id: &str, limits: Vec<SpendLimitDef>| ConnectionDef {
             id: id.into(),
             provider: "anthropic".into(),
             base_url: None,
@@ -1441,52 +1538,34 @@ mod tests {
             max_concurrent: None,
             weight: None,
             tags: vec![],
-            spend_limit: cap.map(|(usd, window_hours)| SpendLimitDef { usd, window_hours }),
+            spend_limits: limits,
         };
         for d in [
-            def("over", Some((10.0, 24))),
-            def("under", Some((10.0, 6))),
-            def("free", None),
+            def("over", vec![limit(10.0, Day)]),
+            def("under", vec![limit(10.0, Hour)]),
+            def("free", vec![]),
+            def("totaled", vec![limit(10.0, Total)]),
         ] {
             store.upsert_connection(&d).unwrap();
         }
+        // The catalog exists before the snapshot is pushed, so the limits (and the total's
+        // counter) reach its tracker the way a console save does.
+        let catalog = Arc::new(vkdg_connections::ConnectionCatalog::new(vec![]));
+        state.catalog = Some(Arc::clone(&catalog));
         rebuild_and_push(&state).unwrap();
-
-        let config = |id: &str| ConnectionConfig {
-            id: ConnectionId(id.into()),
-            provider: ProviderKind::Anthropic,
-            auth: AuthKind::ApiKey {
-                env_var: "K".into(),
-            },
-            models: vec!["claude-*".into()],
-            max_concurrent: 10,
-            weight: 1,
-            tags: vec![],
-            endpoint: None,
-            capabilities: vkdg_core::CapabilitySet::default(),
-        };
-        let catalog = Arc::new(ConnectionCatalog::new(vec![
-            config("over"),
-            config("under"),
-            config("free"),
-        ]));
-        let now = vkdg_connections::spend::now_ms();
         for (id, microdollars) in [
             ("over", 12_000_000),
             ("under", 3_000_000),
             ("free", 99_000_000),
+            ("totaled", 4_000_000),
         ] {
             catalog
                 .spend()
-                .record(&ConnectionId(id.into()), microdollars, now);
+                .record(&ConnectionId(id.into()), microdollars, now());
         }
-        state.catalog = Some(catalog);
 
         let resp = list_connections(State(state.clone()), authed_headers(&state)).await;
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let (_, v) = body_of(resp).await;
         let item = |id: &str| {
             v["items"]
                 .as_array()
@@ -1496,83 +1575,350 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        let shape = |cap: &serde_json::Value| {
-            (
-                cap["limit_usd"].as_f64(),
-                cap["window_hours"].as_u64(),
-                cap["spent_usd"].as_f64(),
-                cap["capped"].as_bool(),
-            )
-        };
 
-        let over = item("over")["spend_cap"].clone();
-        assert_eq!(shape(&over), (Some(10.0), Some(24), Some(12.0), Some(true)));
+        let over = item("over");
+        let day = &over["spend_limits"][0];
+        assert_eq!(day["per"], "day");
+        assert_eq!(day["limit_usd"], 10.0);
+        assert_eq!(day["spent_usd"], 12.0);
+        assert_eq!(day["remaining_usd"], 0.0);
+        assert_eq!(day["capped"], true);
         // The oldest spend leaves the window 24 hours after its minute ends.
-        let wait = over["resets_in_secs"].as_u64().expect("capped has a reset");
+        let wait = day["resets_in_secs"].as_u64().expect("capped has a reset");
         assert!((1..=24 * 3_600 + 60).contains(&wait), "{wait}");
+        assert!(day.get("since_ms").is_none(), "{day}");
+        assert!(over.get("spend_total").is_none(), "{over}");
 
-        let under = item("under")["spend_cap"].clone();
-        assert_eq!(shape(&under), (Some(10.0), Some(6), Some(3.0), Some(false)));
-        assert!(under["resets_in_secs"].is_null(), "{under}");
+        let hour = &item("under")["spend_limits"][0];
+        assert_eq!(hour["per"], "hour");
+        assert_eq!(hour["spent_usd"], 3.0);
+        assert_eq!(hour["remaining_usd"], 7.0);
+        assert_eq!(hour["capped"], false);
+        assert!(hour["resets_in_secs"].is_null(), "{hour}");
 
-        // Present and null: "no cap" is not a missing field, and 99 dollars of spend on a
-        // connection without a limit is not a cap.
+        // Present and empty: "no limits" is not a missing field, and 99 dollars of spend on a
+        // connection without a limit is not a limit.
         let free = item("free");
-        assert!(
-            free.get("spend_cap")
-                .is_some_and(serde_json::Value::is_null),
-            "{free}"
+        assert_eq!(free["spend_limits"], serde_json::json!([]));
+        assert!(free.get("spend_total").is_none(), "{free}");
+
+        let totaled = item("totaled");
+        let total = &totaled["spend_limits"][0];
+        assert_eq!(total["per"], "total");
+        assert_eq!(total["spent_usd"], 4.0);
+        assert_eq!(total["remaining_usd"], 6.0);
+        assert!(total["resets_in_secs"].is_null(), "{total}");
+        assert!(total["since_ms"].is_i64(), "{total}");
+        assert_eq!(totaled["spend_total"]["spent_usd"], 4.0);
+        assert_eq!(totaled["spend_total"]["since_ms"], total["since_ms"]);
+        assert!(totaled["spend_total"].get("reset_at_ms").is_none());
+    }
+
+    // Plausible wrong impl: PUT merges with the old list (a removed period survives), saves
+    // but does not reach the running tracker (routing keeps the old limits until a restart),
+    // or drops the counter a total limit started when the limit goes.
+    #[tokio::test]
+    async fn put_spend_limits_replaces_the_list_persists_and_applies_live() {
+        use vkdg_connections::SpendPeriod::{Day, Hour, Total};
+        let (state, store) = state_with_tracker();
+        let h = authed_headers(&state);
+        let id = vkdg_core::ConnectionId("claude-api".into());
+        let tracker = Arc::clone(state.catalog.as_ref().unwrap().spend());
+
+        let first = vec![limit(10.0, Day), limit(50.0, Total)];
+        let (status, body) = put_limits(&state, &h, "claude-api", first.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let listed = body["spend_limits"].as_array().expect("limits listed");
+        let periods: Vec<&str> = listed.iter().map(|l| l["per"].as_str().unwrap()).collect();
+        assert_eq!(periods, ["day", "total"]);
+        assert_eq!(listed[0]["limit_usd"], 10.0);
+        assert_eq!(listed[0]["remaining_usd"], 10.0);
+        assert!(listed[1]["since_ms"].is_i64(), "{body}");
+        assert_eq!(body["spend_total"]["spent_usd"], 0.0);
+        // Saved...
+        assert_eq!(store.load().unwrap().0[0].spend_limits, first);
+        // ...and in force on the running tracker before the answer came back.
+        tracker.record(&id, 12_000_000, now());
+        assert!(tracker.status(&id, now()).expect("in force").capped());
+
+        // Replacing is not merging: only the hour limit remains, and the counter keeps its spend.
+        let (status, body) = put_limits(&state, &h, "claude-api", vec![limit(5.0, Hour)]).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["spend_limits"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(body["spend_limits"][0]["per"], "hour");
+        assert_eq!(body["spend_limits"][0]["capped"], true);
+        assert_eq!(body["spend_total"]["spent_usd"], 12.0);
+        assert_eq!(
+            tracker.status(&id, now()).expect("in force").limits.len(),
+            1
+        );
+        assert_eq!(
+            tracker.total(&id).map(|c| c.spent_microdollars),
+            Some(12_000_000)
         );
     }
 
-    // Plausible wrong impl: PUT rebuilds the def from its body, so editing a connection through
-    // the API silently removes the cap the operator set in the config file; PATCH too, if it
-    // rebuilt the def instead of changing the fields it was sent.
+    // Plausible wrong impl: a bad list reaches the store, an unknown connection gets a row made
+    // for it, or an endpoint answers without a session.
     #[tokio::test]
-    async fn editing_a_connection_keeps_its_spend_cap() {
+    async fn spend_limit_endpoints_refuse_bad_lists_unknown_connections_and_anonymous_callers() {
+        use vkdg_connections::SpendPeriod::{Day, Hour, Month, Total, Week};
+        let (state, store) = state_with_tracker();
+        let h = authed_headers(&state);
+        let before = serde_json::to_string(&store.load().unwrap().0).unwrap();
+
+        let six = vec![
+            limit(1.0, Hour),
+            limit(1.0, Day),
+            limit(1.0, Week),
+            limit(1.0, Month),
+            limit(1.0, Total),
+            limit(1.0, Hour),
+        ];
+        for (limits, expected) in [
+            (vec![limit(1.0, Day), limit(2.0, Day)], "day"),
+            (vec![limit(0.0, Total)], "total"),
+            (vec![limit(10_000_001.0, Month)], "month"),
+            (vec![limit(f64::NAN, Hour)], "hour"),
+            (six, "at most 5"),
+        ] {
+            let (status, body) = put_limits(&state, &h, "claude-api", limits).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(body["code"], "validation_error");
+            assert!(
+                body["message"].as_str().unwrap().contains(expected),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            serde_json::to_string(&store.load().unwrap().0).unwrap(),
+            before,
+            "nothing was saved"
+        );
+
+        let (status, _) = put_limits(&state, &h, "nope", vec![limit(1.0, Day)]).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(store.load().unwrap().0.len(), 1, "no row for an unknown id");
+
+        let body = crate::handlers::spend::SpendLimitsBody {
+            spend_limits: vec![],
+        };
+        let put = crate::handlers::spend::put_spend_limits(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("claude-api".into()),
+            Json(body),
+        )
+        .await;
+        assert_eq!(put.status(), StatusCode::UNAUTHORIZED);
+        let delete = crate::handlers::spend::delete_spend_limits(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("claude-api".into()),
+        )
+        .await;
+        assert_eq!(delete.status(), StatusCode::UNAUTHORIZED);
+        let reset = crate::handlers::spend::reset_spend_total(
+            State(state),
+            HeaderMap::new(),
+            Path("claude-api".into()),
+        )
+        .await;
+        assert_eq!(reset.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // Plausible wrong impl: DELETE also drops the counter (the tally of a connection that had a
+    // total limit disappears), leaves the limits in the tracker (routing keeps refusing), or
+    // forgets to remove them from the store.
+    #[tokio::test]
+    async fn delete_spend_limits_removes_every_limit_but_keeps_the_counter() {
+        use vkdg_connections::SpendPeriod::{Hour, Total};
+        let (state, store) = state_with_tracker();
+        let h = authed_headers(&state);
+        let id = vkdg_core::ConnectionId("claude-api".into());
+        let tracker = Arc::clone(state.catalog.as_ref().unwrap().spend());
+        let limits = vec![limit(1.0, Hour), limit(2.0, Total)];
+        put_limits(&state, &h, "claude-api", limits).await;
+        tracker.record(&id, 3_000_000, now());
+        assert!(tracker.status(&id, now()).unwrap().capped());
+
+        let resp = crate::handlers::spend::delete_spend_limits(
+            State(state.clone()),
+            h.clone(),
+            Path("claude-api".into()),
+        )
+        .await;
+        let (status, body) = body_of(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["spend_limits"], serde_json::json!([]));
+        assert_eq!(body["spend_total"]["spent_usd"], 3.0);
+        assert!(matches!(
+            store.load().unwrap().0[0].spend_limits.as_slice(),
+            []
+        ));
+        assert!(tracker.status(&id, now()).is_none(), "nothing is enforced");
+        assert_eq!(
+            tracker.total(&id).map(|c| c.spent_microdollars),
+            Some(3_000_000)
+        );
+    }
+
+    // Plausible wrong impl: a reset that answers with the old figures, makes a counter for a
+    // connection that never had one (an invented "since"), or pretends to work without the
+    // data plane that holds the counter.
+    #[tokio::test]
+    async fn reset_total_zeroes_the_counter_and_says_when() {
+        use vkdg_connections::SpendPeriod::Total;
+        let (state, _store) = state_with_tracker();
+        let h = authed_headers(&state);
+        let id = vkdg_core::ConnectionId("claude-api".into());
+        let tracker = Arc::clone(state.catalog.as_ref().unwrap().spend());
+        let reset = |state: &AdminState, id: &str| {
+            crate::handlers::spend::reset_spend_total(
+                State(state.clone()),
+                h.clone(),
+                Path(id.into()),
+            )
+        };
+
+        // No total limit was ever set, so there is no counter to reset.
+        let (status, body) = body_of(reset(&state, "claude-api").await).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "no_total_counter");
+        assert!(tracker.total(&id).is_none(), "a reset invents no counter");
+
+        put_limits(&state, &h, "claude-api", vec![limit(5.0, Total)]).await;
+        tracker.record(&id, 6_000_000, now());
+        let (status, body) = body_of(reset(&state, "claude-api").await).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["spend_total"]["spent_usd"], 0.0);
+        assert!(body["spend_total"]["reset_at_ms"].is_i64(), "{body}");
+        assert_eq!(body["spend_limits"][0]["spent_usd"], 0.0);
+        assert_eq!(body["spend_limits"][0]["capped"], false, "it reopens");
+        assert_eq!(
+            body["spend_limits"][0]["since_ms"],
+            body["spend_total"]["since_ms"]
+        );
+
+        let (status, _) = body_of(reset(&state, "nope").await).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let mut headless = state.clone();
+        headless.catalog = None;
+        let (status, body) = body_of(reset(&headless, "claude-api").await).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    }
+
+    // Plausible wrong impl: limits in the create body ignored (a connection registered with
+    // limits is uncapped), left out of the running data plane, or accepted when they cannot be
+    // built.
+    #[tokio::test]
+    async fn create_connection_takes_spend_limits_and_refuses_bad_ones() {
+        use vkdg_connections::SpendPeriod::Week;
+        let (state, store) = state_with_tracker();
+        let h = authed_headers(&state);
+        let body = |limits: serde_json::Value| -> Json<CreateConnectionBody> {
+            Json(
+                serde_json::from_value(serde_json::json!({
+                    "id": "second", "provider": "anthropic",
+                    "auth": {"type": "api_key", "env_var": "K"},
+                    "models": ["claude-*"], "spend_limits": limits
+                }))
+                .unwrap(),
+            )
+        };
+
+        let bad = body(serde_json::json!([{"usd": 1, "per": "day"}, {"usd": 2, "per": "day"}]));
+        let (status, reply) =
+            body_of(create_connection(State(state.clone()), h.clone(), bad).await).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert!(store.load().unwrap().0.iter().all(|c| c.id != "second"));
+
+        let good = body(serde_json::json!([{"usd": 20, "per": "week"}]));
+        let (status, reply) = body_of(create_connection(State(state.clone()), h, good).await).await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        assert_eq!(reply["spend_limits"][0]["per"], "week");
+        let stored = store.load().unwrap().0;
+        let second = stored.iter().find(|c| c.id == "second").unwrap();
+        assert_eq!(second.spend_limits, vec![limit(20.0, Week)]);
+        let id = vkdg_core::ConnectionId("second".into());
+        let live = state.catalog.as_ref().unwrap().spend().status(&id, now());
+        assert!(live.is_some(), "in force as soon as it exists");
+    }
+
+    async fn put_kiro(
+        state: &AdminState,
+        headers: &HeaderMap,
+        spend_limits: Option<serde_json::Value>,
+    ) -> StatusCode {
+        let mut json = serde_json::json!({
+            "id": "kiro-1", "provider": "kiro", "base_url": null, "endpoint": "runtime",
+            "auth": {"type": "account", "account": "kiro-1"}, "models": ["claude-*"],
+            "max_concurrent": 10, "weight": 4, "tags": ["x"]
+        });
+        if let Some(limits) = spend_limits {
+            json["spend_limits"] = limits;
+        }
+        let body: CreateConnectionBody = serde_json::from_value(json).unwrap();
+        update_connection(
+            State(state.clone()),
+            headers.clone(),
+            Path("kiro-1".into()),
+            Json(body),
+        )
+        .await
+        .status()
+    }
+
+    // Plausible wrong impl: PUT rebuilds the def from its body, so editing a connection through
+    // the API silently removes the limits the operator set; PATCH too, if it rebuilt the def
+    // instead of changing the fields it was sent; or a PUT that does name limits is ignored.
+    #[tokio::test]
+    async fn editing_a_connection_keeps_its_spend_limits_unless_the_put_names_new_ones() {
+        use vkdg_connections::SpendPeriod::{Day, Hour, Total};
         use vkdg_core::ConnectionId;
         let (state, store) = state_with_account_connection();
         let mut def = store.load().unwrap().0.remove(0);
-        let cap = SpendLimitDef {
-            usd: 40.0,
-            window_hours: 12,
-        };
-        def.spend_limit = Some(cap.clone());
+        let limits = vec![limit(40.0, Hour), limit(900.0, Total)];
+        def.spend_limits = limits.clone();
         store.upsert_connection(&def).unwrap();
         rebuild_and_push(&state).unwrap();
-        let live_cap = || {
+        let live = || {
             state
                 .config_rx
                 .borrow()
                 .spend_limits
                 .get(&ConnectionId("kiro-1".into()))
-                .map(|l| (l.limit_microdollars(), l.window_hours()))
+                .map(|set| {
+                    set.iter()
+                        .map(|l| (l.period(), l.limit_microdollars()))
+                        .collect::<Vec<_>>()
+                })
         };
-        assert_eq!(live_cap(), Some((40_000_000, 12)));
+        let kept = Some(vec![(Hour, 40_000_000), (Total, 900_000_000)]);
+        assert_eq!(live(), kept);
 
         let h = authed_headers(&state);
         let (status, _) = patch(&state, &h, "kiro-1", serde_json::json!({ "weight": 2 })).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(live_cap(), Some((40_000_000, 12)), "after PATCH");
+        assert_eq!(live(), kept, "after PATCH");
 
-        let body: CreateConnectionBody = serde_json::from_value(serde_json::json!({
-            "id": "kiro-1", "provider": "kiro", "base_url": null, "endpoint": "runtime",
-            "auth": {"type": "account", "account": "kiro-1"}, "models": ["claude-*"],
-            "max_concurrent": 10, "weight": 4, "tags": ["x"]
-        }))
-        .unwrap();
-        let resp = update_connection(
-            State(state.clone()),
-            h.clone(),
-            Path("kiro-1".into()),
-            Json(body),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(live_cap(), Some((40_000_000, 12)), "after PUT");
+        assert_eq!(put_kiro(&state, &h, None).await, StatusCode::OK);
+        assert_eq!(live(), kept, "after a PUT that names no limits");
         let stored = store.load().unwrap().0;
-        assert_eq!(stored[0].spend_limit, Some(cap));
+        assert_eq!(stored[0].spend_limits, limits);
         assert_eq!(stored[0].weight, Some(4), "the PUT itself still applied");
+
+        let new = serde_json::json!([{"usd": 7, "per": "day"}]);
+        assert_eq!(put_kiro(&state, &h, Some(new)).await, StatusCode::OK);
+        assert_eq!(live(), Some(vec![(Day, 7_000_000)]), "named limits replace");
+
+        let empty = serde_json::json!([]);
+        assert_eq!(put_kiro(&state, &h, Some(empty)).await, StatusCode::OK);
+        assert_eq!(live(), None, "an empty list removes them");
+
+        let twice = serde_json::json!([{"usd": 1, "per": "day"}, {"usd": 2, "per": "day"}]);
+        let refused = put_kiro(&state, &h, Some(twice)).await;
+        assert_eq!(refused, StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     // -------------------------------------------------------------------------
@@ -1676,7 +2022,7 @@ mod tests {
                 max_concurrent: None,
                 weight: None,
                 tags: vec![],
-                spend_limit: None,
+                spend_limits: vec![],
             })
             .unwrap();
         store
@@ -1691,7 +2037,7 @@ mod tests {
         rebuild_and_push(&state).unwrap();
 
         let provider = claude_provider();
-        let conn_id = ensure_account_connection(&state, &provider, "acct-1")
+        let conn_id = ensure_account_connection(&state, &provider, "acct-1", &[])
             .unwrap()
             .unwrap();
 
@@ -1714,7 +2060,7 @@ mod tests {
         let (state, _tx) = make_state_with_store();
         let store = state.gateway_store.clone().unwrap();
         let provider = claude_provider();
-        let conn_id = ensure_account_connection(&state, &provider, "acct-2")
+        let conn_id = ensure_account_connection(&state, &provider, "acct-2", &[])
             .unwrap()
             .unwrap();
 
@@ -1735,13 +2081,13 @@ mod tests {
         let store = state.gateway_store.clone().unwrap();
         let provider = claude_provider();
         // First call creates the connection + route.
-        ensure_account_connection(&state, &provider, "acct-3")
+        ensure_account_connection(&state, &provider, "acct-3", &[])
             .unwrap()
             .unwrap();
         let (_, routes_after_first) = store.load().unwrap();
 
         // Second call — account already has a connection.
-        ensure_account_connection(&state, &provider, "acct-3").unwrap();
+        ensure_account_connection(&state, &provider, "acct-3", &[]).unwrap();
         let (conns, routes_after_second) = store.load().unwrap();
 
         // Routes must be identical to after the first call.
@@ -1782,7 +2128,7 @@ mod tests {
                 max_concurrent: None,
                 weight: None,
                 tags: vec![],
-                spend_limit: None,
+                spend_limits: vec![],
             })
             .unwrap();
         store
@@ -1811,7 +2157,7 @@ mod tests {
 
         let routes_before: Vec<_> = store.load().unwrap().1;
         let provider = claude_provider();
-        let result = ensure_account_connection(&state, &provider, "acct-4");
+        let result = ensure_account_connection(&state, &provider, "acct-4", &[]);
 
         // Must report an error (rebuild failed).
         assert!(result.is_err(), "expected error from rebuild failure");
@@ -1861,7 +2207,7 @@ mod tests {
             max_concurrent: None,
             weight: None,
             tags: vec![],
-            spend_limit: None,
+            spend_limits: vec![],
         };
         store.upsert_connection(&login("old-sub-x")).unwrap();
         store.upsert_connection(&login("old-sub-y")).unwrap();
@@ -1878,7 +2224,7 @@ mod tests {
                 max_concurrent: None,
                 weight: None,
                 tags: vec![],
-                spend_limit: None,
+                spend_limits: vec![],
             })
             .unwrap();
         store
@@ -1901,7 +2247,7 @@ mod tests {
     #[test]
     fn a_new_subscription_joins_a_fallback_chain_ahead_of_the_api_key() {
         let (state, store) = state_with_chain("fallback_chain");
-        let id = ensure_account_connection(&state, &login_provider(), "claude-new")
+        let id = ensure_account_connection(&state, &login_provider(), "claude-new", &[])
             .unwrap()
             .unwrap();
         let (conns, routes) = store.load().unwrap();
@@ -1926,7 +2272,7 @@ mod tests {
     #[test]
     fn other_strategies_append_and_an_api_key_account_is_tagged_and_joins_last() {
         let (state, store) = state_with_chain("round_robin");
-        let id = ensure_account_connection(&state, &login_provider(), "claude-new")
+        let id = ensure_account_connection(&state, &login_provider(), "claude-new", &[])
             .unwrap()
             .unwrap();
         let (_, routes) = store.load().unwrap();
@@ -1953,7 +2299,7 @@ mod tests {
             },
         );
         accounts.upsert(&key).unwrap();
-        let id = ensure_account_connection(&state, &login_provider(), &key.id)
+        let id = ensure_account_connection(&state, &login_provider(), &key.id, &[])
             .unwrap()
             .unwrap();
         let (conns, routes) = store.load().unwrap();

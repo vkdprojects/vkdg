@@ -86,8 +86,10 @@ export interface ConnectionSummary {
   tier?: 'subscription' | 'api';
   /** Set only while cooling down. */
   failure_count?: number;
-  /** The connection's `spend_limit` and where it stands; `null` without a cap. */
-  spend_cap?: SpendCap | null;
+  /** The connection's spend limits, shortest period first, and where each stands; empty without limits. */
+  spend_limits?: SpendLimitState[];
+  /** The running `total` counter, when the connection has one (it also survives its `total` limit being removed). */
+  spend_total?: SpendTotal;
 }
 
 /** PATCH body: an absent field is left as it is. `models` must be non-empty; the numbers at least 1. */
@@ -208,27 +210,52 @@ export interface Account {
    */
   local_usage?: LocalUsage;
   /**
-   * The spend cap of the connection that serves this API-key account, with what
-   * has been spent against it; with several connections, the one that is capped
-   * or closest to its cap. Absent when none has a cap.
+   * The connection that serves this API-key account: the one its spend limits
+   * apply to. Absent for other accounts and for a key with no connection.
    */
-  spend_cap?: SpendCap;
+  connection_id?: string;
+  /** That connection's spend limits and where each stands; present, possibly empty, with `connection_id`. */
+  spend_limits?: SpendLimitState[];
+  /** The running `total` counter of that connection, when it has one. */
+  spend_total?: SpendTotal;
 }
 
+/** What a spend limit counts over: rolling windows (not calendar periods), or everything since the counter began. */
+export type SpendPeriod = 'hour' | 'day' | 'week' | 'month' | 'total';
+
 /**
- * A connection's `spend_limit` and where it stands. `spent_usd` is what this
- * gateway counted from finished responses at list price (a model with no price
- * counts as 0), not provider billing.
+ * One spend limit of a connection and where it stands. Spend is what this gateway
+ * counted from finished responses at list price (a model with no price counts as
+ * 0), not provider billing.
  */
-export interface SpendCap {
+export interface SpendLimitState {
+  per: SpendPeriod;
   limit_usd: number;
-  window_hours: number;
-  /** Spent inside the trailing window. */
+  /** Spent inside the window, or since the counter began for `total`. */
   spent_usd: number;
+  /** What is left before the limit; 0 once it is reached. */
+  remaining_usd: number;
   /** The limit is reached: the connection takes no requests. */
   capped: boolean;
-  /** While capped: seconds until spend ages out of the window enough to lift the cap. `null` while under it. */
+  /** While a windowed limit is reached: seconds until it frees. `null` while under it, and always for `total`, which never frees by itself. */
   resets_in_secs: number | null;
+  /** `total` only: when its counter began counting (UTC milliseconds). */
+  since_ms?: number;
+}
+
+/** The running `total` counter of a connection. */
+export interface SpendTotal {
+  spent_usd: number;
+  /** When counting began: the first `total` limit, or the last reset (UTC milliseconds). */
+  since_ms: number;
+  /** When it was last reset by hand (UTC milliseconds); absent if never. */
+  reset_at_ms?: number;
+}
+
+/** One entry of a spend limits body: at most one per period, `usd` above 0 and at most 10,000,000. */
+export interface SpendLimitInput {
+  usd: number;
+  per: SpendPeriod;
 }
 
 /** Requests by how they ended. */
@@ -856,6 +883,15 @@ export const api = {
     req<ConnectionSummary>('PATCH', `/admin/v1/connections/${encodeURIComponent(id)}`, patch),
   resetConnectionCooldown: (id: string) =>
     req<ConnectionSummary>('POST', `/admin/v1/connections/${encodeURIComponent(id)}/reset-cooldown`),
+  /** Replaces every spend limit of a connection with this list; `[]` removes them. Applied at once. */
+  putSpendLimits: (id: string, spendLimits: SpendLimitInput[]) =>
+    req<ConnectionSummary>('PUT', `/admin/v1/connections/${encodeURIComponent(id)}/spend-limits`, { spend_limits: spendLimits }),
+  /** Removes every spend limit of a connection; its `total` counter keeps counting. */
+  deleteSpendLimits: (id: string) =>
+    req<ConnectionSummary>('DELETE', `/admin/v1/connections/${encodeURIComponent(id)}/spend-limits`),
+  /** Zeroes the `total` counter of a connection and starts counting from now. 409 `no_total_counter` when it has none. */
+  resetSpendTotal: (id: string) =>
+    req<ConnectionSummary>('POST', `/admin/v1/connections/${encodeURIComponent(id)}/spend-limits/reset-total`),
   /** Removes the connection and every route target naming it; the account behind it stays. */
   deleteConnection: (id: string) =>
     req<void>('DELETE', `/admin/v1/connections/${encodeURIComponent(id)}`),
@@ -893,8 +929,9 @@ export const api = {
     req<LoginStart>('POST', `/admin/v1/oauth/${encodeURIComponent(provider)}/start`, { method, params, account_id: accountId }),
   pollLogin: (provider: string, login_id: string, code?: string) =>
     req<LoginPoll>('POST', `/admin/v1/oauth/${encodeURIComponent(provider)}/poll`, { login_id, code }),
-  importToken: (provider: string, method: string, params: Record<string, string>, accountId?: string) =>
-    req<{ status: 'done'; account: Account } & ConnectionOutcome>('POST', `/admin/v1/oauth/${encodeURIComponent(provider)}/import`, { method, params, account_id: accountId }),
+  /** `spendLimits` apply to the connection created for a new API-key account; not for logins. */
+  importToken: (provider: string, method: string, params: Record<string, string>, accountId?: string, spendLimits?: SpendLimitInput[]) =>
+    req<{ status: 'done'; account: Account } & ConnectionOutcome>('POST', `/admin/v1/oauth/${encodeURIComponent(provider)}/import`, { method, params, account_id: accountId, spend_limits: spendLimits }),
   listRoutes: () =>
     req<{ items: RouteSummary[] }>('GET', '/admin/v1/routes'),
   previewRoute: (model: string) =>

@@ -6,7 +6,8 @@
   import Badge from './Badge.svelte';
   import UsageWindows from './UsageWindows.svelte';
   import LocalUsage from './LocalUsage.svelte';
-  import SpendCapLine from './SpendCapLine.svelte';
+  import SpendLimitLine from './SpendLimitLine.svelte';
+  import SpendLimitsEditor from './SpendLimitsEditor.svelte';
 
   /**
    * Renders an account's plan credits honestly: a real meter when the
@@ -14,7 +15,8 @@
    * didn't, and nothing at all when the provider has no credits concept.
    * An API-key account also gets what this gateway itself counted for it
    * (LocalUsage), under the provider's own figures and never in their place.
-   * A spend cap on its connection shows below that (SpendCapLine), counted the same way.
+   * Its spend limits show below that, counted the same way: one line in a table cell
+   * (SpendLimitLine), the editable section on a card (SpendLimitsEditor).
    * Shared by the provider detail, overview and accounts pages so the three
    * screens agree on what "credits" means.
    */
@@ -22,9 +24,13 @@
     account: Account;
     /** `compact` drops the panel chrome/foot for use inside a dense table cell. */
     variant?: 'panel' | 'compact';
+    /** The card's editor changed the spend limits on the gateway: reload the account list. */
+    onchanged?: () => void;
   }
 
-  let { account, variant = 'panel' }: Props = $props();
+  let { account, variant = 'panel', onchanged = () => {} }: Props = $props();
+
+  const hasLimits = $derived((account.spend_limits?.length ?? 0) > 0);
 
   /** Coarse "checked X ago" — a cache-age hint, not a live clock. */
   function checkedAgo(iso: string): string {
@@ -82,14 +88,22 @@
       <Badge status="unknown" label={m.plan_limits_unavailable()} />
     {/if}
   </div>
-{:else if variant === 'compact' && !account.local_usage && !account.spend_cap}
+{:else if variant === 'compact' && !account.local_usage && !hasLimits}
   <span class="no-credits">—</span>
 {/if}
 {#if account.local_usage}
   <LocalUsage {account} {variant} />
 {/if}
-{#if account.spend_cap}
-  <SpendCapLine cap={account.spend_cap} {variant} />
+{#if variant === 'compact'}
+  {#if hasLimits}<SpendLimitLine limits={account.spend_limits ?? []} />{/if}
+{:else if account.connection_id}
+  <SpendLimitsEditor
+    connectionId={account.connection_id}
+    label={account.label}
+    limits={account.spend_limits ?? []}
+    total={account.spend_total}
+    {onchanged}
+  />
 {/if}
 
 <style>

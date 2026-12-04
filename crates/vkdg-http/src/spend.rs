@@ -21,7 +21,7 @@ use std::sync::Arc;
 use vkdg_admin::handlers::requests::RequestLog;
 use vkdg_admin::handlers::usage::spend_of;
 use vkdg_connections::spend::{now_ms, SPEND_CAP};
-use vkdg_connections::{ConnectionCatalog, SpendStatus, SpendTracker};
+use vkdg_connections::{ConnectionCatalog, LimitStatus, SpendPeriod, SpendStatus, SpendTracker};
 use vkdg_core::efficiency::{DeliverySource, SummaryOutcome};
 use vkdg_core::pipeline::PipelineCtx;
 use vkdg_core::pricing::{BilledTokens, ModelPrice};
@@ -124,12 +124,14 @@ pub struct WarmUp {
 }
 
 /// Refill `tracker` from the request history, so restarting the gateway does not
-/// hand a capped connection a fresh allowance. Call it before serving.
+/// hand a limited connection a fresh allowance. Call it before serving.
 ///
 /// Reads the finished rows the history still holds (the newest 10,000 by
 /// default): spend older than that, and the spend of keys that keep no history
 /// (`no_log`), is not counted. What counts is what the usage totals count
-/// ([`spend_of`]), placed where the request finished.
+/// ([`spend_of`]), placed where the request finished. Only the rolling windows
+/// are refilled: the `total` counter is saved exactly and never touches the
+/// history, or a restart would count the same spend twice.
 pub fn warm_from_history(tracker: &SpendTracker, log: &RequestLog) -> WarmUp {
     let (rows, truncated) = log.settled(MAX_WARM_ROWS);
     let mut counted = 0;
@@ -138,7 +140,7 @@ pub fn warm_from_history(tracker: &SpendTracker, log: &RequestLog) -> WarmUp {
             .started_at_ms
             .saturating_add(row.duration_ms.unwrap_or(0).max(0));
         for (connection, cost) in spend_of(row) {
-            tracker.record(&ConnectionId(connection), cost, at_ms);
+            tracker.refill(&ConnectionId(connection), cost, at_ms);
             counted += 1;
         }
     }
@@ -151,22 +153,79 @@ pub fn warm_from_history(tracker: &SpendTracker, log: &RequestLog) -> WarmUp {
 }
 
 /// The error a client gets when `connection` is the one that would have served
-/// it and is at its cap: which cap, what was spent, when capacity returns. It is
-/// a 402, which clients do not retry, and says outright that retrying fails.
+/// it and has reached a limit: which limit, what was spent, when capacity
+/// returns (or that it does not by itself). It is a 402, which clients do not
+/// retry, and says outright that retrying fails.
 pub(crate) fn cap_error(connection: &ConnectionId, status: &SpendStatus) -> VkdgError {
-    let wait = status.resets_in_secs.unwrap_or(0);
     VkdgError::SpendCapReached {
         connection: connection.0.clone(),
-        detail: format!(
-            "{} of {} spent in the last {}h; capacity returns in {}. \
-             The limit is set by the gateway operator: retrying sooner will fail.",
-            usd_text(status.spent_microdollars),
-            usd_text(status.limit.limit_microdollars()),
-            status.limit.window_hours(),
-            wait_text(wait),
+        detail: status.blocking().map_or_else(
+            || "a spend limit is reached".to_owned(),
+            |limit| limit_detail(limit, status),
         ),
-        resets_in_secs: wait,
+        resets_in_secs: status.resets_in_secs(),
     }
+}
+
+/// The words for the limit that closes a connection: which one, how much, and
+/// when it opens again, or that it never does by itself.
+fn limit_detail(limit: &LimitStatus, status: &SpendStatus) -> String {
+    let period = limit.limit.period();
+    let spent = usd_text(limit.spent_microdollars);
+    let cap = usd_text(limit.limit.limit_microdollars());
+    let name = period.as_str();
+    let also = also_reached(status, period);
+    if period == SpendPeriod::Total {
+        let since = limit
+            .since_ms
+            .map_or_else(String::new, |ms| format!(" since {}", date_text(ms)));
+        return format!(
+            "{name} limit reached: {spent} of {cap} spent{since}; it does not free by itself.{also} \
+             The limit is set by the gateway operator: retrying will fail until it is raised, \
+             its counter is reset or it is removed."
+        );
+    }
+    let window = window_words(period);
+    let wait = wait_text(limit.resets_in_secs.unwrap_or(0));
+    format!(
+        "{name} limit reached: {spent} of {cap} spent in the last {window}; capacity returns in {wait}.{also} \
+         The limit is set by the gateway operator: retrying sooner will fail."
+    )
+}
+
+/// The other limits of `status` that are reached too, as a sentence; empty when
+/// `blocking` is the only one.
+fn also_reached(status: &SpendStatus, blocking: SpendPeriod) -> String {
+    let others: Vec<&str> = status
+        .limits
+        .iter()
+        .filter(|limit| limit.capped && limit.limit.period() != blocking)
+        .map(|limit| limit.limit.period().as_str())
+        .collect();
+    if others.is_empty() {
+        String::new()
+    } else {
+        format!(" Also reached: {}.", others.join(", "))
+    }
+}
+
+/// A rolling window as a client reads it.
+fn window_words(period: SpendPeriod) -> &'static str {
+    match period {
+        SpendPeriod::Hour => "hour",
+        SpendPeriod::Day => "24 hours",
+        SpendPeriod::Week => "7 days",
+        SpendPeriod::Month => "30 days",
+        SpendPeriod::Total => "period",
+    }
+}
+
+/// A moment for a client to read: UTC, to the minute.
+fn date_text(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms).map_or_else(
+        || ms.to_string(),
+        |at| at.format("%Y-%m-%d %H:%M UTC").to_string(),
+    )
 }
 
 /// Dollars rounded down to the cent, so a spend that reached its limit never
@@ -220,7 +279,7 @@ async fn blame_cap(
             .catalog
             .spend()
             .status(id, now)
-            .filter(|status| status.capped)
+            .filter(SpendStatus::capped)
         else {
             continue;
         };
@@ -239,7 +298,7 @@ async fn blame_cap(
     }
     candidates
         .into_iter()
-        .min_by_key(|(_, status)| status.resets_in_secs)
+        .min_by_key(|(_, status)| status.resets_in_secs().unwrap_or(u64::MAX))
         .map(|(id, status)| cap_error(id, &status))
 }
 
@@ -268,7 +327,7 @@ pub(crate) fn check_step(
     connection: &ConnectionId,
 ) -> Result<(), VkdgError> {
     match pipeline.catalog.spend().status(connection, now_ms()) {
-        Some(status) if status.capped => Err(cap_error(connection, &status)),
+        Some(status) if status.capped() => Err(cap_error(connection, &status)),
         _ => Ok(()),
     }
 }

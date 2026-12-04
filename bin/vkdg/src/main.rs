@@ -494,6 +494,24 @@ async fn serve(
                 .ok()
                 .map(|s| (*s.gateway).clone())
         });
+        // Limits follow the last edit: at start the saved ones stand, and the file's apply
+        // when the file is saved while the gateway runs. Say so when they differ.
+        if let Some(file) = &base_cfg {
+            for def in file
+                .connections
+                .iter()
+                .filter(|d| !d.spend_limits.is_empty())
+            {
+                let saved = conn_defs.iter().find(|c| c.id == def.id);
+                if saved.is_some_and(|saved| saved.spend_limits != def.spend_limits) {
+                    tracing::warn!(
+                        connection = %def.id,
+                        "spend_limits in the config file differ from the saved ones, which stand at start; \
+                         save the file while the gateway runs to apply the file's, or change them in the console"
+                    );
+                }
+            }
+        }
         let mut gateway = base_cfg.unwrap_or_else(|| vkdg_config::schema::GatewayConfig {
             listen: "0.0.0.0:8080".into(),
             connections: vec![],
@@ -536,7 +554,8 @@ async fn serve(
         Arc::clone(&credentials),
         Arc::clone(&registry),
         efficiency.runtime(),
-    );
+        &gateway_store,
+    )?;
     pipeline.hooks = Arc::clone(&hooks);
     efficiency.bind_routing(Arc::clone(&pipeline.router), Arc::clone(&pipeline.catalog));
     // A restart must not hand a capped connection a fresh allowance: count what the
@@ -833,7 +852,8 @@ fn build_pipeline_from_snapshot(
     credentials: Arc<CredentialManager>,
     provider_registry: Arc<ProviderRegistry>,
     efficiency: Arc<EfficiencyRuntime>,
-) -> PipelineState {
+    gateway_store: &Arc<GatewayStore>,
+) -> Result<PipelineState> {
     let admission = Arc::new(AdmissionGuard::new(
         snap.limits
             .max_concurrent_requests
@@ -841,11 +861,22 @@ fn build_pipeline_from_snapshot(
     ));
     let router = Arc::new(VkdgRouter::new(snap.routes.as_ref().clone()));
     let catalog = Arc::new(ConnectionCatalog::new(snap.connections.as_ref().clone()));
-    // Caps are checked here; applied on every reload next to the connections they belong to.
+    // The `total` spend counters come back from the store first, so a connection that
+    // reached its total limit is still closed after a restart. Then the limits are applied,
+    // and again on every reload next to the connections they belong to. A store that cannot
+    // be read stops the start: a total limit that silently began again from zero is what the
+    // counter exists to prevent.
+    let restored = catalog
+        .spend()
+        .attach_store(gateway_store.clone())
+        .map_err(|e| anyhow::anyhow!("spend totals: {e}"))?;
+    if restored > 0 {
+        tracing::info!(counters = restored, "spend total counters restored");
+    }
     catalog
         .spend()
         .set_limits(snap.spend_limits.as_ref().clone());
-    PipelineState {
+    Ok(PipelineState {
         admission,
         router,
         catalog,
@@ -869,7 +900,7 @@ fn build_pipeline_from_snapshot(
         relay_enabled: false,
         request_log: None,
         hooks: Default::default(),
-    }
+    })
 }
 
 // ── Config sources ─────────────────────────────────────────────────────────────
@@ -893,7 +924,7 @@ fn env_snapshot(max_concurrent: usize) -> Result<ConfigSnapshot> {
             max_concurrent: u32::try_from(max_concurrent).ok(),
             weight: Some(1),
             tags: vec![],
-            spend_limit: None,
+            spend_limits: vec![],
         }],
         routes: vec![RouteDef {
             id: "default".into(),
@@ -911,11 +942,14 @@ fn env_snapshot(max_concurrent: usize) -> Result<ConfigSnapshot> {
 }
 
 /// Ids a config file defined, so a later edit can tell "the file dropped it"
-/// from "the console made it".
+/// from "the console made it", and the `spend_limits` it listed for each, so an
+/// edit that leaves them alone leaves what the console saved alone too.
 #[derive(Default)]
 struct FileOwned {
     connections: std::collections::HashSet<String>,
     routes: std::collections::HashSet<String>,
+    /// `spend_limits` of each connection that listed any, as the file had them.
+    spend_limits: std::collections::HashMap<String, Vec<vkdg_config::SpendLimitDef>>,
 }
 
 impl FileOwned {
@@ -928,6 +962,13 @@ impl FileOwned {
                 .map(|c| c.id.clone())
                 .collect(),
             routes: snap.gateway.routes.iter().map(|r| r.id.clone()).collect(),
+            spend_limits: snap
+                .gateway
+                .connections
+                .iter()
+                .filter(|c| !c.spend_limits.is_empty())
+                .map(|c| (c.id.clone(), c.spend_limits.clone()))
+                .collect(),
         }
     }
 }
@@ -936,8 +977,15 @@ impl FileOwned {
 /// return the snapshot to publish. The file's connections and routes are added
 /// or replaced by id, ones it used to define and no longer does are removed,
 /// and everything else (what the console made) is kept. Saving the file used
-/// to swap the live connections for the file's, dropping the console's. The
-/// store is written only after the merged snapshot validates, so a rejected
+/// to swap the live connections for the file's, dropping the console's.
+///
+/// Spend limits follow the last edit, so a file save never undoes a console
+/// save: a connection's `spend_limits` from the file replace the saved ones only
+/// when the file changed that list since it was last applied (or since the
+/// gateway started); otherwise the saved list stays, whatever else in the
+/// entry changed.
+///
+/// The store is written only after the merged snapshot validates, so a rejected
 /// reload changes nothing.
 fn merge_file(
     file: &ConfigSnapshot,
@@ -952,8 +1000,18 @@ fn merge_file(
     connections.retain(|c| !owned.connections.contains(&c.id) || now.connections.contains(&c.id));
     routes.retain(|r| !owned.routes.contains(&r.id) || now.routes.contains(&r.id));
     for def in &file.gateway.connections {
+        let mut def = def.clone();
+        if let Some(saved) = connections.iter().find(|c| c.id == def.id) {
+            let listed = owned
+                .spend_limits
+                .get(&def.id)
+                .map_or(&[][..], Vec::as_slice);
+            if def.spend_limits.as_slice() == listed {
+                def.spend_limits.clone_from(&saved.spend_limits);
+            }
+        }
         connections.retain(|c| c.id != def.id);
-        connections.push(def.clone());
+        connections.push(def);
     }
     for def in &file.gateway.routes {
         routes.retain(|r| r.id != def.id);
@@ -2348,6 +2406,7 @@ fn setup_yaml(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vkdg_connections::SpendPeriod;
 
     fn loads(yaml: &str) -> Result<ConfigSnapshot, String> {
         let dir = std::env::temp_dir().join(format!("vkdg-setup-{}", uuid::Uuid::new_v4()));
@@ -2430,7 +2489,7 @@ mod tests {
             max_concurrent: None,
             weight: None,
             tags: vec![],
-            spend_limit: None,
+            spend_limits: vec![],
         }
     }
 
@@ -2513,6 +2572,7 @@ mod tests {
         let owned = FileOwned {
             connections: ["file-c".to_owned()].into(),
             routes: ["r-file".to_owned()].into(),
+            spend_limits: Default::default(),
         };
 
         let merged = merge_file(&file_with(&[], 5), &owned, &store, 2).unwrap();
@@ -2697,22 +2757,37 @@ mod tests {
         );
     }
 
-    /// A config file with connection `file-c`, capped at `usd` dollars a day when given.
-    fn capped_file(usd: Option<u32>) -> ConfigSnapshot {
-        let cap = usd.map_or_else(String::new, |usd| {
-            format!("    spend_limit: {{ usd: {usd} }}\n")
-        });
+    /// A config file with connection `file-c` whose `spend_limits` is `limits`, a YAML
+    /// list such as `[{ usd: 10, per: day }]`; empty for none.
+    fn limited_file(limits: &str) -> ConfigSnapshot {
+        let limits = if limits.is_empty() {
+            String::new()
+        } else {
+            format!("    spend_limits: {limits}\n")
+        };
         loads(&format!(
-            "listen: 0.0.0.0:8080\nconnections:\n  - id: file-c\n    provider: anthropic\n    auth: {{ type: api_key, env_var: K }}\n    models: [\"claude-*\"]\n{cap}routes: []\n"
+            "listen: 0.0.0.0:8080\nconnections:\n  - id: file-c\n    provider: anthropic\n    auth: {{ type: api_key, env_var: K }}\n    models: [\"claude-*\"]\n{limits}routes: []\n"
         ))
         .unwrap()
     }
 
-    // Refutes: caps read only at startup (an edit of the config file would wait for a restart),
-    // a reload that resets what was spent (every edit hands out a fresh allowance), and a
-    // reload refused for its efficiency policy that changed the caps anyway.
+    /// The limits of `id` in a snapshot, as `(period, microdollars)`.
+    fn limits_of(snap: &ConfigSnapshot, id: &str) -> Option<Vec<(SpendPeriod, u64)>> {
+        snap.spend_limits
+            .get(&vkdg_core::ConnectionId(id.into()))
+            .map(|set| {
+                set.iter()
+                    .map(|l| (l.period(), l.limit_microdollars()))
+                    .collect()
+            })
+    }
+
+    // Refutes: limits read only at startup (an edit of the config file would wait for a
+    // restart), a reload that resets what was spent (every edit hands out a fresh allowance, a
+    // total counter included), and a reload refused for its efficiency policy that changed the
+    // limits anyway.
     #[tokio::test]
-    async fn reload_applies_caps_keeps_spend_and_a_refused_reload_changes_nothing() {
+    async fn reload_applies_limits_keeps_spend_and_a_refused_reload_changes_nothing() {
         use vkdg_core::efficiency::{EfficiencyConfig, ResponseCacheConfig};
         let dir = tempfile::tempdir().unwrap();
         let blocker = dir.path().join("blocker");
@@ -2741,38 +2816,219 @@ mod tests {
             efficiency,
         };
         let id = vkdg_core::ConnectionId("file-c".into());
-        let cap = |live: &LiveConfig| {
+        let in_force = |live: &LiveConfig| {
             live.catalog
                 .spend()
-                .limit(&id)
-                .map(|limit| limit.limit_microdollars())
+                .status(&id, vkdg_connections::spend::now_ms())
+                .map(|status| {
+                    status
+                        .limits
+                        .iter()
+                        .map(|l| (l.limit.period(), l.limit.limit_microdollars()))
+                        .collect::<Vec<_>>()
+                })
         };
         let held_out = |live: &LiveConfig| live.catalog.unroutable("claude-sonnet-5");
 
-        live.apply(&capped_file(Some(10))).await.unwrap();
-        assert_eq!(cap(&live), Some(10_000_000));
+        live.apply(&limited_file(
+            "[{ usd: 10, per: day }, { usd: 300, per: total }]",
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            in_force(&live),
+            Some(vec![
+                (SpendPeriod::Day, 10_000_000),
+                (SpendPeriod::Total, 300_000_000)
+            ])
+        );
 
-        // $12 spent: over the cap, so out of routing.
+        // $12 spent: over the day limit, so out of routing.
         let now = vkdg_connections::spend::now_ms();
         live.catalog.spend().record(&id, 12_000_000, now);
         assert_eq!(held_out(&live), vec![(id.clone(), "spend_cap")]);
 
-        // Raising the cap in the file frees the connection at once; the spend is still counted.
-        live.apply(&capped_file(Some(50))).await.unwrap();
-        assert_eq!(cap(&live), Some(50_000_000));
+        // Raising the day limit in the file frees the connection at once; the spend and the
+        // total counter are still counted.
+        live.apply(&limited_file(
+            "[{ usd: 50, per: day }, { usd: 300, per: total }]",
+        ))
+        .await
+        .unwrap();
         assert!(matches!(held_out(&live).as_slice(), []));
+        assert_eq!(
+            live.catalog
+                .spend()
+                .total(&id)
+                .map(|c| c.spent_microdollars),
+            Some(12_000_000)
+        );
 
-        // A reload refused for its policy leaves the caps as they were.
+        // A reload refused for its policy leaves the limits as they were.
         let refused = live
-            .apply(&with_policy(&capped_file(Some(1)), unopenable))
+            .apply(&with_policy(
+                &limited_file("[{ usd: 1, per: hour }]"),
+                unopenable,
+            ))
             .await;
         assert!(refused.is_err());
-        assert_eq!(cap(&live), Some(50_000_000));
+        assert_eq!(
+            in_force(&live),
+            Some(vec![
+                (SpendPeriod::Day, 50_000_000),
+                (SpendPeriod::Total, 300_000_000)
+            ])
+        );
 
-        // Dropping the cap removes it; putting a low one back sees the spend that was kept.
-        live.apply(&capped_file(None)).await.unwrap();
-        assert_eq!(cap(&live), None);
-        live.apply(&capped_file(Some(10))).await.unwrap();
+        // Dropping the limits removes them but not the counter; putting a low one back sees the
+        // spend that was kept.
+        live.apply(&limited_file("")).await.unwrap();
+        assert_eq!(in_force(&live), None);
+        assert_eq!(
+            live.catalog
+                .spend()
+                .total(&id)
+                .map(|c| c.spent_microdollars),
+            Some(12_000_000)
+        );
+        live.apply(&limited_file("[{ usd: 10, per: day }]"))
+            .await
+            .unwrap();
         assert_eq!(held_out(&live), vec![(id.clone(), "spend_cap")]);
+    }
+
+    // Refutes: a restart that forgets the total counters (a connection that reached its total
+    // limit takes requests again), or starts serving before they are loaded.
+    #[tokio::test]
+    async fn a_restart_restores_the_total_counters_before_serving() {
+        use vkdg_core::efficiency::EfficiencyConfig;
+        let store = Arc::new(GatewayStore::in_memory().unwrap());
+        let id = vkdg_core::ConnectionId("file-c".into());
+        store
+            .save_spend_total(
+                &id,
+                &vkdg_connections::TotalCounter {
+                    spent_microdollars: 12_000_000,
+                    since_ms: 5,
+                    reset_at_ms: None,
+                },
+            )
+            .unwrap();
+        let efficiency = Arc::new(
+            EfficiencyController::open(Arc::clone(&store), &EfficiencyConfig::default()).unwrap(),
+        );
+        let snap = limited_file("[{ usd: 10, per: total }]");
+
+        let pipeline = build_pipeline_from_snapshot(
+            &snap,
+            10,
+            Arc::new(CredentialManager::new()),
+            build_provider_registry(),
+            efficiency.runtime(),
+            &store,
+        )
+        .unwrap();
+
+        let counter = pipeline.catalog.spend().total(&id).expect("restored");
+        assert_eq!(
+            (counter.spent_microdollars, counter.since_ms),
+            (12_000_000, 5)
+        );
+        assert_eq!(
+            pipeline.catalog.unroutable("claude-sonnet-5"),
+            vec![(id, "spend_cap")]
+        );
+    }
+
+    // Refutes: a file save that replaces each connection it lists with the file's copy, so a
+    // limit saved from the console vanishes on the next unrelated edit of the file (a safety
+    // cap removed without a word); or the opposite, a file whose limits never apply.
+    #[test]
+    fn a_file_save_changes_limits_only_when_the_file_changed_them() {
+        use vkdg_connections::SpendPeriod::{Day, Hour, Total};
+        let store = GatewayStore::in_memory().unwrap();
+        let first = limited_file("[{ usd: 10, per: day }]");
+        store.set_connections(&first.gateway.connections).unwrap();
+        let mut console = api_key_conn("console-c", &["gpt-*"]);
+        console.spend_limits = vec![vkdg_config::SpendLimitDef {
+            usd: 3.0,
+            per: Hour,
+        }];
+        store.upsert_connection(&console).unwrap();
+        let owned = FileOwned::of(&first);
+
+        // The console raises the day limit and adds a total on the file's connection.
+        let mut saved = store
+            .load()
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|c| c.id == "file-c")
+            .unwrap();
+        saved.spend_limits = vec![
+            vkdg_config::SpendLimitDef {
+                usd: 50.0,
+                per: Day,
+            },
+            vkdg_config::SpendLimitDef {
+                usd: 500.0,
+                per: Total,
+            },
+        ];
+        store.upsert_connection(&saved).unwrap();
+
+        // The file is saved for another reason (its models changed), listing the same limits it
+        // always had: the console's limits stand and the rest of the entry applies.
+        let edited = loads(
+            "listen: 0.0.0.0:8080\nconnections:\n  - id: file-c\n    provider: anthropic\n    auth: { type: api_key, env_var: K }\n    models: [\"claude-*\", \"extra-*\"]\n    spend_limits: [{ usd: 10, per: day }]\nroutes: []\n",
+        )
+        .unwrap();
+        let merged = merge_file(&edited, &owned, &store, 2).unwrap();
+        assert_eq!(
+            limits_of(&merged, "file-c"),
+            Some(vec![(Day, 50_000_000), (Total, 500_000_000)])
+        );
+        let file_c = merged.connections.iter().find(|c| c.id.0 == "file-c");
+        assert_eq!(file_c.unwrap().models, ["claude-*", "extra-*"]);
+        assert_eq!(
+            limits_of(&merged, "console-c"),
+            Some(vec![(Hour, 3_000_000)]),
+            "a connection the file does not define is never touched"
+        );
+
+        // Changing the limits in the file applies the file's list.
+        let relimited = limited_file("[{ usd: 25, per: hour }]");
+        let merged = merge_file(&relimited, &FileOwned::of(&edited), &store, 3).unwrap();
+        assert_eq!(limits_of(&merged, "file-c"), Some(vec![(Hour, 25_000_000)]));
+
+        // Dropping them from the file removes them: that is an edit of the file's limits too.
+        let none = limited_file("");
+        let merged = merge_file(&none, &FileOwned::of(&relimited), &store, 4).unwrap();
+        assert_eq!(limits_of(&merged, "file-c"), None);
+        assert_eq!(
+            limits_of(&merged, "console-c"),
+            Some(vec![(Hour, 3_000_000)])
+        );
+    }
+
+    // Refutes: a file that never listed limits for a connection wiping the ones the console
+    // saved on its next save.
+    #[test]
+    fn a_file_that_never_lists_limits_leaves_the_console_ones_alone() {
+        use vkdg_connections::SpendPeriod::Week;
+        let store = GatewayStore::in_memory().unwrap();
+        let first = limited_file("");
+        store.set_connections(&first.gateway.connections).unwrap();
+        let mut saved = store.load().unwrap().0.remove(0);
+        saved.spend_limits = vec![vkdg_config::SpendLimitDef {
+            usd: 8.0,
+            per: Week,
+        }];
+        store.upsert_connection(&saved).unwrap();
+
+        let merged = merge_file(&limited_file(""), &FileOwned::of(&first), &store, 2).unwrap();
+        assert_eq!(limits_of(&merged, "file-c"), Some(vec![(Week, 8_000_000)]));
+        let stored = store.load().unwrap().0;
+        assert_eq!(stored[0].spend_limits, saved.spend_limits, "saved too");
     }
 }

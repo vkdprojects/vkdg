@@ -1393,12 +1393,11 @@ mod tests {
         )
     }
 
-    /// Microdollars the tracker counted for `acct`, whatever its cap.
+    /// Microdollars the tracker counted for `acct` over the last day, whatever its limits.
     fn counted(tracker: &vkdg_connections::SpendTracker) -> u64 {
-        let any = vkdg_connections::SpendLimit::new(1_000_000.0, 24).unwrap();
         let acct = vkdg_core::ConnectionId("acct".into());
         let now = vkdg_connections::spend::now_ms();
-        tracker.status_against(&acct, any, now).spent_microdollars
+        tracker.spent(&acct, vkdg_connections::SpendPeriod::Day, now)
     }
 
     async fn drain(response: Response) {

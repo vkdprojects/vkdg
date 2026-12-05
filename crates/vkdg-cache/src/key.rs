@@ -420,6 +420,19 @@ mod tests {
         }
     }
 
+    // Plausible wrong impl refuted: folding an absent temperature into zero when the key
+    // is built (`unwrap_or(0.0)`). A request that sets none is sampled with the
+    // provider's default and a listed model replays it, so it must neither read nor
+    // write the entry of a request that asked for temperature zero.
+    #[test]
+    fn an_absent_temperature_is_not_temperature_zero() {
+        let mut zero = request("hello");
+        zero.temperature = Some(0.0);
+        let mut absent = zero.clone();
+        absent.temperature = None;
+        assert_ne!(key(&scope(), &absent), key(&scope(), &zero));
+    }
+
     // Refutes keying on a hint: a prompt-cache marker or the derived session key
     // would split identical questions into separate entries (false misses).
     #[test]

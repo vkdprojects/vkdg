@@ -247,6 +247,62 @@ describe('saveEfficiencyConfig', () => {
   });
 });
 
+// What the second round of efficiency features adds to the policy. The gateway leaves a field out of its
+// JSON while it holds its default, so a policy reaches the console with these fields or without them.
+const roundTwo: EfficiencyConfig = {
+  ...policy,
+  response_cache: { ...policy.response_cache, unset_temperature_models: ['claude-sonnet-5-*', 'gpt-5*'] },
+  compression: { ...policy.compression, enabled: true, dedupe_results: true, dedupe_min_chars: 4_000 },
+  prefix_warmup: { enabled: true, min_tokens: 50_000, max_wait_ms: 8_000, max_in_flight: 64 },
+};
+
+describe('the round-two efficiency settings', () => {
+  // Wrong impl: a client that rebuilds the body from the fields it knew at the time, so a save drops the warm-up,
+  // the duplicate pointer, shadow mode and the replay list, or one that adds defaults to a policy that left them out.
+  it('PUTs the policy as given, new and unknown fields included, and adds none', async () => {
+    const bodies: unknown[] = [];
+    server.use(
+      http.put(`${BASE}/admin/v1/efficiency/config`, async ({ request }) => {
+        bodies.push(await request.json());
+        return HttpResponse.json(efficiencyView);
+      }),
+    );
+    const future = { ...roundTwo, future_section: { depth: 1 } } as EfficiencyConfig;
+
+    await api.saveEfficiencyConfig(3, roundTwo);
+    await api.saveEfficiencyConfig(4, future);
+    await api.saveEfficiencyConfig(5, policy);
+
+    expect(bodies).toEqual([
+      { expected_revision: 3, config: roundTwo },
+      { expected_revision: 4, config: future },
+      { expected_revision: 5, config: policy },
+    ]);
+    expect(bodies[2]).not.toHaveProperty('config.prefix_warmup');
+    expect(bodies[2]).not.toHaveProperty('config.compression.shadow');
+  });
+
+  // Wrong impl: a client that fills the missing fields with defaults, which would show the policy as having
+  // settings the gateway never reported (and send them back to a gateway that may not know them).
+  it('returns the view as the gateway sent it, with the new fields present or left out', async () => {
+    const views: EfficiencyView[] = [
+      { revision: 1, source: 'file', config: policy, editable: true },
+      { revision: 2, source: 'admin', config: roundTwo, editable: true },
+    ];
+    let next = 0;
+    server.use(http.get(`${BASE}/admin/v1/efficiency/config`, () => HttpResponse.json(views[next++])));
+
+    const sparse = await api.efficiencyConfig();
+    const rich = await api.efficiencyConfig();
+
+    expect(sparse).toEqual(views[0]);
+    expect(sparse.config).not.toHaveProperty('prefix_warmup');
+    expect(sparse.config.compression).not.toHaveProperty('dedupe_min_chars');
+    expect(rich).toEqual(views[1]);
+    expect(rich.config.prefix_warmup?.max_wait_ms).toBe(8_000);
+  });
+});
+
 describe('clearEfficiencyOverride', () => {
   // Wrong impl: wrong verb, or the revision left out of the query so the gateway cannot refuse a stale clear.
   it('DELETEs naming the revision in the query and returns the live settings', async () => {

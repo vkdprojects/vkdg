@@ -101,6 +101,15 @@ pub fn build_admin_router(state: AdminState) -> Router {
             post(crate::handlers::model_sync::sync_models),
         )
         .route(
+            "/admin/v1/connections/{id}/spend-limits",
+            put(crate::handlers::spend::put_spend_limits)
+                .delete(crate::handlers::spend::delete_spend_limits),
+        )
+        .route(
+            "/admin/v1/connections/{id}/spend-limits/reset-total",
+            post(crate::handlers::spend::reset_spend_total),
+        )
+        .route(
             "/admin/v1/keys",
             get(crate::handlers::keys::list_keys).post(crate::handlers::keys::create_key),
         )
@@ -277,6 +286,17 @@ mod auth_tests {
                 r#"{"password":"xxxxxxxxxxxxxxxx"}"#,
             ),
             ("GET", "/admin/v1/connections", ""),
+            (
+                "PUT",
+                "/admin/v1/connections/x/spend-limits",
+                r#"{"spend_limits":[]}"#,
+            ),
+            ("DELETE", "/admin/v1/connections/x/spend-limits", ""),
+            (
+                "POST",
+                "/admin/v1/connections/x/spend-limits/reset-total",
+                "",
+            ),
             ("GET", "/admin/v1/keys", ""),
             ("GET", "/admin/v1/routes", ""),
             ("GET", "/admin/v1/requests", ""),

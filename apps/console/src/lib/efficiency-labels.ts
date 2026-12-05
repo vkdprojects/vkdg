@@ -2,7 +2,9 @@
 // unknown value (a newer gateway) is shown as the gateway sent it instead of
 // throwing, as the other status vocabularies do.
 
+import { formatPercent } from '$lib/format.js';
 import { m } from '$lib/paraglide/messages.js';
+import { formatDuration } from '$lib/status.js';
 
 const delivery: Record<string, () => string> = {
   upstream: m.eff_delivery_upstream,
@@ -30,6 +32,30 @@ const dedupOutcome: Record<string, () => string> = {
   bypass: m.eff_dedup_outcome_bypass,
 };
 
+const warmupOutcome: Record<string, () => string> = {
+  leader: m.eff_warmup_outcome_leader,
+  follower: m.eff_warmup_outcome_follower,
+  timed_out: m.eff_warmup_outcome_timed_out,
+  leader_failed: m.eff_warmup_outcome_leader_failed,
+};
+
+// Only the outcomes that held a request back earn a badge in a list of requests.
+const warmupShort: Record<string, () => string> = {
+  follower: m.eff_warmup_short_follower,
+  timed_out: m.eff_warmup_short_timed_out,
+};
+
+const toolClass: Record<string, () => string> = {
+  log: m.eff_class_log,
+  test_output: m.eff_class_test_output,
+  source_code: m.eff_class_source_code,
+  json: m.eff_class_json,
+  diff: m.eff_class_diff,
+  error: m.eff_class_error,
+  text: m.eff_class_text,
+  other: m.eff_class_other,
+};
+
 const summaryStatus: Record<string, () => string> = {
   completed: m.eff_summary_status_completed,
   failed: m.eff_summary_status_failed,
@@ -42,4 +68,13 @@ export const deliveryLabel = (v: string): string => delivery[v]?.() ?? v;
 export const deliveryShortLabel = (v: string): string | undefined => deliveryShort[v]?.();
 export const cacheOutcomeLabel = (v: string): string => cacheOutcome[v]?.() ?? v;
 export const dedupOutcomeLabel = (v: string): string => dedupOutcome[v]?.() ?? v;
+export const warmupOutcomeLabel = (v: string): string => warmupOutcome[v]?.() ?? v;
+/** Short badge text for a request the warm-up gate held back; `undefined` for any other outcome. */
+export const warmupShortLabel = (v: string): string | undefined => warmupShort[v]?.();
+/** The name of a class of tool result (`log`, `json`, ...). */
+export const toolClassLabel = (v: string): string => toolClass[v]?.() ?? v;
 export const summaryStatusLabel = (v: string): string => summaryStatus[v]?.() ?? v;
+
+// An unmeasured figure is a dash, never a zero.
+export const shareLabel = (v: number | null): string => (v === null ? m.common_none() : formatPercent(v));
+export const msLabel = (v: number | null): string => (v === null ? m.common_none() : formatDuration(v));

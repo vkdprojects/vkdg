@@ -741,6 +741,7 @@ dependencies = [
  "serde_yaml",
  "tokio",
  "tower 0.5.3",
+ "vkdg-admin",
  "vkdg-connections",
  "vkdg-core",
  "vkdg-http",
@@ -4688,6 +4689,7 @@ dependencies = [
  "axum 0.8.9",
  "bytes",
  "chrono",
+ "flate2",
  "futures",
  "http",
  "http-body-util",
@@ -4717,6 +4719,7 @@ dependencies = [
  "vkdg-policy-compress",
  "vkdg-provider-sdk",
  "vkdg-routing",
+ "zstd",
 ]
 
 [[package]]
@@ -4740,7 +4743,6 @@ name = "vkdg-ingress-openai"
 version = "0.1.0"
 dependencies = [
  "axum 0.8.9",
- "bytes",
  "futures",
  "http",
  "serde",

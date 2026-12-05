@@ -4,6 +4,8 @@
   import { api } from '$lib/api.js';
   import type { Account, ConnectionOutcome, LoginMethod, LoginStart } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
+  import { emptyDraft, limitsOf } from '$lib/spend-limits.js';
+  import type { Draft } from '$lib/spend-limits.js';
   import StepDeviceCode from './StepDeviceCode.svelte';
   import StepError from './StepError.svelte';
   import StepPickMethod from './StepPickMethod.svelte';
@@ -29,6 +31,9 @@
   let methods = $state<LoginMethod[]>([]);
   let methodId = $state('');
   let params = $state<Record<string, string>>({});
+  /** Spend limits for the connection a new API key gets: the optional step of the key form. */
+  let spendDraft = $state<Draft>(emptyDraft());
+  let spendAttempted = $state(false);
   let loadingMethods = $state(false);
   let busy = $state(false);
   let step = $state<Step>('pick');
@@ -70,6 +75,8 @@
     flow = null;
     pkceCode = '';
     params = {};
+    spendDraft = emptyDraft();
+    spendAttempted = false;
     busy = false;
   }
 
@@ -121,6 +128,8 @@
     methodId = id;
     const found = methods.find((x) => x.id === id);
     params = Object.fromEntries((found?.fields ?? []).map((f) => [f.id, f.default ?? '']));
+    spendDraft = emptyDraft();
+    spendAttempted = false;
   }
 
   function filledParams(): Record<string, string> {
@@ -140,7 +149,14 @@
     busy = true;
     try {
       if (method.flow === 'import_token') {
-        const res = await api.importToken(selected, method.id, filledParams(), accountId);
+        // Limits from the optional step belong to the connection a new API key gets.
+        const limits = method.id === 'api_key' && !accountId ? limitsOf(spendDraft) : [];
+        if (limits === null) {
+          // A row the gateway would refuse: the step opens and says why.
+          spendAttempted = true;
+          return;
+        }
+        const res = await api.importToken(selected, method.id, filledParams(), accountId, limits.length > 0 ? limits : undefined);
         if (g === gen) finish(res);
         return;
       }
@@ -229,6 +245,9 @@
             {methodId}
             {method}
             bind:params
+            bind:spendDraft
+            {spendAttempted}
+            spendEnabled={!accountId}
             {loadingMethods}
             {busy}
             onpick={pickMethod}

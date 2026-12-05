@@ -2,15 +2,17 @@
 // Each test names the wrong implementation it defeats.
 
 import { describe, it, expect } from 'vitest';
-import type { EfficiencyConfig, RequestSummary } from '../api';
+import type { EfficiencyConfig, OptimizationReport, RequestSummary } from '../api';
 import {
   NUMBER_FIELDS,
+  compressionMode,
   compressionShare,
   draftChanged,
   draftIssues,
   draftToConfig,
   enabledFeatures,
   parseCount,
+  parsePatternList,
   provenance,
   scaleBytes,
   settingsFromConflict,
@@ -18,7 +20,8 @@ import {
   toDraft,
 } from '../efficiency';
 
-// The gateway's defaults, as the contract states them.
+// The gateway's defaults, as the gateway sends them: a field that holds its default is left out of its
+// JSON, so none of the round-two fields (warm-up, shadow, duplicate pointers, replay list) is here.
 const config: EfficiencyConfig = {
   response_cache: { enabled: false, path: null, ttl_secs: 300, max_entries: 1000, max_body_bytes: 1_048_576, max_bytes: 16_777_216 },
   dedup: { enabled: false, wait_timeout_ms: 30_000, max_in_flight: 1024, max_response_bytes: 1_048_576 },
@@ -32,6 +35,33 @@ const config: EfficiencyConfig = {
     summary: { model: '', max_tokens: 2048, timeout_ms: 15_000, max_input_bytes: 131_072, max_concurrent: 1 },
   },
 };
+
+// A policy carrying every round-two field, as the gateway sends it once they differ from the defaults.
+const full: EfficiencyConfig = {
+  ...config,
+  response_cache: { ...config.response_cache, enabled: true, unset_temperature_models: ['claude-sonnet-5-*', 'gpt-5*'] },
+  compression: { ...config.compression, enabled: true, shadow: true, dedupe_results: true, dedupe_min_chars: 4_000 },
+  prefix_warmup: { enabled: true, min_tokens: 50_000, max_wait_ms: 8_000, max_in_flight: 64 },
+};
+
+// The same fields present but at their defaults, as a gateway that always wrote them would send them.
+const explicit: EfficiencyConfig = {
+  ...config,
+  response_cache: { ...config.response_cache, unset_temperature_models: [] },
+  compression: { ...config.compression, shadow: false, dedupe_results: false, dedupe_min_chars: 2_000 },
+  prefix_warmup: { enabled: false, min_tokens: 30_000, max_wait_ms: 20_000, max_in_flight: 256 },
+};
+
+// Svelte hands the form a deep reactive proxy: every nested object and array is a proxy too.
+const reactive = <T extends object>(value: T): T =>
+  new Proxy(value, {
+    get(target, key, receiver) {
+      const v = Reflect.get(target, key, receiver);
+      return v && typeof v === 'object' ? reactive(v) : v;
+    },
+  });
+
+const LIST = 'response_cache.unset_temperature_models';
 
 describe('the policy draft', () => {
   // Wrong impl: a form that drops, retypes or renames a field on the way through (a null path becoming '',
@@ -94,7 +124,95 @@ describe('the policy draft', () => {
           ? [path]
           : [];
 
-    expect(NUMBER_FIELDS.map((f) => f.path).sort()).toEqual(leaves(config).sort());
+    expect(NUMBER_FIELDS.map((f) => f.path).sort()).toEqual(leaves(full).sort());
+  });
+
+  // Wrong impl: a missing field shown as "undefined" or 0, so saving the form would write a bad value
+  // into a field the gateway left out because it holds its default.
+  it('shows the gateway default for each field the gateway left out', () => {
+    const draft = toDraft(config);
+
+    expect(draft.numbers).toMatchObject({
+      'compression.dedupe_min_chars': '2000',
+      'prefix_warmup.min_tokens': '30000',
+      'prefix_warmup.max_wait_ms': '20000',
+      'prefix_warmup.max_in_flight': '256',
+    });
+    expect(draft.prefix_warmup).toEqual({ enabled: false });
+    expect(draft.compression).toEqual({ enabled: false, shadow: false, dedupe_results: false });
+    expect(draft.response_cache.unset_temperature_models).toBe('');
+  });
+
+  // Wrong impl: a form that drops or retypes a round-two field on the way through (the list flattened, a
+  // section rebuilt without its numbers), or one that clones with structuredClone, which a Svelte reactive
+  // proxy defeats.
+  it('round-trips a policy that carries every round-two field, through a deep reactive proxy', () => {
+    expect(() => structuredClone(reactive(full))).toThrow();
+    const draft = toDraft(reactive(full));
+
+    expect(draft.response_cache.unset_temperature_models).toBe('claude-sonnet-5-*\ngpt-5*');
+    expect(draftToConfig(reactive(full), draft)).toEqual(full);
+    expect(draftChanged(full, draft)).toBe(false);
+    expect(draftIssues(draft)).toEqual([]);
+  });
+
+  // Wrong impl: a form that writes the default into a field the gateway left out (an older gateway refuses
+  // the unknown key), or one that deletes a default-valued field the live policy did carry.
+  it('sends back exactly the round-two fields the live policy had', () => {
+    const untouched = draftToConfig(config, toDraft(config));
+
+    expect(untouched).not.toHaveProperty('prefix_warmup');
+    expect(untouched.compression).not.toHaveProperty('shadow');
+    expect(untouched.compression).not.toHaveProperty('dedupe_results');
+    expect(untouched.compression).not.toHaveProperty('dedupe_min_chars');
+    expect(untouched.response_cache).not.toHaveProperty('unset_temperature_models');
+    expect(draftToConfig(explicit, toDraft(explicit))).toEqual(explicit);
+  });
+
+  // Wrong impl: an edit of a round-two field landing on another field, a half-written warm-up section, or a
+  // pattern list sent as typed (blanks and blank lines included).
+  it('applies an edit of the round-two fields to those fields only', () => {
+    const draft = toDraft(config);
+    draft.prefix_warmup.enabled = true;
+    draft.numbers['prefix_warmup.min_tokens'] = ' 50000 ';
+    draft.compression.shadow = true;
+    draft.compression.dedupe_results = true;
+    draft.numbers['compression.dedupe_min_chars'] = '4000';
+    draft.response_cache.unset_temperature_models = '  claude-sonnet-5-*  \r\n\r\ngpt-5*\n';
+
+    expect(draftChanged(config, draft)).toBe(true);
+    expect(draftIssues(draft)).toEqual([]);
+    expect(draftToConfig(config, draft)).toEqual({
+      ...config,
+      response_cache: { ...config.response_cache, unset_temperature_models: ['claude-sonnet-5-*', 'gpt-5*'] },
+      compression: { ...config.compression, shadow: true, dedupe_results: true, dedupe_min_chars: 4_000 },
+      prefix_warmup: { enabled: true, min_tokens: 50_000, max_wait_ms: 20_000, max_in_flight: 256 },
+    });
+  });
+
+  // Wrong impl: clearing a field the live policy carried leaves the old value behind.
+  it('writes a round-two field back to its default when the live policy carried it', () => {
+    const draft = toDraft(full);
+    draft.prefix_warmup.enabled = false;
+    draft.compression.shadow = false;
+    draft.compression.dedupe_results = false;
+    draft.response_cache.unset_temperature_models = '';
+    const sent = draftToConfig(full, draft);
+
+    expect(sent.prefix_warmup).toEqual({ enabled: false, min_tokens: 50_000, max_wait_ms: 8_000, max_in_flight: 64 });
+    expect(sent.compression).toMatchObject({ shadow: false, dedupe_results: false, dedupe_min_chars: 4_000 });
+    expect(sent.response_cache.unset_temperature_models).toEqual([]);
+  });
+
+  // Wrong impl: rebuilding the policy from the fields the form models, which loses whatever a newer gateway added.
+  it('keeps fields it does not know, in every section', () => {
+    const future = JSON.parse(JSON.stringify(full));
+    future.response_cache.future_flag = true;
+    future.compression.future_limits = { depth: 2 };
+    future.prefix_warmup.future_mode = 'eager';
+    future.future_section = { a: 1 };
+
+    expect(draftToConfig(reactive(future), toDraft(future))).toEqual(future);
   });
 });
 
@@ -130,6 +248,21 @@ describe('draft validation', () => {
     ['compaction.keep_recent_turns', '1001', 'range'],
     ['compaction.summary.max_concurrent', '17', 'range'],
     ['compaction.summary.max_concurrent', '16', null],
+    ['compression.dedupe_min_chars', '499', 'range'],
+    ['compression.dedupe_min_chars', '500', null],
+    ['compression.dedupe_min_chars', '1000000', null],
+    ['compression.dedupe_min_chars', '1000001', 'range'],
+    ['prefix_warmup.min_tokens', '999', 'range'],
+    ['prefix_warmup.min_tokens', '1000', null],
+    ['prefix_warmup.min_tokens', '1000000', null],
+    ['prefix_warmup.min_tokens', '1000001', 'range'],
+    ['prefix_warmup.max_wait_ms', '99', 'range'],
+    ['prefix_warmup.max_wait_ms', '100', null],
+    ['prefix_warmup.max_wait_ms', '120000', null],
+    ['prefix_warmup.max_wait_ms', '120001', 'range'],
+    ['prefix_warmup.max_in_flight', '0', 'range'],
+    ['prefix_warmup.max_in_flight', '100000', null],
+    ['prefix_warmup.max_in_flight', '100001', 'range'],
   ])('%s = %s: %s', (path, text, kind) => {
     const issues = issueFor(path, text);
 
@@ -175,6 +308,74 @@ describe('draft validation', () => {
   ])('parseCount(%j) is %j', (text, expected) => {
     expect(parseCount(text)).toBe(expected);
   });
+
+  const listIssues = (text: string) => {
+    const draft = toDraft(config);
+    draft.response_cache.unset_temperature_models = text;
+    return draftIssues(draft);
+  };
+
+  // Wrong impl: patterns kept with their blanks or CRLF, or empty lines kept as empty patterns (the gateway
+  // refuses an empty one).
+  it('reads one pattern per line, trimmed, without the empty lines', () => {
+    expect(parsePatternList(' claude-sonnet-5-* \r\n\n\t\ngpt-5*\r  ')).toEqual(['claude-sonnet-5-*', 'gpt-5*']);
+    expect(parsePatternList('')).toEqual([]);
+    expect(parsePatternList('  \n \r\n')).toEqual([]);
+  });
+
+  // Wrong impl: a limit of 31 or 33, or blank lines counted against it.
+  it('allows 32 patterns and refuses the 33rd, counting only real patterns', () => {
+    const lines = (n: number) => Array.from({ length: n }, (_, i) => `model-${i}`).join('\n');
+
+    expect(listIssues(lines(32))).toEqual([]);
+    expect(listIssues(`${lines(32)}\n\n   \n`)).toEqual([]);
+    expect(listIssues(lines(33))).toEqual([{ path: LIST, kind: 'too_many', max: 32 }]);
+  });
+
+  // Wrong impl: a length in characters, so a long non-ASCII pattern passes here and is refused by the gateway.
+  it('measures a pattern in bytes, as the gateway does', () => {
+    const tooLong = [{ path: LIST, kind: 'too_long', max: 128 }];
+
+    expect(listIssues('a'.repeat(128))).toEqual([]);
+    expect(listIssues('a'.repeat(129))).toEqual(tooLong);
+    expect(listIssues('é'.repeat(64))).toEqual([]);
+    expect(listIssues('é'.repeat(65))).toEqual(tooLong);
+  });
+
+  // Wrong impl: the wildcard check made before trimming, or every pattern with a star in it refused.
+  it('refuses a bare wildcard, which would replay every model, but not a specific pattern', () => {
+    expect(listIssues('*')).toEqual([{ path: LIST, kind: 'wildcard' }]);
+    expect(listIssues('  *  ')).toEqual([{ path: LIST, kind: 'wildcard' }]);
+    expect(listIssues('claude-*\ngpt-5*')).toEqual([]);
+  });
+
+  // Wrong impl: refusing as soon as both switches are on (the gateway accepts that while compression is off,
+  // so a valid save would be blocked), or never refusing it.
+  it('refuses repeated-result pointers beside compaction only once compression is on', () => {
+    const conflict = [{ path: 'compression.dedupe_results', kind: 'conflict' }];
+    const draft = toDraft(config);
+    draft.compression.dedupe_results = true;
+    draft.compaction.enabled = true;
+    expect(draftIssues(draft)).toEqual([]);
+
+    draft.compression.enabled = true;
+    expect(draftIssues(draft)).toEqual(conflict);
+    draft.compaction.enabled = false;
+    expect(draftIssues(draft)).toEqual([]);
+    draft.compaction.enabled = true;
+    draft.compression.dedupe_results = false;
+    expect(draftIssues(draft)).toEqual([]);
+  });
+
+  // Wrong impl: whitespace-only edits counted as unsaved changes, or a real edit of the list missed.
+  it('treats blanks around patterns and empty lines as no change, and a real edit as one', () => {
+    const draft = toDraft(full);
+    draft.response_cache.unset_temperature_models = ' claude-sonnet-5-* \n\n gpt-5* \n';
+    expect(draftChanged(full, draft)).toBe(false);
+
+    draft.response_cache.unset_temperature_models = 'claude-sonnet-5-*';
+    expect(draftChanged(full, draft)).toBe(true);
+  });
 });
 
 describe('enabledFeatures', () => {
@@ -187,6 +388,30 @@ describe('enabledFeatures', () => {
 
     expect(enabledFeatures(config)).toEqual([]);
     expect(enabledFeatures(on)).toEqual(['response_cache', 'compaction']);
+  });
+
+  // Wrong impl: a warm-up the gateway runs missing from the list, so the dashboard would say everything is off.
+  it('counts the prefix warm-up, between the deduplication and the compression', () => {
+    const on: EfficiencyConfig = {
+      ...config,
+      dedup: { ...config.dedup, enabled: true },
+      compression: { ...config.compression, enabled: true },
+      prefix_warmup: { enabled: true, min_tokens: 30_000, max_wait_ms: 20_000, max_in_flight: 256 },
+    };
+
+    expect(enabledFeatures(on)).toEqual(['dedup', 'prefix_warmup', 'compression']);
+    expect(enabledFeatures({ ...on, prefix_warmup: undefined })).toEqual(['dedup', 'compression']);
+  });
+});
+
+describe('compressionMode', () => {
+  // Wrong impl: "measuring" shown while compression is on (the shadow flag is ignored then), or an off
+  // compression shown as measuring.
+  it('says whether compression is off, only measuring, or applying', () => {
+    expect(compressionMode({ enabled: false, shadow: false })).toBe('off');
+    expect(compressionMode({ enabled: false, shadow: true })).toBe('measuring');
+    expect(compressionMode({ enabled: true, shadow: true })).toBe('on');
+    expect(compressionMode({ enabled: true, shadow: false })).toBe('on');
   });
 });
 
@@ -287,6 +512,66 @@ describe('provenance', () => {
     expect(p).toMatchObject({ ttfbMs: 180, ttftMs: 950, sessionRef: '0123456789abcdef', requestedModel: null });
     expect(provenance(request({ model_requested: 'alias' }))?.requestedModel).toBe('alias');
     expect(provenance(request({ ttfb_ms: 40 }))).toMatchObject({ ttfbMs: 40, ttftMs: null });
+  });
+
+  // Wrong impl: a wait invented for the request that sent first, or the outcome lost.
+  it('keeps the warm-up outcome and its wait, and has none for a request the gate never saw', () => {
+    const held = provenance(request({ optimization: { ...report, warmup: 'follower', warmup_wait_ms: 1_800 } }));
+
+    expect(held?.warmup).toEqual({ outcome: 'follower', waitMs: 1_800 });
+    expect(provenance(request({ optimization: { ...report, warmup: 'leader' } }))?.warmup).toEqual({
+      outcome: 'leader',
+      waitMs: null,
+    });
+    expect(provenance(request({ optimization: report }))?.warmup).toBeNull();
+  });
+
+  // Wrong impl: `applied: !!c.applied`, which reads a row from before shadow mode (it has no flag) as a
+  // measurement, and a measurement as compression that happened.
+  it('marks a shadow measurement as not applied, and a row from before shadow mode as applied', () => {
+    const outcome = {
+      strategy: 'tool_result',
+      input_bytes_before: 10_000,
+      input_bytes_after: 4_000,
+      estimated_tokens_before: 2_500,
+      estimated_tokens_after: 1_000,
+      messages_before: 8,
+      messages_after: 8,
+      lossless: false,
+      elapsed_us: 120,
+    };
+    const shadow = provenance(
+      request({
+        optimization: {
+          ...report,
+          compression: { ...outcome, applied: false, duplicate_results: 2, duplicate_bytes: 3_000 },
+        },
+      }),
+    );
+    const legacy = provenance(request({ optimization: { ...report, compression: outcome } }));
+
+    expect(shadow?.compression).toMatchObject({
+      applied: false,
+      duplicateResults: 2,
+      duplicateBytes: 3_000,
+      bytesSaved: 6_000,
+    });
+    expect(legacy?.compression).toMatchObject({ applied: true, duplicateResults: 0, duplicateBytes: 0 });
+  });
+
+  // Wrong impl: a request-body row for every request, or sizes of 0 where the gateway recorded none.
+  it('reports the request body encoding only when the client sent one', () => {
+    const sent = (extra: Partial<OptimizationReport>) =>
+      provenance(request({ optimization: { ...report, ...extra } }))?.requestBody;
+
+    expect(sent({ request_encoding: 'gzip', request_wire_bytes: 120, request_decoded_bytes: 900 })).toEqual({
+      encoding: 'gzip',
+      wireBytes: 120,
+      decodedBytes: 900,
+    });
+    expect(sent({ request_encoding: 'zstd' })).toEqual({ encoding: 'zstd', wireBytes: null, decodedBytes: null });
+    expect(sent({ request_encoding: null })).toBeNull();
+    expect(sent({})).toBeNull();
   });
 });
 

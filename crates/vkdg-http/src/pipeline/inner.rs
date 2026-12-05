@@ -222,7 +222,8 @@ async fn run_pipeline_steps(
             let excluded_ids = filter.excluded_connections.clone();
             let candidates = pipeline.catalog.eligible(model, &excluded_ids);
             if candidates.is_empty() {
-                return Err(VkdgError::NoEligibleConnection);
+                // Nobody serves it: say so as a spend cap when a cap is why.
+                return Err(crate::spend::no_connection(pipeline, ctx, &filter, None).await);
             }
             // Round-robin across all eligible connections.
             let idx = AUTO_ROUTE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -237,11 +238,22 @@ async fn run_pipeline_steps(
                 hooks: Default::default(),
             }
         }
-        // Every target is busy, cooling or lacks the model. A stored answer or an
-        // identical request already in flight needs no slot, so look for one before
-        // giving up; a miss keeps the routing error.
+        // Every target is busy, cooling, at its spend cap or lacks the model. A
+        // stored answer or an identical request already in flight needs no slot, so
+        // look for one before giving up; a miss keeps the routing error, or names
+        // the spend cap when that is what stands in the way.
         Err(VkdgError::NoEligibleConnection) => {
-            return replay_when_saturated(pipeline, ctx, operation, &csr, efficiency, flow).await;
+            let replayed =
+                replay_when_saturated(pipeline, ctx, operation, &csr, efficiency, flow).await;
+            return match replayed {
+                Err(VkdgError::NoEligibleConnection) => {
+                    Err(
+                        crate::spend::no_connection(pipeline, ctx, &filter, Some(&routing_hints))
+                            .await,
+                    )
+                }
+                other => other,
+            };
         }
         Err(e) => return Err(e),
     };
@@ -360,6 +372,14 @@ async fn run_pipeline_steps(
         Gate::Fail(error) => return Err(error),
     }
 
+    // 6b. Prefix warm-up ───────────────────────────────────────────────────────
+    // A request whose long prompt prefix another request on this connection is already
+    // sending waits here, before it takes a connection slot, so while it waits it holds
+    // nothing but its admission permit. The request that goes first keeps its claim until
+    // the upstream call returns (step 9). Off, ineligible and no-store requests pass.
+    let warmup_lead =
+        super::warmup::admit(pipeline, ctx, efficiency, &operation, &connection_id).await;
+
     // 7. Account reservation: connection + RAII guard, then credential ──────────
     ctx.connection_id = Some(connection_id.clone());
     ctx.transition(AttemptState::AccountReserved);
@@ -430,7 +450,13 @@ async fn run_pipeline_steps(
     ctx.transition(AttemptState::Prepared);
 
     // 9. Send ──────────────────────────────────────────────────────────────────
-    let upstream_resp = match pipeline.http_client.send(upstream_req, is_streaming).await {
+    let sent = pipeline.http_client.send(upstream_req, is_streaming).await;
+    // Headers are in, or the call failed: the provider's cache entry exists from here on
+    // or never will, so the requests waiting on this one may go.
+    if let Some(lead) = warmup_lead {
+        lead.finish(sent.is_ok());
+    }
+    let upstream_resp = match sent {
         Ok(r) => r,
         Err(VkdgError::UpstreamError {
             code,
@@ -876,6 +902,8 @@ async fn run_prompt_chain(
 
         // Resolve connection for this step.
         let conn_id = if let Some(id) = step.connection_id {
+            // A step that names its connection skips selection, and so the spend cap.
+            crate::spend::check_step(pipeline, &id)?;
             id
         } else {
             // Auto-route: find any eligible catalog connection for the requested model.

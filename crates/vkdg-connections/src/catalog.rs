@@ -5,11 +5,18 @@ use tokio::sync::RwLock;
 use vkdg_core::{CapabilitySet, ConnectionId};
 
 use super::connection::{Connection, ConnectionConfig};
+use super::spend::{now_ms, SpendTracker, SPEND_CAP};
 
 pub struct ConnectionCatalog {
     /// Replaced on config reload. Each `Connection` keeps its identity (and its
     /// in-flight counter and health) across reloads while its config changes.
     connections: parking_lot::RwLock<HashMap<ConnectionId, Arc<RwLock<Connection>>>>,
+    /// What each connection has spent lately and the caps it must stay under.
+    /// Kept here, not on a `Connection`: spend outlives a connection that is
+    /// removed and added back under the same id, and a reload never resets it.
+    /// The selection methods below read it, so a capped connection is never
+    /// offered; the pipeline feeds it and the admin API shows it.
+    spend: Arc<SpendTracker>,
 }
 
 impl ConnectionCatalog {
@@ -23,7 +30,22 @@ impl ConnectionCatalog {
             .collect();
         Self {
             connections: parking_lot::RwLock::new(connections),
+            spend: Arc::new(SpendTracker::default()),
         }
+    }
+
+    /// Spend and caps of the connections in this catalog.
+    pub fn spend(&self) -> &Arc<SpendTracker> {
+        &self.spend
+    }
+
+    /// Connections at their spend cap now; empty while no cap is configured.
+    fn capped_ids(&self) -> Vec<ConnectionId> {
+        self.spend
+            .capped(now_ms())
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
     }
 
     /// Apply the connections of a new, validated config snapshot.
@@ -53,16 +75,18 @@ impl ConnectionCatalog {
         self.connections.read().get(id).cloned()
     }
 
-    /// Connections that are Healthy, have capacity, and serve `model`.
+    /// Connections that are Healthy, have capacity, serve `model` and are under their
+    /// spend cap.
     /// Runs synchronous reads; callers on an async runtime should use
     /// `blocking_read` only when the lock is uncontended (catalog mutations
     /// are rare configuration events, not hot-path writes).
     pub fn eligible(&self, model: &str, exclude: &[ConnectionId]) -> Vec<ConnectionId> {
+        let capped = self.capped_ids();
         self.connections
             .read()
             .iter()
             .filter_map(|(id, arc)| {
-                if exclude.contains(id) {
+                if exclude.contains(id) || capped.contains(id) {
                     return None;
                 }
                 // `try_read` — if the lock is held by a writer we skip rather
@@ -90,11 +114,12 @@ impl ConnectionCatalog {
         exclude: &[ConnectionId],
         required: &CapabilitySet,
     ) -> Vec<ConnectionId> {
+        let capped = self.capped_ids();
         self.connections
             .read()
             .iter()
             .filter_map(|(id, arc)| {
-                if exclude.contains(id) {
+                if exclude.contains(id) || capped.contains(id) {
                     return None;
                 }
                 let conn = arc.try_read().ok()?;
@@ -134,13 +159,16 @@ impl ConnectionCatalog {
 
     /// Connections that cannot take this request right now, each with the reason.
     ///
-    /// Three independent causes, and the caller needs them separated in the
+    /// Four independent causes, and the caller needs them separated in the
     /// decision record: the model is outside the connection's catalogue (static),
-    /// the connection is unhealthy or in cooldown, or it is already at
-    /// `max_concurrent` (both transient). Routing by route alone ignores all
-    /// three, so a strategy can pick a target that then fails to reserve — the
-    /// request dies as "no eligible connection" instead of trying a sibling.
+    /// the connection is unhealthy or in cooldown, it is already at
+    /// `max_concurrent` (both transient), or it has reached its spend cap
+    /// (until old spend leaves its window). Routing by route alone ignores all
+    /// four, so a strategy can pick a target that then fails to reserve, or one
+    /// that must not be spent on: the request dies as "no eligible connection"
+    /// instead of trying a sibling.
     pub fn unroutable(&self, model: &str) -> Vec<(ConnectionId, &'static str)> {
+        let capped = self.capped_ids();
         self.connections
             .read()
             .iter()
@@ -154,6 +182,9 @@ impl ConnectionCatalog {
                 }
                 if !conn.has_capacity() {
                     return Some((id.clone(), "at_capacity"));
+                }
+                if capped.contains(id) {
+                    return Some((id.clone(), SPEND_CAP));
                 }
                 None
             })

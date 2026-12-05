@@ -116,6 +116,15 @@ fn cases() -> Vec<Case> {
             "invalid_request_error",
         ),
         case(
+            VkdgError::UnsupportedContentEncoding {
+                supported: "gzip, zstd".into(),
+            },
+            "unsupported content-encoding; supported: gzip, zstd",
+            415,
+            "invalid_request_error",
+            "invalid_request_error",
+        ),
+        case(
             VkdgError::CredentialRevoked {
                 status: 400,
                 message: "revoked".into(),
@@ -141,6 +150,17 @@ fn cases() -> Vec<Case> {
             402,
             "budget_exceeded_error",
             "budget_exceeded",
+        ),
+        case(
+            VkdgError::SpendCapReached {
+                connection: "claude-api".into(),
+                detail: "day limit reached: $10.00 of $10.00 spent in the last 24 hours".into(),
+                resets_in_secs: Some(600),
+            },
+            "spend cap reached on connection claude-api: day limit reached: $10.00 of $10.00 spent in the last 24 hours",
+            402,
+            "spend_cap_exceeded_error",
+            "spend_cap_exceeded",
         ),
         // Upstream errors follow their effective status.
         case(
@@ -318,6 +338,30 @@ fn retry_after_is_surfaced_only_for_upstream_errors() {
             client_error(&api, &VkdgError::Unauthorized).retry_after,
             None
         );
+    }
+}
+
+// Refutes: a spend cap mapped to 429 or 5xx (SDKs retry those, so every agent loop would hammer
+// the gateway for the hours the cap lasts) or sent with a retry-after that invites a retry.
+#[test]
+fn a_spend_cap_is_a_402_that_clients_do_not_retry() {
+    // A windowed limit frees in a stated time; a total limit never frees by itself.
+    for resets_in_secs in [Some(3_600), None] {
+        let cap = VkdgError::SpendCapReached {
+            connection: "c".into(),
+            detail: "d".into(),
+            resets_in_secs,
+        };
+        assert_eq!(cap.http_status(), 402);
+        for api in [ApiType::AnthropicMessages, ApiType::OpenAiChatCompletions] {
+            let out = client_error(&api, &cap);
+            assert_eq!(
+                (out.status, out.retry_after),
+                (402, None),
+                "{api:?} {resets_in_secs:?}"
+            );
+            assert!(!matches!(out.status, 408 | 409 | 429 | 500..=599));
+        }
     }
 }
 

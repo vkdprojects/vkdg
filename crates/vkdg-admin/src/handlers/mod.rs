@@ -12,6 +12,7 @@ pub mod requests;
 pub mod response;
 pub mod routes;
 pub mod session;
+pub mod spend;
 pub mod stats;
 pub mod system;
 pub mod usage;

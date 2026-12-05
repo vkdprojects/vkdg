@@ -61,6 +61,7 @@ fn snapshot_over(
         dedup: config.dedup.enabled.then(|| Arc::new(DedupTable::new())),
         cache: Some(cache),
         sqlite: None,
+        warmup: None,
         config,
     })
 }
@@ -97,6 +98,31 @@ fn request(text: &str) -> ConversationRequest {
 
 fn operation(text: &str) -> Operation {
     Operation::Conversation(request(text))
+}
+
+/// `config` with `patterns` listed as models that take no temperature.
+fn listing(mut config: EfficiencyConfig, patterns: &[&str]) -> EfficiencyConfig {
+    config.response_cache.unset_temperature_models =
+        patterns.iter().map(|&pattern| pattern.to_owned()).collect();
+    config
+}
+
+/// A conversation to `model` that sets no temperature, as a client of a model that
+/// rejects the parameter must send it.
+fn unset_operation(model: &str, text: &str) -> Operation {
+    let mut req = request(text);
+    req.model = model.into();
+    req.temperature = None;
+    Operation::Conversation(req)
+}
+
+/// What the gate decides for `op` from key-1/tenant-a, with the flow and context it
+/// leaves behind.
+async fn gate_for(snap: &Arc<EfficiencySnapshot>, op: &Operation) -> (Flow, PipelineCtx, Gate) {
+    let mut flow = Flow::default();
+    let mut ctx = ctx_for("key-1", "tenant-a");
+    let gate = flow.enter(&mut ctx, snap, op).await;
+    (flow, ctx, gate)
 }
 
 fn message(stop: &str, content: &serde_json::Value) -> Bytes {
@@ -777,6 +803,139 @@ async fn a_store_that_fails_or_hangs_leaves_the_response_unaffected() {
             "an entry that was not stored is not reported as stored"
         );
     }
+}
+
+// ── Gate: models that take no temperature ─────────────────────────────────────
+
+// Plausible wrong impl refuted: a list that is never consulted at the gate (a listed
+// model's reply is never stored or replayed); a key that folds "no temperature" into
+// zero (the temperature-zero request below would be handed the sampled answer); a
+// list that also lets other temperatures through (0.7 would be stored and replayed)
+// or that covers models it does not name.
+#[tokio::test]
+async fn a_listed_models_unset_temperature_reply_is_replayed_to_that_request_alone() {
+    let snap = snapshot(listing(cache_on(), &["claude-sonnet-5-*"]));
+    let op = unset_operation("claude-sonnet-5-5", "hi");
+
+    let (mut flow, mut ctx, gate) = gate_for(&snap, &op).await;
+    assert!(matches!(gate, Gate::Proceed));
+    assert_eq!(ctx.optimization.cache, Some(CacheOutcome::Miss));
+    flow.complete(&mut ctx, 200, &reply("sampled once")).await;
+    assert_eq!(ctx.optimization.cache, Some(CacheOutcome::Stored));
+
+    let (_, ctx, gate) = gate_for(&snap, &op).await;
+    let Gate::Respond(replayed) = gate else {
+        panic!("a listed model's unset-temperature reply must be replayed")
+    };
+    assert_eq!(ctx.optimization.cache, Some(CacheOutcome::Hit));
+    assert_eq!(body_of(replayed).await, reply("sampled once"));
+
+    // The same prompt at temperature zero is another request: it must not be handed
+    // the answer that was sampled for the one that set nothing.
+    let mut zero = request("hi");
+    zero.model = "claude-sonnet-5-5".into();
+    let (_, ctx, gate) = gate_for(&snap, &Operation::Conversation(zero)).await;
+    assert!(matches!(gate, Gate::Proceed));
+    assert_eq!(ctx.optimization.cache, Some(CacheOutcome::Miss));
+
+    // Sampled, or an unlisted model: bypassed, and nothing is kept for them.
+    let mut sampled = request("hi");
+    sampled.model = "claude-sonnet-5-5".into();
+    sampled.temperature = Some(0.7);
+    let others = [
+        (
+            "sampled",
+            Operation::Conversation(sampled),
+            "non_deterministic",
+        ),
+        (
+            "unlisted model",
+            unset_operation("claude-sonnet-4-5", "hi"),
+            "temperature_unset_not_allowed",
+        ),
+    ];
+    for (what, probe, reason) in others {
+        let (mut flow, mut ctx, gate) = gate_for(&snap, &probe).await;
+        assert!(matches!(gate, Gate::Proceed), "{what}");
+        assert_eq!(ctx.optimization.cache, Some(CacheOutcome::Bypass), "{what}");
+        assert_eq!(
+            ctx.optimization.cache_bypass_reason.as_deref(),
+            Some(reason),
+            "{what}"
+        );
+        flow.complete(&mut ctx, 200, &reply("answer")).await;
+        assert_eq!(
+            ctx.optimization.cache,
+            Some(CacheOutcome::Bypass),
+            "{what}: nothing is stored"
+        );
+    }
+}
+
+// Plausible wrong impl refuted: reading the policy once at startup. Listing a model
+// must make its next request eligible at once, and unlisting it must stop the replay
+// of what was stored while it was listed (the entry stays in storage; only the gate's
+// decision changes).
+#[tokio::test]
+async fn a_reload_changes_which_unset_temperature_requests_are_eligible_at_once() {
+    let rt = EfficiencyRuntime::new(cache_on()).unwrap();
+    let op = unset_operation("claude-sonnet-5-5", "hi");
+
+    let (_, ctx, _) = gate_for(&rt.snapshot(), &op).await;
+    assert_eq!(
+        ctx.optimization.cache,
+        Some(CacheOutcome::Bypass),
+        "nothing is listed yet"
+    );
+
+    rt.replace(listing(cache_on(), &["claude-sonnet-5-*"]))
+        .unwrap();
+    let (mut flow, mut ctx, _) = gate_for(&rt.snapshot(), &op).await;
+    assert_eq!(
+        ctx.optimization.cache,
+        Some(CacheOutcome::Miss),
+        "the reload listed the model"
+    );
+    flow.complete(&mut ctx, 200, &reply("sampled once")).await;
+    let (_, ctx, gate) = gate_for(&rt.snapshot(), &op).await;
+    assert!(matches!(gate, Gate::Respond(_)));
+    assert_eq!(ctx.optimization.cache, Some(CacheOutcome::Hit));
+
+    rt.replace(cache_on()).unwrap();
+    let (_, ctx, gate) = gate_for(&rt.snapshot(), &op).await;
+    assert!(
+        matches!(gate, Gate::Proceed),
+        "an unlisted model is not served what was stored while it was listed"
+    );
+    assert_eq!(ctx.optimization.cache, Some(CacheOutcome::Bypass));
+    assert_eq!(
+        ctx.optimization.cache_bypass_reason.as_deref(),
+        Some("non_deterministic")
+    );
+}
+
+// Plausible wrong impl refuted: applying the policy on the cache path only. Dedup
+// shares the eligibility rule and can run with the cache off (the list lives under
+// `response_cache`), so a listed model's identical requests must still share a flight.
+#[tokio::test]
+async fn dedup_applies_the_unset_temperature_policy_with_the_cache_off() {
+    let snap = snapshot(listing(dedup_on(), &["claude-sonnet-5-*"]));
+    assert!(snap.cache.is_none(), "only dedup is on");
+    let table = Arc::clone(snap.dedup.as_ref().expect("dedup is on"));
+
+    let (_leader, ctx, gate) = gate_for(&snap, &unset_operation("claude-sonnet-5-5", "hi")).await;
+    assert!(matches!(gate, Gate::Proceed));
+    assert_eq!(ctx.optimization.dedup, Some(DedupOutcome::Leader));
+    assert_eq!(table.in_flight_count(), 1);
+
+    let (_, ctx, gate) = gate_for(&snap, &unset_operation("claude-sonnet-4-5", "hi")).await;
+    assert!(matches!(gate, Gate::Proceed));
+    assert_eq!(ctx.optimization.dedup, Some(DedupOutcome::Bypass));
+    assert_eq!(
+        table.in_flight_count(),
+        1,
+        "an unlisted model leads no flight"
+    );
 }
 
 // ── Gate: request deduplication ───────────────────────────────────────────────

@@ -47,11 +47,20 @@ pub async fn run_conversation_pipeline(
         next.optimization
             .summary
             .clone_from(&ctx.optimization.summary);
+        // How the body arrived is a fact about the request, not about one attempt: the
+        // next attempt's report keeps it.
+        next.optimization
+            .request_encoding
+            .clone_from(&ctx.optimization.request_encoding);
+        next.optimization.request_wire_bytes = ctx.optimization.request_wire_bytes;
+        next.optimization.request_decoded_bytes = ctx.optimization.request_decoded_bytes;
         let next_outcome =
             run_pipeline_inner(&pipeline, &mut next, operation.clone(), &excluded).await;
         if matches!(
             next_outcome,
-            Err(VkdgError::NoEligibleConnection | VkdgError::NoRouteMatched)
+            Err(VkdgError::NoEligibleConnection
+                | VkdgError::NoRouteMatched
+                | VkdgError::SpendCapReached { .. })
         ) {
             // That attempt never started upstream, but whatever summary spend
             // it added to the carried one was spent all the same.
@@ -88,6 +97,21 @@ pub async fn run_conversation_pipeline(
     emit_decision_record(&pipeline, &ctx, &outcome, final_attempt);
 
     let pending = pending_log(&pipeline, &ctx, &outcome, final_attempt, &operation);
+    // What the body will cost is known only when it ends: the metering layer
+    // settles this charge then. A replay or a model with no price has none.
+    let charge = outcome
+        .is_ok()
+        .then(|| crate::spend::SpendCharge::of(&pipeline.catalog, &ctx))
+        .flatten();
+    // A summary the gateway made for this request was spent on the connection it
+    // ran on, whatever became of the request itself.
+    if let Some(summary) = &ctx.optimization.summary {
+        crate::spend::record_summary(
+            pipeline.catalog.spend(),
+            summary,
+            vkdg_connections::spend::now_ms(),
+        );
+    }
     let mut response = match outcome {
         Ok(resp) => resp,
         Err(e) => error_response(&ctx.envelope.api_type, &e),
@@ -99,6 +123,9 @@ pub async fn run_conversation_pipeline(
     }
     if let Some(pending) = pending {
         response.extensions_mut().insert(pending);
+    }
+    if let Some(charge) = charge {
+        response.extensions_mut().insert(charge);
     }
     response
 }
@@ -270,7 +297,10 @@ fn kept_report(report: &OptimizationReport) -> Option<OptimizationReport> {
         || report.dedup.is_some()
         || report.dedup_wait_ms.is_some()
         || report.compression.is_some()
-        || report.summary.is_some();
+        || report.summary.is_some()
+        || report.warmup.is_some()
+        || report.warmup_wait_ms.is_some()
+        || report.request_encoding.is_some();
     touched.then(|| report.clone())
 }
 
@@ -278,7 +308,7 @@ fn kept_report(report: &OptimizationReport) -> Option<OptimizationReport> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use vkdg_core::efficiency::{CacheOutcome, DedupOutcome};
+    use vkdg_core::efficiency::{CacheOutcome, DedupOutcome, WarmupOutcome};
 
     // Refutes: a raw client session id, or a short or non-hex key, reaching
     // the history through the reference; and a reference that depends on case.
@@ -349,6 +379,20 @@ mod tests {
             },
             OptimizationReport {
                 summary: Some(summary),
+                ..Default::default()
+            },
+            OptimizationReport {
+                warmup: Some(WarmupOutcome::Leader),
+                ..Default::default()
+            },
+            OptimizationReport {
+                warmup_wait_ms: Some(3),
+                ..Default::default()
+            },
+            OptimizationReport {
+                request_encoding: Some("gzip".into()),
+                request_wire_bytes: Some(10),
+                request_decoded_bytes: Some(40),
                 ..Default::default()
             },
         ];

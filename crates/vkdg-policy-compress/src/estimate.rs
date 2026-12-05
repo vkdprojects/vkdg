@@ -19,6 +19,13 @@ pub(crate) fn text_tokens(bytes: usize) -> u32 {
     u32::try_from(bytes.div_ceil(BYTES_PER_TOKEN)).unwrap_or(u32::MAX)
 }
 
+/// Estimated tokens of `bytes` bytes of text (`ceil(bytes / 4)`): the figure the request
+/// estimators use for one tool result, public so a caller can price a change to one result
+/// without estimating the whole request again. An estimate, not tokenizer output.
+pub fn estimate_text_tokens(bytes: usize) -> u32 {
+    text_tokens(bytes)
+}
+
 /// Counts the bytes written to it; lets JSON values be measured without allocating.
 struct ByteCounter(usize);
 
@@ -191,5 +198,26 @@ mod tests {
             estimate_message_tokens(&msg),
             200 + 1 + MESSAGE_OVERHEAD_TOKENS
         );
+    }
+
+    // Plausible wrong impl refuted: a public per-result estimate that rounds differently from
+    // the request estimate, so a caller pricing one change by deltas drifts from the real total.
+    #[test]
+    fn the_text_estimate_prices_one_result_exactly_as_the_request_estimate_does() {
+        let long = "z".repeat(2_001);
+        let short = "z".repeat(333);
+        let big = request(vec![user("go"), tool_results(&[("a", &long), ("b", "ok")])]);
+        let small = request(vec![
+            user("go"),
+            tool_results(&[("a", &short), ("b", "ok")]),
+        ]);
+        assert_eq!(
+            estimate_request_tokens(&big) - estimate_request_tokens(&small),
+            estimate_text_tokens(long.len()) - estimate_text_tokens(short.len())
+        );
+        assert_eq!(estimate_text_tokens(0), 0);
+        assert_eq!(estimate_text_tokens(1), 1);
+        assert_eq!(estimate_text_tokens(4), 1);
+        assert_eq!(estimate_text_tokens(5), 2);
     }
 }

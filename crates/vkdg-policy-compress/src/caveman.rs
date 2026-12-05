@@ -15,6 +15,14 @@ use regex::Regex;
 use std::sync::LazyLock;
 use vkdg_operations::{ConversationRequest, MessageContent, Role};
 
+/// Strips filler phrases from the text of user and assistant messages.
+///
+/// **Not used by the efficiency policies.** `compression.enabled` runs RTK on tool results and
+/// compaction drops or summarizes whole turns; neither calls this compressor, and no efficiency
+/// setting turns it on. Prose is a small share of an agent prompt (by estimate, a few percent:
+/// the bulk is tool output) so rewriting it would save little, and rewriting the words of a user
+/// or an assistant risks changing what they meant. It stays available as a [`Compressor`] for a
+/// caller that chooses it explicitly (see `StackedCompressor::rtk_caveman`); the gateway does not.
 pub struct CavemanCompressor;
 
 impl Compressor for CavemanCompressor {

@@ -127,7 +127,7 @@
               {/if}
             </div>
 
-            <div class="credits-bleed"><AccountCredits account={account} /></div>
+            <div class="credits-bleed"><AccountCredits account={account} onchanged={refresh} /></div>
 
             {#if account.revoked_reason}
               <p class="reason">{account.revoked_reason}</p>

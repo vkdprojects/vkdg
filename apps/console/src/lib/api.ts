@@ -86,6 +86,10 @@ export interface ConnectionSummary {
   tier?: 'subscription' | 'api';
   /** Set only while cooling down. */
   failure_count?: number;
+  /** The connection's spend limits, shortest period first, and where each stands; empty without limits. */
+  spend_limits?: SpendLimitState[];
+  /** The running `total` counter, when the connection has one (it also survives its `total` limit being removed). */
+  spend_total?: SpendTotal;
 }
 
 /** PATCH body: an absent field is left as it is. `models` must be non-empty; the numbers at least 1. */
@@ -205,6 +209,53 @@ export interface Account {
    * read the provider's credit or spend limits. Absent for other accounts.
    */
   local_usage?: LocalUsage;
+  /**
+   * The connection that serves this API-key account: the one its spend limits
+   * apply to. Absent for other accounts and for a key with no connection.
+   */
+  connection_id?: string;
+  /** That connection's spend limits and where each stands; present, possibly empty, with `connection_id`. */
+  spend_limits?: SpendLimitState[];
+  /** The running `total` counter of that connection, when it has one. */
+  spend_total?: SpendTotal;
+}
+
+/** What a spend limit counts over: rolling windows (not calendar periods), or everything since the counter began. */
+export type SpendPeriod = 'hour' | 'day' | 'week' | 'month' | 'total';
+
+/**
+ * One spend limit of a connection and where it stands. Spend is what this gateway
+ * counted from finished responses at list price (a model with no price counts as
+ * 0), not provider billing.
+ */
+export interface SpendLimitState {
+  per: SpendPeriod;
+  limit_usd: number;
+  /** Spent inside the window, or since the counter began for `total`. */
+  spent_usd: number;
+  /** What is left before the limit; 0 once it is reached. */
+  remaining_usd: number;
+  /** The limit is reached: the connection takes no requests. */
+  capped: boolean;
+  /** While a windowed limit is reached: seconds until it frees. `null` while under it, and always for `total`, which never frees by itself. */
+  resets_in_secs: number | null;
+  /** `total` only: when its counter began counting (UTC milliseconds). */
+  since_ms?: number;
+}
+
+/** The running `total` counter of a connection. */
+export interface SpendTotal {
+  spent_usd: number;
+  /** When counting began: the first `total` limit, or the last reset (UTC milliseconds). */
+  since_ms: number;
+  /** When it was last reset by hand (UTC milliseconds); absent if never. */
+  reset_at_ms?: number;
+}
+
+/** One entry of a spend limits body: at most one per period, `usd` above 0 and at most 10,000,000. */
+export interface SpendLimitInput {
+  usd: number;
+  per: SpendPeriod;
 }
 
 /** Requests by how they ended. */
@@ -394,8 +445,22 @@ export type RequestStatusFilter = 'all' | 'completed' | 'cancelled' | 'failed';
 export type DeliverySource = 'upstream' | 'response_cache' | 'deduplicated';
 export type CacheOutcome = 'hit' | 'miss' | 'bypass' | 'stored';
 export type DedupOutcome = 'leader' | 'follower' | 'timed_out' | 'leader_cancelled' | 'bypass';
+/** What the prefix warm-up gate did: a `leader` sent the prefix first, a `follower` waited for its response to start. */
+export type WarmupOutcome = 'leader' | 'follower' | 'timed_out' | 'leader_failed';
 
-/** Bytes are counted by the gateway; tokens are the compressor's estimate, not the provider's count. */
+/** One class of tool result: `log`, `test_output`, `source_code`, `json`, `diff`, `error`, `text` or `other`. No content. */
+export interface ClassBytes {
+  class: string;
+  results: number;
+  bytes_before: number;
+  bytes_after: number;
+}
+
+/**
+ * Bytes are counted by the gateway; tokens are the compressor's estimate, not the provider's count.
+ * `applied: false` is a shadow measurement: the figures are what compression would have removed,
+ * and the request was sent unchanged.
+ */
 export interface CompressionOutcome {
   strategy: string;
   input_bytes_before: number;
@@ -406,6 +471,12 @@ export interface CompressionOutcome {
   messages_after: number;
   lossless: boolean;
   elapsed_us: number;
+  /** Absent on a row from a gateway that predates shadow mode: those were all applied. */
+  applied?: boolean;
+  /** New tool results replaced by a pointer to a byte-identical earlier one. */
+  duplicate_results?: number;
+  duplicate_bytes?: number;
+  by_class?: ClassBytes[];
 }
 
 /** A summarisation call the gateway made: extra spend, never part of the request's own usage. */
@@ -431,6 +502,13 @@ export interface OptimizationReport {
   dedup_wait_ms: number | null;
   compression: CompressionOutcome | null;
   summary: SummaryOutcome | null;
+  /** Absent on a row from a gateway that predates prefix warm-up. */
+  warmup?: WarmupOutcome | null;
+  warmup_wait_ms?: number | null;
+  /** The `Content-Encoding` the client sent. Set only when the body arrived encoded: absent or `null` means it was not compressed. */
+  request_encoding?: string | null;
+  request_wire_bytes?: number | null;
+  request_decoded_bytes?: number | null;
 }
 
 export interface ResponseCacheConfig {
@@ -441,6 +519,11 @@ export interface ResponseCacheConfig {
   max_entries: number;
   max_body_bytes: number;
   max_bytes: number;
+  /**
+   * Model patterns whose requests may be replayed when they carry no `temperature`.
+   * The gateway leaves the key out while the list is empty.
+   */
+  unset_temperature_models?: string[];
 }
 
 export interface DedupConfig {
@@ -456,6 +539,23 @@ export interface CompressionConfig {
   max_state_entries: number;
   max_state_bytes: number;
   state_ttl_secs: number;
+  /** Measure what compression would remove and send every request unchanged. Ignored while `enabled`. Left out while `false`. */
+  shadow?: boolean;
+  /** Replace a result identical to an earlier one with a pointer. Needs `enabled`; refused together with compaction. Left out while `false`. */
+  dedupe_results?: boolean;
+  /** Left out at its default, 2000. */
+  dedupe_min_chars?: number;
+}
+
+/** Holds requests that share a long prompt prefix until the first one's response starts. */
+export interface PrefixWarmupConfig {
+  enabled: boolean;
+  /** Prompts estimated below this many tokens are never held. */
+  min_tokens: number;
+  /** The longest a request waits for the first one, in milliseconds. */
+  max_wait_ms: number;
+  /** Distinct prefixes tracked at once. */
+  max_in_flight: number;
 }
 
 export type CompactionStrategy = 'truncate' | 'summarize';
@@ -482,6 +582,8 @@ export interface EfficiencyConfig {
   dedup: DedupConfig;
   compression: CompressionConfig;
   compaction: CompactionConfig;
+  /** The gateway leaves the section out while every field holds its default. */
+  prefix_warmup?: PrefixWarmupConfig;
 }
 
 /** `file`: the config file's policy. `admin`: an override saved from the console. */
@@ -553,7 +655,7 @@ export interface EfficiencyProviderStats {
   cost: EfficiencyCost;
 }
 
-/** The gateway's own measurement: bytes are counted, tokens are an estimate. */
+/** The gateway's own measurement of compression that was applied: bytes are counted, tokens are an estimate. */
 export interface EfficiencyCompressionStats {
   requests: number;
   lossless_requests: number;
@@ -566,6 +668,9 @@ export interface EfficiencyCompressionStats {
   estimated_tokens_saved: number;
   messages_removed: number;
   elapsed_us_total: number;
+  /** New tool results replaced by a pointer to a byte-identical earlier one. */
+  duplicate_results: number;
+  duplicate_bytes: number;
 }
 
 /** Summarisation calls: extra spend, kept apart from the requests' own usage. */
@@ -612,6 +717,81 @@ export interface EfficiencyGroups {
   items: EfficiencyGroup[];
 }
 
+/** What the provider reported, averaged over one group of upstream requests; `null` while the group is empty. */
+export interface EfficiencyCacheUse {
+  requests: number;
+  avg_input_tokens: number | null;
+  avg_cache_write_tokens: number | null;
+  avg_cache_read_tokens: number | null;
+  /** cache_write_tokens / input_tokens over the group: the share of its input the provider wrote to its cache. */
+  written_share: number | null;
+}
+
+/** Prefix warm-up: what the gate did, and what the provider reported for held requests beside ungated large ones. */
+export interface EfficiencyWarmupStats {
+  /** Requests that carry a warm-up outcome: the sum of the four counts. */
+  requests: number;
+  leaders: number;
+  followers: number;
+  timed_out: number;
+  leader_failed: number;
+  /** Over every request that recorded a wait; a wait that timed out is included. */
+  wait_ms: Percentiles;
+  comparison: {
+    /** Reported input above which a request the gate did not hold counts as large. */
+    large_input_tokens: number;
+    leaders: EfficiencyCacheUse;
+    followers: EfficiencyCacheUse;
+    /** More than `large_input_tokens` of input and no warm-up outcome: the gate was off or never looked at them. */
+    not_gated_large: EfficiencyCacheUse;
+  };
+}
+
+/** One class of tool result across the shadow-measured requests. Estimates; nothing was applied. */
+export interface EfficiencyShadowClass {
+  class: string;
+  results: number;
+  bytes_before: number;
+  bytes_would_remove: number;
+  /** Share of the bytes of every class measured: what the tool results are made of. */
+  share_of_bytes: number | null;
+  /** bytes_would_remove / bytes_before: how much of this class could go. */
+  removable_share: number | null;
+}
+
+/** What compression would have removed from requests sent unchanged. Estimates that were NOT applied. */
+export interface EfficiencyShadowStats {
+  requests: number;
+  estimated_tokens_before: number;
+  estimated_tokens_would_remove: number;
+  /** estimated_tokens_would_remove / estimated_tokens_before; `null` when nothing was measured. */
+  estimated_removal_share: number | null;
+  bytes_before: number;
+  bytes_would_remove: number;
+  duplicate_results: number;
+  duplicate_bytes: number;
+  /** Most bytes first, bounded by the group limit. */
+  by_class: EfficiencyShadowClass[];
+  /** Classes not listed because of the limit. */
+  classes_omitted: number;
+  /** Measured requests that carried no per-class breakdown. */
+  unclassified_requests: number;
+}
+
+/** Request bodies the clients sent encoded, counted by the gateway. */
+export interface EfficiencyRequestBodyStats {
+  requests: number;
+  encoded: number;
+  encoded_share: number | null;
+  by_encoding: { label: string; requests: number }[];
+  /** Encoded requests that carried both byte counts; the sizes and the ratio cover these only. */
+  measured: number;
+  wire_bytes: number;
+  decoded_bytes: number;
+  /** wire_bytes / decoded_bytes. Not capped: above 1, encoding made the bodies larger. `null` when nothing was measured. */
+  wire_ratio: number | null;
+}
+
 export interface EfficiencyStats {
   /** Counted from this gateway's own request history, not from the provider. */
   source: 'gateway_requests';
@@ -634,6 +814,9 @@ export interface EfficiencyStats {
   }[];
   by_model: EfficiencyGroups;
   by_session: EfficiencyGroups;
+  warmup: EfficiencyWarmupStats;
+  shadow_compression: EfficiencyShadowStats;
+  request_bodies: EfficiencyRequestBodyStats;
 }
 
 /** Strategies a combo can run. Snake-case strings; `scored`/`fusion` carry fields. */
@@ -700,6 +883,15 @@ export const api = {
     req<ConnectionSummary>('PATCH', `/admin/v1/connections/${encodeURIComponent(id)}`, patch),
   resetConnectionCooldown: (id: string) =>
     req<ConnectionSummary>('POST', `/admin/v1/connections/${encodeURIComponent(id)}/reset-cooldown`),
+  /** Replaces every spend limit of a connection with this list; `[]` removes them. Applied at once. */
+  putSpendLimits: (id: string, spendLimits: SpendLimitInput[]) =>
+    req<ConnectionSummary>('PUT', `/admin/v1/connections/${encodeURIComponent(id)}/spend-limits`, { spend_limits: spendLimits }),
+  /** Removes every spend limit of a connection; its `total` counter keeps counting. */
+  deleteSpendLimits: (id: string) =>
+    req<ConnectionSummary>('DELETE', `/admin/v1/connections/${encodeURIComponent(id)}/spend-limits`),
+  /** Zeroes the `total` counter of a connection and starts counting from now. 409 `no_total_counter` when it has none. */
+  resetSpendTotal: (id: string) =>
+    req<ConnectionSummary>('POST', `/admin/v1/connections/${encodeURIComponent(id)}/spend-limits/reset-total`),
   /** Removes the connection and every route target naming it; the account behind it stays. */
   deleteConnection: (id: string) =>
     req<void>('DELETE', `/admin/v1/connections/${encodeURIComponent(id)}`),
@@ -737,8 +929,9 @@ export const api = {
     req<LoginStart>('POST', `/admin/v1/oauth/${encodeURIComponent(provider)}/start`, { method, params, account_id: accountId }),
   pollLogin: (provider: string, login_id: string, code?: string) =>
     req<LoginPoll>('POST', `/admin/v1/oauth/${encodeURIComponent(provider)}/poll`, { login_id, code }),
-  importToken: (provider: string, method: string, params: Record<string, string>, accountId?: string) =>
-    req<{ status: 'done'; account: Account } & ConnectionOutcome>('POST', `/admin/v1/oauth/${encodeURIComponent(provider)}/import`, { method, params, account_id: accountId }),
+  /** `spendLimits` apply to the connection created for a new API-key account; not for logins. */
+  importToken: (provider: string, method: string, params: Record<string, string>, accountId?: string, spendLimits?: SpendLimitInput[]) =>
+    req<{ status: 'done'; account: Account } & ConnectionOutcome>('POST', `/admin/v1/oauth/${encodeURIComponent(provider)}/import`, { method, params, account_id: accountId, spend_limits: spendLimits }),
   listRoutes: () =>
     req<{ items: RouteSummary[] }>('GET', '/admin/v1/routes'),
   previewRoute: (model: string) =>

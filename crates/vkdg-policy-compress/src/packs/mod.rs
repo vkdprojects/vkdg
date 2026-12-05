@@ -7,12 +7,14 @@
 #[cfg(test)]
 mod behaviour;
 
+pub mod build;
 pub mod command;
 pub mod diff;
 pub mod docker;
 pub mod file_list;
 pub mod generic;
 pub mod git;
+pub mod grep;
 pub mod hex;
 pub mod json;
 pub mod lint;

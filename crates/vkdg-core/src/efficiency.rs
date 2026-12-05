@@ -9,6 +9,10 @@ pub struct EfficiencyConfig {
     pub dedup: DedupConfig,
     pub compression: CompressionConfig,
     pub compaction: CompactionConfig,
+    /// Serialized only when changed, so a policy saved without it still loads on a
+    /// binary that predates the field (rollback keeps working).
+    #[serde(skip_serializing_if = "PrefixWarmupConfig::is_default")]
+    pub prefix_warmup: PrefixWarmupConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +24,13 @@ pub struct ResponseCacheConfig {
     pub max_entries: usize,
     pub max_body_bytes: usize,
     pub max_bytes: usize,
+    /// Model glob patterns (`claude-sonnet-5-*`) whose requests may be replayed when
+    /// they carry **no** `temperature`. Models that reject the parameter can never send
+    /// `temperature: 0`, so without this they could never match. An explicit non-zero
+    /// temperature is never replayed. Replaying means every caller with the same
+    /// request receives one sampled answer: opt in only where that is acceptable.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unset_temperature_models: Vec<String>,
 }
 
 impl Default for ResponseCacheConfig {
@@ -31,6 +42,7 @@ impl Default for ResponseCacheConfig {
             max_entries: 1000,
             max_body_bytes: 1_048_576,
             max_bytes: 16_777_216,
+            unset_temperature_models: Vec::new(),
         }
     }
 }
@@ -63,6 +75,18 @@ pub struct CompressionConfig {
     pub max_state_entries: usize,
     pub max_state_bytes: usize,
     pub state_ttl_secs: u64,
+    /// Measure what compression would remove, record it as "not applied", and send the
+    /// request untouched. Ignored once `enabled` is true.
+    #[serde(skip_serializing_if = "is_false")]
+    pub shadow: bool,
+    /// Replace a new tool result that is byte-identical to an earlier one in the same
+    /// conversation with a short pointer to it. Needs `enabled`; refused together with
+    /// compaction, which could drop the original the pointer refers to.
+    #[serde(skip_serializing_if = "is_false")]
+    pub dedupe_results: bool,
+    /// Smallest result (characters) that duplicate elision considers.
+    #[serde(skip_serializing_if = "is_default_dedupe_min_chars")]
+    pub dedupe_min_chars: usize,
 }
 
 impl Default for CompressionConfig {
@@ -73,7 +97,55 @@ impl Default for CompressionConfig {
             max_state_entries: 1024,
             max_state_bytes: 16_777_216,
             state_ttl_secs: 3600,
+            shadow: false,
+            dedupe_results: false,
+            dedupe_min_chars: 2000,
         }
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes `&T`
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes `&T`
+fn is_default_dedupe_min_chars(value: &usize) -> bool {
+    *value == 2000
+}
+
+/// Hold requests whose long prompt prefix is already being sent by another request on
+/// the same account until that request's response starts, because the provider's prompt
+/// cache entry only exists from then on. Parallel agents that fork one large context
+/// would otherwise each pay to write the whole prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PrefixWarmupConfig {
+    pub enabled: bool,
+    /// Requests whose shared prefix (the estimated prompt without its last message) is
+    /// below this many tokens are never held.
+    pub min_tokens: u32,
+    /// The longest a request waits for the first one; then it proceeds anyway.
+    pub max_wait_ms: u64,
+    /// Distinct prefixes tracked at once.
+    pub max_in_flight: usize,
+}
+
+impl Default for PrefixWarmupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_tokens: 30_000,
+            max_wait_ms: 20_000,
+            max_in_flight: 256,
+        }
+    }
+}
+
+impl PrefixWarmupConfig {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -168,6 +240,32 @@ impl EfficiencyConfig {
         {
             return Err("efficiency.compression: min_chars >= 500, bounded nonzero state and TTL 1..86400s required".into());
         }
+        if compression.dedupe_min_chars < 500 || compression.dedupe_min_chars > 1_000_000 {
+            return Err(
+                "efficiency.compression.dedupe_min_chars: require 500..1000000 characters".into(),
+            );
+        }
+        if compression.enabled && compression.dedupe_results && self.compaction.enabled {
+            return Err("efficiency.compression.dedupe_results cannot be combined with compaction: dropping an original would leave its pointer dangling".into());
+        }
+        if cache.unset_temperature_models.len() > 32
+            || cache
+                .unset_temperature_models
+                .iter()
+                .any(|p| p.trim().is_empty() || p.len() > 128 || p.trim().chars().all(|c| c == '*'))
+        {
+            return Err("efficiency.response_cache.unset_temperature_models: up to 32 specific model patterns; a bare `*` is refused".into());
+        }
+        let warmup = &self.prefix_warmup;
+        if warmup.min_tokens < 1_000
+            || warmup.min_tokens > 1_000_000
+            || warmup.max_wait_ms < 100
+            || warmup.max_wait_ms > 120_000
+            || warmup.max_in_flight == 0
+            || warmup.max_in_flight > 100_000
+        {
+            return Err("efficiency.prefix_warmup: require min_tokens 1000..1000000, wait 100..120000ms and 1..100000 tracked prefixes".into());
+        }
         let compaction = &self.compaction;
         if compaction.target_tokens == 0
             || compaction.target_tokens >= compaction.trigger_tokens
@@ -228,6 +326,20 @@ pub enum DedupOutcome {
     Bypass,
 }
 
+/// What the prefix warm-up gate did for a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarmupOutcome {
+    /// First to send this prefix; others waited for it.
+    Leader,
+    /// Waited for the leader's response to start, then proceeded.
+    Follower,
+    /// Gave up waiting after `max_wait_ms` and proceeded.
+    TimedOut,
+    /// The leader failed or was cancelled before responding; proceeded.
+    LeaderFailed,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OptimizationReport {
@@ -238,6 +350,14 @@ pub struct OptimizationReport {
     pub dedup_wait_ms: Option<u64>,
     pub compression: Option<CompressionOutcome>,
     pub summary: Option<SummaryOutcome>,
+    pub warmup: Option<WarmupOutcome>,
+    pub warmup_wait_ms: Option<u64>,
+    /// `Content-Encoding` the client sent (`gzip`, `deflate`, `zstd`); `None` = identity.
+    pub request_encoding: Option<String>,
+    /// Request body bytes as they crossed the wire, and after decoding. Only set when
+    /// the body arrived encoded, so absent means "not compressed", never "unknown".
+    pub request_wire_bytes: Option<u64>,
+    pub request_decoded_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,6 +371,33 @@ pub struct CompressionOutcome {
     pub messages_after: usize,
     pub lossless: bool,
     pub elapsed_us: u64,
+    /// `false` for a shadow measurement: the figures are what compression *would* have
+    /// removed, and the request was sent unchanged. Rows recorded before shadow mode
+    /// existed were all applied.
+    #[serde(default = "applied_by_default")]
+    pub applied: bool,
+    /// New tool results replaced by a pointer to a byte-identical earlier one.
+    #[serde(default)]
+    pub duplicate_results: u32,
+    #[serde(default)]
+    pub duplicate_bytes: u64,
+    /// What the request's tool results are made of and how much of each was (or would
+    /// have been) removed. At most 8 entries; no content.
+    #[serde(default)]
+    pub by_class: Vec<ClassBytes>,
+}
+
+fn applied_by_default() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassBytes {
+    /// `log`, `test_output`, `source_code`, `json`, `diff`, `error`, `text`, `other`.
+    pub class: String,
+    pub results: u32,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -294,5 +441,31 @@ mod tests {
         assert!(config.validate().is_ok());
         config.dedup.wait_timeout_ms = 0;
         assert!(config.validate().is_err());
+    }
+
+    // Refutes limits that make the new gates unbounded or self-defeating.
+    #[test]
+    fn new_policy_limits_are_validated() {
+        let mut config = EfficiencyConfig::default();
+        config.prefix_warmup.max_wait_ms = 0;
+        assert!(config.validate().is_err());
+        config = EfficiencyConfig::default();
+        config.response_cache.unset_temperature_models = vec!["*".into()];
+        assert!(
+            config.validate().is_err(),
+            "a bare wildcard replays every model"
+        );
+        config.response_cache.unset_temperature_models = vec!["claude-sonnet-5-*".into()];
+        assert!(config.validate().is_ok());
+        config = EfficiencyConfig::default();
+        config.compression.enabled = true;
+        config.compression.dedupe_results = true;
+        config.compaction.enabled = true;
+        assert!(
+            config.validate().is_err(),
+            "pointers must not outlive a dropped original"
+        );
+        config.compaction.enabled = false;
+        assert!(config.validate().is_ok());
     }
 }

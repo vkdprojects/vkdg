@@ -20,7 +20,7 @@ pub struct PackRegistry {
 }
 
 impl PackRegistry {
-    /// All 14 built-in packs, specific packs before the Generic fallback.
+    /// All 16 built-in packs, specific packs before the Generic fallback.
     pub fn with_all_defaults() -> Self {
         use crate::packs;
         let mut r = Self::empty();
@@ -37,6 +37,8 @@ impl PackRegistry {
         r.register(Arc::new(packs::docker::DockerLogPack));
         r.register(Arc::new(packs::tests::TestOutputPack));
         r.register(Arc::new(packs::hex::HexDumpPack));
+        r.register(Arc::new(packs::build::BuildLogPack));
+        r.register(Arc::new(packs::grep::GrepOutputPack));
         r.register(Arc::new(packs::generic::GenericPack)); // fallback — always last
         r
     }

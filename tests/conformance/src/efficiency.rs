@@ -361,6 +361,68 @@ async fn sampled_tool_multi_turn_and_streaming_requests_are_never_cached() {
     assert_eq!(sse.call_count(), 2, "a stream is never replayed");
 }
 
+/// Plausible wrong impl refuted: a model listed in `unset_temperature_models` whose
+/// requests are still never replayed; a list that also admits a sampled request or a
+/// model it does not name; or a gateway that qualifies the request by sending
+/// `temperature: 0` upstream, which Claude 5.x answers with a 400.
+#[tokio::test]
+async fn a_listed_model_without_a_temperature_is_replayed_and_a_sampled_request_is_not() {
+    const UNLISTED: &str = "claude-3-5-sonnet-20241022";
+    let upstream = FakeUpstream::spawn(FakeUpstreamBehavior::AnthropicOk {
+        content: "pong".into(),
+    })
+    .await;
+    let mut config = cache_only();
+    config.response_cache.unset_temperature_models = vec!["claude-3-5-haiku-*".into()];
+    let p = pipeline(&upstream.base_url, 4, config);
+    let unset = |mut body: Value| {
+        body.as_object_mut().unwrap().remove("temperature");
+        body
+    };
+
+    let first = send(Arc::clone(&p), "key-1", unset(ask("ping"))).await;
+    assert_eq!(first.status, 200);
+    assert_eq!(first.header(CACHE_HEADER), Some("miss"));
+    let second = send(Arc::clone(&p), "key-1", unset(ask("ping"))).await;
+    assert_eq!(second.header(CACHE_HEADER), Some("hit"));
+    assert_eq!(
+        second.body, first.body,
+        "a replay is the stored body, byte for byte"
+    );
+    assert_eq!(
+        upstream.call_count(),
+        1,
+        "the hit never reached the upstream"
+    );
+    assert!(
+        upstream.bodies()[0].get("temperature").is_none(),
+        "the gateway sent no temperature the client did not set"
+    );
+
+    // Sampled traffic to the same model is never replayed, however often it repeats.
+    let mut sampled = ask("ping");
+    sampled["temperature"] = json!(0.7);
+    for _ in 0..2 {
+        let reply = send(Arc::clone(&p), "key-1", sampled.clone()).await;
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.header(CACHE_HEADER), None);
+    }
+    assert_eq!(upstream.call_count(), 3);
+
+    // A model the list does not name keeps the old rule: no temperature, no replay.
+    let mut unlisted = unset(ask("ping"));
+    unlisted["model"] = json!(UNLISTED);
+    for _ in 0..2 {
+        let reply = send_with(Arc::clone(&p), "key-1", unlisted.clone(), |e| {
+            e.model_requested = UNLISTED.into();
+        })
+        .await;
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.header(CACHE_HEADER), None);
+    }
+    assert_eq!(upstream.call_count(), 5);
+}
+
 /// Plausible wrong impl defeated: honouring a client's own opt-out only for the
 /// cache lookup but not for the store (or not at all).
 #[tokio::test]

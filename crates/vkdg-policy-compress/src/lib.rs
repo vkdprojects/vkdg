@@ -11,6 +11,8 @@
 //! - **Compaction** removes or replaces the oldest whole turns: [`plan_truncation`] /
 //!   [`apply_truncation`] drop them, [`plan_summary`] / [`apply_summary`] replace them with a
 //!   summary the caller obtains from a model. A tool call and its results are never separated.
+//! - **Accounting** ([`classify_result`]) says what a tool result is made of, from a bounded
+//!   sample of its text, so an operator can see what their traffic consists of.
 
 pub mod caveman;
 pub mod class;
@@ -18,22 +20,26 @@ pub mod estimate;
 pub mod groups;
 mod mark;
 pub mod metrics;
+mod noise;
 pub mod packs;
 pub mod registry;
+pub mod result_class;
 pub mod rtk;
 pub mod stacked;
 pub mod styles;
 pub mod summary;
 #[cfg(test)]
 mod testkit;
+mod tidy;
 pub mod truncate;
 
 pub use caveman::CavemanCompressor;
 pub use class::ContentClass;
-pub use estimate::{estimate_message_tokens, estimate_request_tokens};
+pub use estimate::{estimate_message_tokens, estimate_request_tokens, estimate_text_tokens};
 pub use groups::protected_prefix_boundary;
 pub use metrics::CompressionMetrics;
 pub use registry::PackRegistry;
+pub use result_class::{classify_result, ResultClass};
 pub use rtk::{RtkCompressor, RtkReport};
 pub use stacked::StackedCompressor;
 pub use styles::OutputStyle;

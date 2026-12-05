@@ -1,12 +1,15 @@
 <script lang="ts">
   import type { EfficiencyConfig, EfficiencyCost, EfficiencyStats, Percentiles } from '$lib/api.js';
   import { EmptyState, Stat } from '$lib/components/index.js';
+  import { msLabel as ms, shareLabel as share } from '$lib/efficiency-labels.js';
   import { compressionShare } from '$lib/efficiency.js';
   import { formatBytes, formatDate, formatNumber, formatPercent, formatUsd } from '$lib/format.js';
-  import { formatDuration } from '$lib/status.js';
   import { m } from '$lib/paraglide/messages.js';
+  import BodiesCard from './BodiesCard.svelte';
   import GroupTable from './GroupTable.svelte';
   import ResultCard from './ResultCard.svelte';
+  import ShadowCard from './ShadowCard.svelte';
+  import WarmupCard from './WarmupCard.svelte';
 
   interface Props {
     stats: EfficiencyStats;
@@ -22,9 +25,6 @@
   const WINDOWS = [500, 2_000, 10_000];
   const t = $derived(stats.totals);
 
-  // An unmeasured figure is a dash, never a zero.
-  const share = (v: number | null) => (v === null ? m.common_none() : formatPercent(v));
-  const ms = (v: number | null) => (v === null ? m.common_none() : formatDuration(v));
   const pair = (p: Percentiles) =>
     p.samples === 0 ? m.common_none() : m.eff_percentiles({ p50: ms(p.p50), p95: ms(p.p95) });
 
@@ -45,6 +45,8 @@
   const savedShare = $derived(compressionShare(t.compression));
   const since = $derived(stats.window.since_ms === null ? m.common_none() : formatDate(stats.window.since_ms));
   const summarizing = $derived(config.compaction.enabled && config.compaction.strategy === 'summarize');
+  // Shadow mode measures only while compression is off; with it on, the measurement is not taken.
+  const measuring = $derived(config.compression.shadow === true && !config.compression.enabled);
 </script>
 
 <section class="panel" aria-labelledby="gains-heading">
@@ -142,6 +144,14 @@
                 lossy: formatNumber(t.compression.lossy_requests),
               })}
             </p>
+            {#if t.compression.duplicate_results > 0}
+              <p class="line">
+                {m.eff_comp_duplicates({
+                  n: formatNumber(t.compression.duplicate_results),
+                  bytes: formatBytes(t.compression.duplicate_bytes),
+                })}
+              </p>
+            {/if}
             {#if stats.compression_strategies.length > 0}
               <p class="line">
                 {m.eff_comp_strategies()}:
@@ -181,6 +191,8 @@
           <p class="line subtle">{m.eff_summary_note()}</p>
         </ResultCard>
 
+        <BodiesCard bodies={stats.request_bodies} />
+
         <ResultCard title={m.eff_latency_title()} source={m.eff_src_gateway()}>
           {#each latencyRows as row (row.label)}
             <p class="line row">
@@ -194,6 +206,9 @@
           {/each}
           <p class="line subtle">{m.eff_timing_note()}</p>
         </ResultCard>
+
+        <WarmupCard warmup={stats.warmup} on={config.prefix_warmup?.enabled ?? false} />
+        <ShadowCard shadow={stats.shadow_compression} on={measuring} />
       </div>
 
       <h3>{m.eff_by_model()}</h3>
@@ -214,8 +229,4 @@
   .cards { --grid-min: var(--col-md); }
   h3 { margin: var(--space-2) 0 0; font-size: var(--text-sm); font-weight: var(--weight-semibold); color: var(--text-1); }
   .note { margin: 0; font-size: var(--text-xs); color: var(--text-3); }
-  .line { margin: 0; font-size: var(--text-sm); color: var(--text-2); overflow-wrap: anywhere; }
-  .line.subtle, .subtle { color: var(--text-3); font-size: var(--text-xs); }
-  .row { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-3); flex-wrap: wrap; }
-  .reason { margin-right: var(--space-2); }
 </style>

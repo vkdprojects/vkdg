@@ -7,5 +7,5 @@ pub use store::{CatalogModel, GatewayStore};
 
 pub use error::ConfigError;
 pub use loader::{load_and_validate, watch};
-pub use schema::{ConnectionDef, GatewayConfig, LimitsDef, ObserveDef, RouteDef};
+pub use schema::{ConnectionDef, GatewayConfig, LimitsDef, ObserveDef, RouteDef, SpendLimitDef};
 pub use snapshot::{config_channel, ConfigRx, ConfigSnapshot, ConfigTx};

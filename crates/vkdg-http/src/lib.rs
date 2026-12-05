@@ -13,6 +13,7 @@ pub mod pipeline;
 pub mod provider;
 pub mod replay_contract;
 pub mod server;
+pub mod spend;
 pub mod sse;
 pub mod upstream;
 mod upstream_budget;
@@ -23,7 +24,7 @@ pub use app_state::{AppState, PipelineState};
 pub use auth::{require_api_key, ClientIdentity, DataAuth};
 pub use dedup::DedupTable;
 pub use frontdoor::{
-    extract_vkdg_overrides, read_body, resolve_client_ip, FrontDoor, ServerConfig,
+    extract_vkdg_overrides, read_body, resolve_client_ip, FrontDoor, RequestBody, ServerConfig,
 };
 pub use server::{mcp_discovery, serve};
 pub use sse::with_termination_guard;

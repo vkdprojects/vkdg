@@ -382,6 +382,23 @@ fn internal_delta(r: &RequestRecord) -> Option<InternalDelta> {
     })
 }
 
+/// What a finished row spent, by connection and in microdollars: the cost of its
+/// own upstream call on the connection that served it, and the cost of any
+/// summary the gateway made for it on the connection that summary used. These
+/// are the rows and costs the usage totals count (see the module docs), so the
+/// spend cap and the totals agree. Unpriced and replayed requests spent nothing
+/// that is known and are left out.
+///
+/// The data plane refills its spend tracker from this after a restart.
+pub fn spend_of(r: &RequestRecord) -> Vec<(String, u64)> {
+    let own = delta(r).map(|d| (d.connection_id, d.cost));
+    let summary = internal_delta(r).map(|d| (d.connection_id, d.cost));
+    own.into_iter()
+        .chain(summary)
+        .filter(|(_, cost)| *cost > 0)
+        .collect()
+}
+
 fn db(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
@@ -1619,5 +1636,55 @@ mod tests {
         assert_eq!(u.month.internal.calls, 1);
         assert_eq!(u.month.internal.tokens.input, 20);
         assert_eq!(u.since_ms, Some(at(2026, 11, 30)));
+    }
+
+    // Plausible wrong impl: the spend cap is refilled after a restart from a second, hand-written
+    // reading of the history (counting replays, unpriced rows, or a summary on the request's own
+    // connection), so the cap and the usage card disagree about the same request. The usage
+    // totals are the oracle.
+    #[test]
+    fn spend_of_counts_what_the_usage_totals_count() {
+        use serde_json::json;
+        use vkdg_core::efficiency::DeliverySource;
+        let log = RequestLog::new();
+        let costed = || {
+            summary(
+                "summarizer",
+                "haiku-4-5",
+                "completed",
+                json!({"input_tokens": 8_000, "output_tokens": 600, "cost_microdollars": 1_200}),
+            )
+        };
+        // Priced and completed on `acct`, with a summary made on another connection.
+        let upstream = DeliverySource::Upstream;
+        with_summary(&log, "paid", upstream, costed(), at(2026, 12, 1));
+        // Tokens but no list price: unknown, not spend.
+        start(&log, "unpriced", "acct", OPUS, at(2026, 12, 1));
+        end(&log, "unpriced", "completed", tokens(900, 90), None);
+        // A replay used no upstream, but the summary made before it was real spend.
+        let replay = DeliverySource::ResponseCache;
+        with_summary(&log, "replay", replay, costed(), at(2026, 12, 1));
+
+        let rows = log.list(100, None).0;
+        let spent = |connection: &str| -> u64 {
+            rows.iter()
+                .flat_map(spend_of)
+                .filter(|(c, _)| c == connection)
+                .map(|(_, cost)| cost)
+                .sum()
+        };
+        let own = usage(&log, &["acct"]).all_time;
+        assert!(spent("acct") > 0);
+        assert_eq!(Some(spent("acct")), own.cost.estimated_microdollars);
+        let internal = usage(&log, &["summarizer"]).all_time.internal;
+        assert_eq!(
+            spent("summarizer"),
+            2_400,
+            "once per request, replays included"
+        );
+        assert_eq!(
+            Some(spent("summarizer")),
+            internal.cost.estimated_microdollars
+        );
     }
 }

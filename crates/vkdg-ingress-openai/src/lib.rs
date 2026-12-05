@@ -15,7 +15,6 @@ use axum::{
     extract::{Request, State},
     response::{IntoResponse, Response},
 };
-use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use serde::Serialize;
 
@@ -74,10 +73,14 @@ pub fn vkdg_error_to_oai_response(err: &VkdgError) -> Response {
         VkdgError::ConfigInvalid { .. } => (StatusCode::BAD_REQUEST, "invalid_request_error"),
         // OpenAI has no dedicated type; the 413 status carries the meaning.
         VkdgError::BodyTooLarge { .. } => (StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error"),
+        VkdgError::UnsupportedContentEncoding { .. } => {
+            (StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid_request_error")
+        }
         // Stored login is dead; the client request is fine.
         VkdgError::CredentialRevoked { .. } => (StatusCode::UNAUTHORIZED, "authentication_error"),
         VkdgError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "api_error"),
         VkdgError::BudgetExceeded { .. } => (StatusCode::PAYMENT_REQUIRED, "budget_exceeded"),
+        VkdgError::SpendCapReached { .. } => (StatusCode::PAYMENT_REQUIRED, "spend_cap_exceeded"),
     };
 
     let body = OaiErrorBody::new(error_type, err.to_string());
@@ -102,15 +105,15 @@ pub fn vkdg_error_to_oai_response(err: &VkdgError) -> Response {
 /// bytes, so no re-encoding is needed for the OpenAI-compatible path.
 pub async fn handle_chat_completions(State(state): State<AppState>, req: Request) -> Response {
     // 1. Split request to access headers and body separately.
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     let limit = state.front_door.server_config.max_body_bytes;
-    let bytes: Bytes = match vkdg_http::read_body(body, limit).await {
+    let payload = match vkdg_http::read_body(&mut parts.headers, body, limit).await {
         Ok(b) => b,
         Err(e) => return vkdg_error_to_oai_response(&e),
     };
 
     // 2. Decode OpenAI JSON → (model, Operation).
-    let (model, mut operation) = match decode_request(&bytes) {
+    let (model, mut operation) = match decode_request(&payload.bytes) {
         Ok(v) => v,
         Err(e) => return vkdg_error_to_oai_response(&e),
     };
@@ -152,7 +155,7 @@ pub async fn handle_chat_completions(State(state): State<AppState>, req: Request
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.eq_ignore_ascii_case("none"))
             || vkdg_http::replay_contract::requires_bypass(
-                &bytes,
+                &payload.bytes,
                 &ApiType::OpenAiChatCompletions,
                 &operation,
             ),
@@ -166,7 +169,8 @@ pub async fn handle_chat_completions(State(state): State<AppState>, req: Request
     // 4. Dispatch to pipeline or return 501 Not Implemented.
     match state.pipeline {
         Some(pipeline) => {
-            let ctx = PipelineCtx::new(envelope);
+            let mut ctx = PipelineCtx::new(envelope);
+            payload.record_into(&mut ctx.optimization);
             run_conversation_pipeline(pipeline, ctx, operation).await
         }
         None => (
@@ -186,15 +190,15 @@ pub async fn handle_chat_completions(State(state): State<AppState>, req: Request
 /// upstream JSON response verbatim.
 pub async fn handle_image_generations(State(state): State<AppState>, req: Request) -> Response {
     // 1. Split request to access headers and body separately.
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     let limit = state.front_door.server_config.max_body_bytes;
-    let bytes: Bytes = match vkdg_http::read_body(body, limit).await {
+    let payload = match vkdg_http::read_body(&mut parts.headers, body, limit).await {
         Ok(b) => b,
         Err(e) => return vkdg_error_to_oai_response(&e),
     };
 
     // 2. Decode OpenAI Images JSON → (model, Operation::ImageGenerate).
-    let (model, operation) = match decode_image_generate(&bytes) {
+    let (model, operation) = match decode_image_generate(&payload.bytes) {
         Ok(v) => v,
         Err(e) => return vkdg_error_to_oai_response(&e),
     };
@@ -231,7 +235,8 @@ pub async fn handle_image_generations(State(state): State<AppState>, req: Reques
     // 4. Dispatch to pipeline or return 501 Not Implemented.
     match state.pipeline {
         Some(pipeline) => {
-            let ctx = PipelineCtx::new(envelope);
+            let mut ctx = PipelineCtx::new(envelope);
+            payload.record_into(&mut ctx.optimization);
             run_conversation_pipeline(pipeline, ctx, operation).await
         }
         None => (
@@ -251,15 +256,15 @@ pub async fn handle_image_generations(State(state): State<AppState>, req: Reques
 /// Responses API SSE event format.
 pub async fn handle_responses(State(state): State<AppState>, req: Request) -> Response {
     // 1. Split request to access headers and body separately.
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     let limit = state.front_door.server_config.max_body_bytes;
-    let bytes: Bytes = match vkdg_http::read_body(body, limit).await {
+    let payload = match vkdg_http::read_body(&mut parts.headers, body, limit).await {
         Ok(b) => b,
         Err(e) => return vkdg_error_to_oai_response(&e),
     };
 
     // 2. Decode Responses API JSON → (model, Operation).
-    let (model, mut operation) = match decode_responses_request(&bytes) {
+    let (model, mut operation) = match decode_responses_request(&payload.bytes) {
         Ok(v) => v,
         Err(e) => return vkdg_error_to_oai_response(&e),
     };
@@ -326,7 +331,8 @@ pub async fn handle_responses(State(state): State<AppState>, req: Request) -> Re
             .into_response();
     };
 
-    let ctx = PipelineCtx::new(envelope);
+    let mut ctx = PipelineCtx::new(envelope);
+    payload.record_into(&mut ctx.optimization);
     responses_sse_stream(pipeline, ctx, operation).await
 }
 

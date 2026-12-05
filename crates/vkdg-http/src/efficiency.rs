@@ -2,9 +2,9 @@
 //!
 //! [`EfficiencyRuntime`] owns one immutable [`EfficiencySnapshot`] at a time:
 //! the validated config plus the resources it needs (the response cache, the
-//! dedup table, the compression and summary runtimes). A request takes the
-//! snapshot once and keeps it for its whole life, so a reload never changes policy
-//! under a request that is already running.
+//! dedup table, the prefix warm-up table, the compression and summary runtimes). A
+//! request takes the snapshot once and keeps it for its whole life, so a reload
+//! never changes policy under a request that is already running.
 //!
 //! A reload is two steps so that nothing half-applied is ever visible:
 //! [`prepare`](EfficiencyRuntime::prepare) validates the new config and builds
@@ -30,6 +30,7 @@ use vkdg_core::VkdgError;
 use crate::compression::CompressionRuntime;
 use crate::dedup::DedupTable;
 use crate::pipeline::summary::SummaryRuntime;
+use crate::pipeline::warmup::PrefixWarmup;
 
 pub(crate) use flow::{Flow, Gate};
 
@@ -48,6 +49,8 @@ pub struct EfficiencySnapshot {
     pub cache: Option<Arc<dyn CacheBackend>>,
     /// Present exactly when `config.dedup.enabled`.
     pub dedup: Option<Arc<DedupTable>>,
+    /// Present exactly when `config.prefix_warmup.enabled`.
+    pub warmup: Option<Arc<PrefixWarmup>>,
     pub(crate) compression: Arc<CompressionRuntime>,
     pub(crate) summary: Arc<SummaryRuntime>,
     /// `cache`, kept concrete so a reload can give the same entries new limits
@@ -83,8 +86,8 @@ impl EfficiencyRuntime {
     /// Validate `config` and build its resources without changing what requests
     /// see, reusing every live resource whose config is unchanged: the cache
     /// storage while `path` stays the same (new limits apply to the same entries),
-    /// the dedup table always, the compression and summary runtimes while their
-    /// own sections stay the same. Blocking.
+    /// the dedup table always, the prefix warm-up table, the compression and
+    /// summary runtimes while their own sections stay the same. Blocking.
     ///
     /// # Errors
     /// `ConfigInvalid { field: "efficiency" }` for a config that fails validation;
@@ -143,6 +146,7 @@ impl Default for EfficiencyRuntime {
             summary: Arc::new(SummaryRuntime::new(&config.compaction.summary)),
             cache: None,
             dedup: None,
+            warmup: None,
             sqlite: None,
             config,
         };
@@ -179,11 +183,21 @@ fn build(
         }
         _ => Arc::new(SummaryRuntime::new(&config.compaction.summary)),
     };
+    // The table's limits are fixed when it is built, so it lives on only while its own
+    // section is unchanged: flights in progress then survive the reload, and a changed
+    // section gets a fresh table (requests already running keep the one they hold).
+    let warmup = config.prefix_warmup.enabled.then(|| {
+        previous
+            .filter(|p| p.config.prefix_warmup == config.prefix_warmup)
+            .and_then(|p| p.warmup.clone())
+            .unwrap_or_else(|| Arc::new(PrefixWarmup::new(&config.prefix_warmup)))
+    });
     Ok(EfficiencySnapshot {
         cache: sqlite
             .as_ref()
             .map(|cache| Arc::clone(cache) as Arc<dyn CacheBackend>),
         dedup: config.dedup.enabled.then(|| Arc::clone(dedup)),
+        warmup,
         sqlite,
         compression,
         summary,

@@ -30,6 +30,7 @@ use vkdg_governance::{KeyScope, VirtualKeyId, VirtualKeyStore};
 
 use crate::metering::{TokenUsage, UsageMeter};
 use crate::pipeline::{PendingLog, Replayed};
+use crate::spend::SpendCharge;
 
 /// The per-request cache override header, as `extract_vkdg_overrides` reads it.
 const CACHE_OVERRIDE_HEADER: &str = "x-vkdg-cache";
@@ -309,6 +310,10 @@ fn until_next_month() -> Duration {
 /// A [`Replayed`] body (response cache, deduplicated follower) repeats the usage
 /// frames of an earlier upstream call. They are not usage of this request: the
 /// key is not charged for them and the row records no tokens or cost.
+///
+/// A [`SpendCharge`] on the response is settled here too, for every key: the
+/// spend cap of a connection counts what its responses cost, whether or not a
+/// history row is written.
 fn metered(
     mut response: Response,
     charge: Option<(Arc<VirtualKeyStore>, VirtualKeyId)>,
@@ -320,6 +325,10 @@ fn metered(
         .extensions_mut()
         .remove::<PendingLog>()
         .filter(|_| log_history);
+    let spend = response
+        .extensions_mut()
+        .remove::<SpendCharge>()
+        .filter(|_| !replayed);
     let clock = pending
         .as_ref()
         .map(|p| FirstClock::new(p.record.started_at_ms));
@@ -328,14 +337,18 @@ fn metered(
         p.log.push(&p.record);
         (p.log, id, p.price)
     });
-    if charge.is_none() && history.is_none() {
+    if charge.is_none() && history.is_none() && spend.is_none() {
         return response;
     }
     let (parts, body) = response.into_parts();
     let stream = Metered {
         inner: body.into_data_stream(),
         meter: UsageMeter::default(),
-        settle: Some(Settle { charge, history }),
+        settle: Some(Settle {
+            charge,
+            history,
+            spend,
+        }),
         ended: false,
         replayed,
         clock,
@@ -350,6 +363,9 @@ struct Settle {
         String,
         Option<vkdg_core::pricing::ModelPrice>,
     )>,
+    /// What the response cost, counted against its connection's spend cap.
+    /// Present whatever the key: a cap covers every response the connection served.
+    spend: Option<SpendCharge>,
 }
 
 /// Time to the first body bytes and to the first content of a stream, counted
@@ -416,7 +432,12 @@ struct Metered {
 
 impl Metered {
     fn record(&mut self) {
-        let Some(Settle { charge, history }) = self.settle.take() else {
+        let Some(Settle {
+            charge,
+            history,
+            spend,
+        }) = self.settle.take()
+        else {
             return;
         };
         // A replay is still decoded for its stop reason and how it ended; only
@@ -427,6 +448,12 @@ impl Metered {
         } else {
             reported
         };
+        // Counted at once and in memory, not in the blocking pool below: the next
+        // request's routing must already see what this response cost, and a client
+        // that hangs up is billed for the tokens it already caused.
+        if let Some(spend) = spend {
+            spend.settle(usage.billed());
+        }
         let stop_reason = self.meter.stop_reason();
         let context_usage_pct = self.meter.context_usage_pct().filter(|_| !self.replayed);
         let final_status = match self.meter.stream_end() {
@@ -1346,5 +1373,99 @@ mod tests {
                 assert_eq!(row.ttft_ms, None, "{id}: no content was streamed");
             }
         }
+    }
+
+    /// A streamed Anthropic usage pair (11 tokens in, 4 out): $0.000093 at $3/$15.
+    fn usage_stream() -> axum::body::Body {
+        let frames = [START, END].map(|f| Ok::<_, std::io::Error>(bytes::Bytes::from(f)));
+        axum::body::Body::from_stream(futures::stream::iter(frames))
+    }
+
+    fn price() -> vkdg_core::pricing::ModelPrice {
+        vkdg_core::pricing::ModelPrice::new("m", 3_000_000, 15_000_000)
+    }
+
+    fn charge_on(tracker: &Arc<vkdg_connections::SpendTracker>) -> SpendCharge {
+        SpendCharge::new(
+            Arc::clone(tracker),
+            vkdg_core::ConnectionId("acct".into()),
+            price(),
+        )
+    }
+
+    /// Microdollars the tracker counted for `acct` over the last day, whatever its limits.
+    fn counted(tracker: &vkdg_connections::SpendTracker) -> u64 {
+        let acct = vkdg_core::ConnectionId("acct".into());
+        let now = vkdg_connections::spend::now_ms();
+        tracker.spent(&acct, vkdg_connections::SpendPeriod::Day, now)
+    }
+
+    async fn drain(response: Response) {
+        use futures::StreamExt;
+        let mut body = response.into_body().into_data_stream();
+        while body.next().await.is_some() {}
+    }
+
+    // Plausible wrong impl: the cap counts a figure of its own (tokens priced again somewhere
+    // else, or only clean endings), so the operator reads one amount in the history and the
+    // cap acts on another.
+    #[tokio::test]
+    async fn the_spend_counted_is_the_cost_the_history_row_records() {
+        let log = vkdg_admin::handlers::requests::RequestLog::new();
+        let tracker = Arc::new(vkdg_connections::SpendTracker::default());
+        let mut response = Response::new(usage_stream());
+        response
+            .extensions_mut()
+            .insert(pending(&log, "req-1", Some(price())));
+        response.extensions_mut().insert(charge_on(&tracker));
+        drain(metered(response, None, true)).await;
+
+        let row = settled(&log, "req-1").await.expect("row written");
+        assert_eq!(row.cost_microdollars, Some(93));
+        assert_eq!(counted(&tracker), 93);
+    }
+
+    // Plausible wrong impl: spend settled only where the history row is, so a key that keeps no
+    // history (its row is never written) spends without the cap noticing.
+    #[tokio::test]
+    async fn a_response_with_no_history_row_still_counts_toward_the_cap() {
+        let tracker = Arc::new(vkdg_connections::SpendTracker::default());
+        let mut response = Response::new(usage_stream());
+        response.extensions_mut().insert(charge_on(&tracker));
+        drain(metered(response, None, false)).await;
+        assert_eq!(counted(&tracker), 93);
+    }
+
+    // Plausible wrong impl: a replayed body's usage frames (another call's, already counted)
+    // or a body that reports no usage counted as spend.
+    #[tokio::test]
+    async fn replays_and_bodies_without_usage_spend_nothing() {
+        let tracker = Arc::new(vkdg_connections::SpendTracker::default());
+        let mut replay = Response::new(usage_stream());
+        replay.extensions_mut().insert(Replayed);
+        replay.extensions_mut().insert(charge_on(&tracker));
+        drain(metered(replay, None, true)).await;
+
+        let mut silent = Response::new(axum::body::Body::from(r#"{"id":"m"}"#));
+        silent.extensions_mut().insert(charge_on(&tracker));
+        drain(metered(silent, None, true)).await;
+        assert_eq!(counted(&tracker), 0);
+    }
+
+    // Plausible wrong impl: spend counted only at a clean end, so a client that hangs up
+    // mid-stream leaves uncounted the tokens it already caused (the provider bills them).
+    #[tokio::test]
+    async fn a_disconnect_still_counts_what_was_reported() {
+        use futures::StreamExt;
+        let tracker = Arc::new(vkdg_connections::SpendTracker::default());
+        let source = futures::stream::iter([Ok::<_, std::io::Error>(bytes::Bytes::from(START))])
+            .chain(futures::stream::pending());
+        let mut response = Response::new(axum::body::Body::from_stream(source));
+        response.extensions_mut().insert(charge_on(&tracker));
+        let mut body = metered(response, None, true).into_body().into_data_stream();
+        body.next().await.unwrap().unwrap();
+        drop(body);
+        // 11 input tokens at $3 per million, no output yet: 33 microdollars.
+        assert_eq!(counted(&tracker), 33);
     }
 }

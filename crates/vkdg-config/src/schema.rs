@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use vkdg_connections::{SpendLimits, SpendPeriod};
 
 /// Top-level gateway configuration (parsed from YAML).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,6 +46,39 @@ pub struct ConnectionDef {
     /// Free-form labels, e.g. `[primary]`, `[fast, cheap]`.
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Stops routing to this connection once the priced spend counted for it
+    /// reaches any of these limits: at most one per period (`hour`, `day`, `week`,
+    /// `month`, `total`), at most five. Omitted or empty = no limit. Written to the
+    /// store only when set, so a binary that predates the field still reads the
+    /// store after a rollback.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spend_limits: Vec<SpendLimitDef>,
+}
+
+/// One entry of `spend_limits:`. The numbers are checked when the config
+/// snapshot is built or a console save arrives ([`SpendLimitDef::build_all`]),
+/// not when parsed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendLimitDef {
+    /// Dollars of priced spend at which the connection stops taking requests.
+    /// Greater than 0, at most 10,000,000.
+    pub usd: f64,
+    /// What the amount counts over: `hour`, `day`, `week` and `month` are rolling
+    /// windows (60 minutes, 24 hours, 7 days, 30 days; not calendar periods);
+    /// `total` is everything since the limit was created or its counter reset.
+    pub per: SpendPeriod,
+}
+
+impl SpendLimitDef {
+    /// The checked limits of one connection, ready for the spend tracker.
+    ///
+    /// # Errors
+    /// A message naming the period at fault: a period given twice, more than five
+    /// entries, or an amount that is not a number between 0 and 10,000,000.
+    pub fn build_all(defs: &[Self]) -> Result<SpendLimits, String> {
+        SpendLimits::new(defs.iter().map(|def| (def.per, def.usd)))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

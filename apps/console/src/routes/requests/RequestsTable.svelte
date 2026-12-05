@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { RequestSummary } from '$lib/api.js';
   import { Badge } from '$lib/components/index.js';
-  import { deliveryShortLabel } from '$lib/efficiency-labels.js';
+  import { deliveryShortLabel, warmupShortLabel } from '$lib/efficiency-labels.js';
   import { formatTime } from '$lib/format.js';
   import { formatDuration, requestStatusLabel } from '$lib/status.js';
   import { m } from '$lib/paraglide/messages.js';
@@ -54,6 +54,9 @@
               {/if}
               {#if r.optimization && deliveryShortLabel(r.optimization.delivery)}
                 <Badge status="healthy" label={deliveryShortLabel(r.optimization.delivery)} />
+              {/if}
+              {#if r.optimization?.warmup && warmupShortLabel(r.optimization.warmup)}
+                <Badge status="cancelled" label={warmupShortLabel(r.optimization.warmup)} />
               {/if}
             </div>
           </td>

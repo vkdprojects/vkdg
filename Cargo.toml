@@ -164,7 +164,7 @@ vkdg-provider-nvidia-nim     = { path = "plugins/providers/nvidia-nim" }
 notify           = { version = "6.1", features = ["macos_fsevent"] }
 rusqlite         = { version = "0.31", features = ["bundled"] }
 wasmtime        = { version = "27", features = ["component-model"] }
-wasmtime-wasi   = "27"
+wasmtime-wasi   = "36"
 wit-parser      = "0.227"
 wat             = "1"
 tempfile         = "3.10"

@@ -50,6 +50,45 @@ fn anthropic_message_decodes_blocks_in_order_with_full_usage() {
     );
 }
 
+// Refutes: a complete Anthropic body losing the lifetime split of its cache writes (the
+// streamed form of the same message keeps it), and an unreported split read as zeros.
+#[test]
+fn anthropic_message_carries_the_cache_write_lifetimes_when_reported() {
+    let body = |usage: &str| {
+        format!(
+            r#"{{"type":"message","content":[{{"type":"text","text":"x"}}],"stop_reason":"end_turn","usage":{usage}}}"#
+        )
+    };
+    assert_eq!(
+        decode(
+            ANTHROPIC,
+            &body(
+                r#"{"input_tokens":12,"output_tokens":9,"cache_creation_input_tokens":90,"cache_creation":{"ephemeral_5m_input_tokens":60,"ephemeral_1h_input_tokens":30}}"#
+            )
+        )
+        .unwrap(),
+        [
+            "started",
+            r#"text[0] "x""#,
+            "usage in=R12 out=R9 cache_read=- cache_create=R90 cache_create_5m=R60 cache_create_1h=R30",
+            "completed EndTurn",
+        ]
+    );
+    assert_eq!(
+        decode(
+            ANTHROPIC,
+            &body(r#"{"input_tokens":12,"output_tokens":9,"cache_creation_input_tokens":90}"#)
+        )
+        .unwrap(),
+        [
+            "started",
+            r#"text[0] "x""#,
+            "usage in=R12 out=R9 cache_read=- cache_create=R90",
+            "completed EndTurn",
+        ]
+    );
+}
+
 // Refutes: a missing usage object becoming zeros, or an unknown stop_reason failing the response.
 #[test]
 fn anthropic_message_without_usage_or_with_unknown_stop_reason_still_decodes() {
@@ -114,6 +153,26 @@ fn openai_completion_decodes_reasoning_tool_calls_and_usage() {
             "tool_end[1]",
             "usage in=R100 out=R5 cache_read=R40 cache_create=-",
             "completed ToolUse",
+        ]
+    );
+}
+
+// Refutes: an OpenAI-dialect body, which an Anthropic upstream reached through another gateway
+// produces, losing the lifetime split of the cache writes the gateway repeats there.
+#[test]
+fn openai_completion_carries_the_cache_write_lifetimes_when_reported() {
+    let body = r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"x"},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":140,"completion_tokens":5,"total_tokens":145,
+                 "prompt_tokens_details":{"cached_tokens":40},
+                 "cache_creation_input_tokens":90,
+                 "cache_creation":{"ephemeral_5m_input_tokens":60,"ephemeral_1h_input_tokens":30}}}"#;
+    assert_eq!(
+        decode(OPENAI, body).unwrap(),
+        [
+            "started",
+            r#"text[0] "x""#,
+            "usage in=R100 out=R5 cache_read=R40 cache_create=R90 cache_create_5m=R60 cache_create_1h=R30",
+            "completed EndTurn",
         ]
     );
 }

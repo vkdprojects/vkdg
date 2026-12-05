@@ -169,6 +169,25 @@ pub enum VkdgError {
     #[error("no route matches the requested model")]
     NoRouteMatched,
 
+    /// No connection of the gateway is configured to serve the requested model (a
+    /// combo's own model, when the request names a combo): the model is unknown here,
+    /// not busy. Nothing a client does changes that, only an operator editing the
+    /// connections, so it is mapped to 404, which clients do not retry, unlike the 502
+    /// of `NoEligibleConnection`. A known model whose connections are all cooling,
+    /// full, unhealthy or capped keeps those errors; this one never stands for them.
+    ///
+    /// Build it with [`VkdgError::model_not_found`]: the model name is the client's own
+    /// text, and that constructor bounds it before it reaches a body, a log or the
+    /// request history.
+    #[error("model `{model}` not found: {detail}")]
+    ModelNotFound {
+        /// The model the client asked for, without control characters and cut to a
+        /// bounded length.
+        model: String,
+        /// Why nothing serves it, in words that name no connection, address or account.
+        detail: String,
+    },
+
     #[error("upstream error {code}: {message}")]
     UpstreamError {
         code: u16,
@@ -218,6 +237,9 @@ impl VkdgError {
             // 402: clients do not retry it, unlike 429 and 5xx.
             VkdgError::SpendCapReached { .. } => 402,
             VkdgError::NoEligibleConnection | VkdgError::NoRouteMatched => 502,
+            // 404: the model does not exist here. Clients do not retry it, unlike the 502
+            // above.
+            VkdgError::ModelNotFound { .. } => 404,
             VkdgError::UpstreamError { code, .. } => *code,
             VkdgError::PluginError { .. } => 500,
             VkdgError::ConfigInvalid { .. } => 400,
@@ -229,6 +251,42 @@ impl VkdgError {
             VkdgError::Internal(_) => 500,
         }
     }
+
+    /// The error for a request whose model no connection serves.
+    ///
+    /// `requested` is the name the client sent; `resolved` is the model a combo turns it
+    /// into, when that differs, and is the one nothing serves. Both are echoed to the
+    /// client and kept in the request history, so each loses its control characters and
+    /// is cut to `MODEL_ECHO_CHARS`.
+    pub fn model_not_found(requested: &str, resolved: Option<&str>) -> Self {
+        let detail = match resolved {
+            Some(resolved) => format!(
+                "it resolves to `{}`, which no configured connection serves",
+                echoable(resolved)
+            ),
+            None => "no configured connection serves it".to_owned(),
+        };
+        Self::ModelNotFound {
+            model: echoable(requested),
+            detail,
+        }
+    }
+}
+
+/// Longest model name echoed back to a client and kept in the request history. Real
+/// model ids are well under this; the rest of a longer name is the client's own noise.
+const MODEL_ECHO_CHARS: usize = 128;
+
+/// A client-chosen model name as it may be shown: control characters dropped (they
+/// would split a log line or a history row) and the length bounded, marked with an
+/// ellipsis when cut.
+fn echoable(name: &str) -> String {
+    let mut chars = name.chars().filter(|c| !c.is_control());
+    let mut shown: String = chars.by_ref().take(MODEL_ECHO_CHARS).collect();
+    if chars.next().is_some() {
+        shown.push('…');
+    }
+    shown
 }
 
 pub type Result<T, E = VkdgError> = std::result::Result<T, E>;
@@ -277,3 +335,52 @@ pub mod glob;
 pub mod net;
 pub mod pipeline;
 pub mod pricing;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Plausible wrong impl: the model name is echoed as the client sent it, so a
+    // megabyte-long `model` field, or one with line breaks in it, reaches every error
+    // body, decision record and history row.
+    #[test]
+    fn a_missing_model_is_echoed_bounded_and_without_control_characters() {
+        let VkdgError::ModelNotFound { model, .. } =
+            VkdgError::model_not_found(&"m".repeat(10_000), None)
+        else {
+            panic!("not a model-not-found error");
+        };
+        assert_eq!(
+            model.chars().count(),
+            MODEL_ECHO_CHARS + 1,
+            "cut, and marked as cut"
+        );
+        assert!(model.ends_with('…'));
+        let exact = "m".repeat(MODEL_ECHO_CHARS);
+        assert_eq!(
+            VkdgError::model_not_found(&exact, None).to_string(),
+            format!("model `{exact}` not found: no configured connection serves it"),
+            "a name at the limit is not marked as cut"
+        );
+
+        let hostile = VkdgError::model_not_found("gpt\r\n[ERROR] forged\u{7}", Some("a\nb"));
+        assert_eq!(
+            hostile.to_string(),
+            "model `gpt[ERROR] forged` not found: it resolves to `ab`, which no configured \
+             connection serves"
+        );
+    }
+
+    // Plausible wrong impl: a real id is altered on its way into the message (a provider
+    // prefix, a version dot or a tag lost), so the client cannot find what it typed; or
+    // the error keeps the 5xx of the routing errors it replaces, which clients retry.
+    #[test]
+    fn a_missing_model_keeps_the_name_and_is_a_404() {
+        let error = VkdgError::model_not_found("meta-llama/llama-3.1-405b:free", None);
+        assert_eq!(
+            error.to_string(),
+            "model `meta-llama/llama-3.1-405b:free` not found: no configured connection serves it"
+        );
+        assert_eq!(error.http_status(), 404);
+    }
+}

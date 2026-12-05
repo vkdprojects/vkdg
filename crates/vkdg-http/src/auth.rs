@@ -1012,6 +1012,80 @@ mod tests {
         assert!(log.get("req-1").is_none(), "no row, not even briefly");
     }
 
+    /// Like `logged_app`, but the attached row carries what the pipeline records before a
+    /// request runs: the key, the serving connection, the upstream model and an estimate of 10
+    /// input tokens. The streamed response reports 11.
+    fn estimated_app(
+        auth: DataAuth,
+        log: &Arc<vkdg_admin::handlers::requests::RequestLog>,
+        key_id: &'static str,
+    ) -> Router {
+        let log = Arc::clone(log);
+        let handler = move || {
+            let log = Arc::clone(&log);
+            async move {
+                let chunks = [
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11}}}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\n",
+                ];
+                let stream = futures::stream::iter(
+                    chunks.map(|c| Ok::<_, std::io::Error>(bytes::Bytes::from(c))),
+                );
+                let mut r = axum::response::Response::new(axum::body::Body::from_stream(stream));
+                let mut row = pending(&log, &format!("req-{key_id}"), None);
+                row.record.key_id = Some(key_id.into());
+                row.record.connection_id = Some("conn".into());
+                row.record.optimization = Some(vkdg_core::efficiency::OptimizationReport {
+                    upstream_model: Some("m".into()),
+                    input_estimate: Some(vkdg_core::efficiency::InputEstimate {
+                        raw_tokens: 10,
+                        tokens: 10,
+                        method: vkdg_core::efficiency::ESTIMATE_BYTES_PER_4.into(),
+                        calibration_samples: 0,
+                        reported_tokens: None,
+                        ratio: None,
+                    }),
+                    ..Default::default()
+                });
+                r.extensions_mut().insert(row);
+                r
+            }
+        };
+        Router::new()
+            .route("/v1/messages", post(handler))
+            .route_layer(axum::middleware::from_fn_with_state(auth, require_api_key))
+    }
+
+    // Refutes learning from a key that opted out of history: no row is written for it, so
+    // nothing may be remembered about its requests either, while a logged key's completed
+    // response teaches the estimators.
+    #[tokio::test]
+    async fn a_no_log_key_teaches_the_estimators_nothing_and_a_logged_key_does() {
+        let log = vkdg_admin::handlers::requests::RequestLog::new();
+        for (no_log, key_id) in [(true, "key-quiet"), (false, "key-loud")] {
+            let (store, _, raw) = limited(|s| s.no_log = no_log);
+            let (status, _) = call(
+                estimated_app(DataAuth::required(store), &log, key_id),
+                "/v1/messages",
+                &[("x-api-key", &raw)],
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let loud = settled(&log, "req-key-loud")
+            .await
+            .expect("the logged key's row settles");
+        assert_eq!(loud.status, "completed");
+        let taught = |key: &str| log.predict_input(key, "conn", "m", 10).calibration_samples;
+        assert_eq!(taught("key-loud"), 1, "a completed logged response teaches");
+        assert_eq!(
+            taught("key-quiet"),
+            0,
+            "a no-log key has no row and teaches nothing"
+        );
+        assert!(log.get("req-key-quiet").is_none());
+    }
+
     // A client that hangs up mid-stream must not show as completed.
     #[tokio::test]
     async fn abandoned_stream_is_recorded_as_cancelled() {

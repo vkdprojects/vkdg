@@ -254,6 +254,46 @@ async fn provider_usage_cost_quota_and_latency_are_reported_exactly() {
     );
 }
 
+// Refutes: an internal summary priced as if every write were 5-minute (it reads the same
+// split client traffic does), the total counted again beside its parts, and a split reported
+// without its total dropping those tokens from the bill.
+#[tokio::test]
+async fn summary_cache_writes_are_priced_by_the_lifetime_the_provider_reported() {
+    let split = json!({ "ephemeral_5m_input_tokens": 40, "ephemeral_1h_input_tokens": 60 });
+    for usage in [
+        json!({
+            "input_tokens": 1000,
+            "output_tokens": 300,
+            "cache_read_input_tokens": 200,
+            "cache_creation_input_tokens": 100,
+            "cache_creation": split,
+        }),
+        json!({
+            "input_tokens": 1000,
+            "output_tokens": 300,
+            "cache_read_input_tokens": 200,
+            "cache_creation": split,
+        }),
+    ] {
+        let reply = answer_with(
+            json!([{ "type": "text", "text": "SUMMARY-ONE" }]),
+            "end_turn",
+            Some(usage.clone()),
+        );
+        let up = Upstream::always(reply).await;
+        let rig = Rig::new(vec![connection("only", &up, "tok")]);
+
+        let result = rig.run(&long()).await;
+        let outcome = outcome_of(&result);
+
+        assert_eq!(outcome.input_tokens, Some(1300), "{usage}");
+        assert_eq!(outcome.cache_write_tokens, Some(100), "{usage}");
+        // 1000 fresh at $1/M, 200 reads at 0.1x, 40 writes at 1.25x and 60 at 2x, 300 out at
+        // $5/M: 1000 + 20 + 50 + 120 + 1500 microdollars. The flat 1.25x estimate says 2645.
+        assert_eq!(outcome.cost_microdollars, Some(2690), "{usage}");
+    }
+}
+
 // Refutes: inventing usage when the provider reported none.
 #[tokio::test]
 async fn usage_the_provider_did_not_report_is_not_invented() {

@@ -3,18 +3,25 @@
   import { Badge, Spinner } from '$lib/components/index.js';
   import {
     cacheOutcomeLabel,
+    cacheReasonLabel,
     dedupOutcomeLabel,
     deliveryLabel,
+    estimateMethodLabel,
+    gapLabel,
+    priceNoteLabel,
+    priceRateLabel,
+    priceVerdictLabel,
     summaryStatusLabel,
     warmupOutcomeLabel,
   } from '$lib/efficiency-labels.js';
   import { provenance } from '$lib/efficiency.js';
-  import { formatBytes, formatDateTime, formatNumber } from '$lib/format.js';
+  import { formatBytes, formatDateTime, formatNumber, formatUsdRate } from '$lib/format.js';
+  import { requestAudit } from '$lib/request-audit.js';
   import { formatDuration, requestStatusLabel } from '$lib/status.js';
   import { m } from '$lib/paraglide/messages.js';
   import { Dialog } from 'bits-ui';
   import { XIcon } from 'lucide-svelte';
-  import { fmtCost, fmtTokens } from './request-format.js';
+  import { fmtChange, fmtCost, fmtEstimateError, fmtTokenCount, fmtTokens } from './request-format.js';
   import RequestTimeline from './RequestTimeline.svelte';
   import StopBadge from './StopBadge.svelte';
 
@@ -28,6 +35,7 @@
   let { open = $bindable(), loading, error, detail }: Props = $props();
 
   const prov = $derived(detail ? provenance(detail) : null);
+  const audit = $derived(detail ? requestAudit(detail) : null);
   /** A count the gateway may not have reported: unknown stays distinct from zero. */
   const reported = (n: number | null) => (n == null ? m.request_metric_unavailable() : formatNumber(n));
 </script>
@@ -181,11 +189,83 @@
               {#if prov.requestedModel}
                 <dt>{m.eff_prov_requested()}</dt><dd class="mono">{prov.requestedModel}</dd>
               {/if}
+              {#if prov.upstreamModel}
+                <dt>{m.eff_prov_upstream_model()}</dt><dd class="mono">{prov.upstreamModel}</dd>
+              {/if}
             </dl>
             {#if prov.replayed}<p class="hint">{m.eff_prov_replayed()}</p>{/if}
             {#if prov.ttfbMs != null || prov.ttftMs != null}<p class="hint">{m.eff_timing_note()}</p>{/if}
           {:else}
             <p class="hint">{m.eff_prov_none()}</p>
+          {/if}
+
+          {#if audit?.estimate}
+            {@const e = audit.estimate}
+            <h3 class="drawer-subtitle">{m.eff_est_title()}</h3>
+            <dl class="info-grid">
+              <dt>{m.eff_est_raw()}</dt><dd class="mono">{fmtTokenCount(e.rawTokens)}</dd>
+              <dt>{m.eff_est_predicted()}</dt><dd class="mono">{fmtTokenCount(e.predictedTokens)}</dd>
+              <dt>{m.eff_est_method()}</dt><dd>{estimateMethodLabel(e.method)}</dd>
+              <dt>{m.eff_est_samples()}</dt><dd class="mono">{formatNumber(e.priorSamples)}</dd>
+              <dt>{m.eff_est_reported()}</dt>
+              <dd class="mono">{e.reportedTokens === null ? m.request_metric_unavailable() : fmtTokenCount(e.reportedTokens)}</dd>
+              {#if e.predictedError}
+                <dt>{m.eff_est_error()}</dt><dd class="mono">{fmtEstimateError(e.predictedError)}</dd>
+              {/if}
+              {#if e.rawError}
+                <dt>{m.eff_est_error_raw()}</dt><dd class="mono">{fmtEstimateError(e.rawError)}</dd>
+              {/if}
+            </dl>
+            <p class="hint">{m.eff_est_note()}</p>
+          {/if}
+
+          {#if audit?.cache}
+            {@const c = audit.cache}
+            <h3 class="drawer-subtitle">{m.eff_cd_title()}</h3>
+            <dl class="info-grid">
+              <dt>{m.eff_cd_reason()}</dt><dd>{cacheReasonLabel(c.reason)}</dd>
+              <dt>{m.eff_cd_large()}</dt>
+              <dd>{#if c.largeWrite}<Badge status="degraded" label={m.common_yes()} />{:else}{m.common_no()}{/if}</dd>
+              <dt>{m.eff_cd_gap()}</dt><dd class="mono">{gapLabel(c.previousGapMs)}</dd>
+              <dt>{m.eff_cd_connection()}</dt>
+              <dd>
+                {#if c.connectionChanged === null}
+                  {m.common_none()}
+                {:else if c.connectionChanged}
+                  {m.eff_cd_connection_changed()}
+                {:else}
+                  {m.eff_cd_connection_same()}
+                {/if}
+              </dd>
+              <dt>{m.eff_cd_messages()}</dt><dd class="mono">{fmtChange(c.messageCountDelta)}</dd>
+              <dt>{m.eff_cd_input_delta()}</dt><dd class="mono">{fmtChange(c.inputTokensDelta)}</dd>
+              <dt>{m.eff_cd_writes()}</dt>
+              <dd class="stacked">
+                <span class="mono">{m.eff_cd_write_5m({ n: reported(c.writes.fiveMinutes) })}</span>
+                <span class="mono">{m.eff_cd_write_1h({ n: reported(c.writes.oneHour) })}</span>
+                <span class="mono">{m.eff_cd_write_unspecified({ n: reported(c.writes.unspecified) })}</span>
+              </dd>
+            </dl>
+            <p class="hint">{m.eff_cd_note()}</p>
+            {#if c.writes.unspecified}<p class="hint">{m.eff_cd_unspecified_note()}</p>{/if}
+          {/if}
+
+          {#if audit?.price}
+            {@const p = audit.price}
+            <h3 class="drawer-subtitle">{m.eff_price_title()}</h3>
+            <dl class="info-grid">
+              {#if p.kind === 'snapshot'}
+                <dt>{m.eff_price_pattern()}</dt><dd class="mono">{p.pattern}</dd>
+                <dt>{m.eff_price_revision()}</dt><dd class="mono">{p.revision}</dd>
+                {#each p.rates as rate (rate.id)}
+                  <dt>{priceRateLabel(rate.id)}</dt>
+                  <dd class="mono">{m.eff_price_per_mtok({ amount: formatUsdRate(rate.usdPerMtok) })}</dd>
+                {/each}
+              {:else}
+                <dt>{m.eff_price_row()}</dt><dd>{priceVerdictLabel(p.kind)}</dd>
+              {/if}
+            </dl>
+            <p class="hint">{priceNoteLabel(p.kind)}</p>
           {/if}
 
           {#if d.state_transitions && d.state_transitions.length > 0}

@@ -12,6 +12,10 @@ pub(super) struct TokenCounts {
     pub(super) output: Option<u32>,
     pub(super) cache_read: Option<u32>,
     pub(super) cache_creation: Option<u32>,
+    /// Parts of `cache_creation` by lifetime (Anthropic's `usage.cache_creation`).
+    /// `None` = the provider did not split its writes, which is not a zero.
+    pub(super) cache_creation_5m: Option<u32>,
+    pub(super) cache_creation_1h: Option<u32>,
 }
 
 fn count_field(object: &Value, key: &str) -> Option<u32> {
@@ -21,24 +25,49 @@ fn count_field(object: &Value, key: &str) -> Option<u32> {
         .map(|n| u32::try_from(n).unwrap_or(u32::MAX))
 }
 
+/// Stores each count `object` carries under its key; false when it carries none.
+fn take_counts<const N: usize>(object: &Value, fields: [(&mut Option<u32>, &str); N]) -> bool {
+    let mut any = false;
+    for (slot, key) in fields {
+        if let Some(n) = count_field(object, key) {
+            *slot = Some(n);
+            any = true;
+        }
+    }
+    any
+}
+
 impl TokenCounts {
     /// Merges the Anthropic `usage` object; false when it reported nothing.
     pub(super) fn merge_anthropic(&mut self, usage: &Value) -> bool {
-        let fields = [
-            (&mut self.input, "input_tokens"),
-            (&mut self.output, "output_tokens"),
-            (&mut self.cache_read, "cache_read_input_tokens"),
-            // The `cache_creation` object (per-TTL breakdown) is not the token count.
-            (&mut self.cache_creation, "cache_creation_input_tokens"),
-        ];
-        let mut any = false;
-        for (slot, key) in fields {
-            if let Some(n) = count_field(usage, key) {
-                *slot = Some(n);
-                any = true;
-            }
-        }
-        any
+        let totals = take_counts(
+            usage,
+            [
+                (&mut self.input, "input_tokens"),
+                (&mut self.output, "output_tokens"),
+                (&mut self.cache_read, "cache_read_input_tokens"),
+                // The `cache_creation` object (the lifetime split) is not the token count.
+                (&mut self.cache_creation, "cache_creation_input_tokens"),
+            ],
+        );
+        let split = self.merge_cache_creation(usage);
+        totals || split
+    }
+
+    /// Merges the lifetime split of the cache writes, Anthropic's
+    /// `usage.cache_creation`, which the gateway repeats in `OpenAI` usage; false
+    /// when `usage` carries neither lifetime.
+    fn merge_cache_creation(&mut self, usage: &Value) -> bool {
+        let Some(split) = usage.get("cache_creation") else {
+            return false;
+        };
+        take_counts(
+            split,
+            [
+                (&mut self.cache_creation_5m, "ephemeral_5m_input_tokens"),
+                (&mut self.cache_creation_1h, "ephemeral_1h_input_tokens"),
+            ],
+        )
     }
 
     /// Merges an `OpenAI` `usage` object into event semantics: `prompt_tokens`
@@ -50,7 +79,8 @@ impl TokenCounts {
             .get("prompt_tokens_details")
             .and_then(|d| count_field(d, "cached_tokens"));
         let created = count_field(usage, "cache_creation_input_tokens");
-        if prompt.is_none() && output.is_none() && cached.is_none() && created.is_none() {
+        let split = self.merge_cache_creation(usage);
+        if !split && prompt.is_none() && output.is_none() && cached.is_none() && created.is_none() {
             return false;
         }
         if let Some(prompt) = prompt {
@@ -97,6 +127,8 @@ impl TokenCounts {
             output_tokens: count(self.output),
             cache_read_tokens: count(self.cache_read),
             cache_creation_tokens: count(self.cache_creation),
+            cache_creation_5m_tokens: count(self.cache_creation_5m),
+            cache_creation_1h_tokens: count(self.cache_creation_1h),
         }
     }
 }

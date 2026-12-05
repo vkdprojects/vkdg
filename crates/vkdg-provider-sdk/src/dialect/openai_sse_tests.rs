@@ -82,6 +82,33 @@ fn prompt_tokens_include_cached_tokens_so_input_excludes_them() {
     );
 }
 
+// Refutes: an OpenAI-dialect stream (another gateway in front of Anthropic) losing the
+// lifetime split of the cache writes next to `cache_creation_input_tokens`, and the split
+// being subtracted from or added to the prompt tokens.
+#[test]
+fn usage_chunk_repeating_the_cache_write_lifetimes_keeps_them() {
+    let input = sse(&[
+        ("", &chunk(r#"{"content":"x"}"#, r#""stop""#)),
+        (
+            "",
+            &usage_chunk(
+                r#"{"prompt_tokens":112,"completion_tokens":3,"total_tokens":115,"prompt_tokens_details":{"cached_tokens":100},"cache_creation_input_tokens":90,"cache_creation":{"ephemeral_5m_input_tokens":60,"ephemeral_1h_input_tokens":30}}"#,
+            ),
+        ),
+        ("", DONE),
+    ]);
+    assert_events_at_every_boundary(
+        make,
+        input.as_bytes(),
+        &[
+            "started",
+            r#"text[0] "x""#,
+            "usage in=R12 out=R3 cache_read=R100 cache_create=R90 cache_create_5m=R60 cache_create_1h=R30",
+            "completed EndTurn",
+        ],
+    );
+}
+
 // Refutes: reasoning leaking into the answer, or only one of the two spellings working.
 #[test]
 fn reasoning_content_and_reasoning_both_become_reasoning() {

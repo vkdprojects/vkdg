@@ -332,6 +332,8 @@ impl JsonEncoder for Collector {
                 output_tokens,
                 cache_read_tokens,
                 cache_creation_tokens,
+                cache_creation_5m_tokens,
+                cache_creation_1h_tokens,
             } => {
                 self.saw_content = true;
                 self.usage.update(
@@ -339,6 +341,8 @@ impl JsonEncoder for Collector {
                     output_tokens,
                     cache_read_tokens,
                     cache_creation_tokens,
+                    cache_creation_5m_tokens,
+                    cache_creation_1h_tokens,
                 );
             }
             ConversationEvent::Completed { stop_reason } => {

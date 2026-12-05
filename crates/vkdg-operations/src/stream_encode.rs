@@ -372,11 +372,15 @@ impl StreamEncoder for AnthropicStreamEncoder {
                 output_tokens,
                 cache_read_tokens,
                 cache_creation_tokens,
+                cache_creation_5m_tokens,
+                cache_creation_1h_tokens,
             } => self.usage.update(
                 input_tokens,
                 output_tokens,
                 cache_read_tokens,
                 cache_creation_tokens,
+                cache_creation_5m_tokens,
+                cache_creation_1h_tokens,
             ),
             ConversationEvent::Completed { stop_reason } => self.complete(stop_reason, out),
             ConversationEvent::Failed { error } => {
@@ -640,11 +644,15 @@ impl StreamEncoder for OpenAiStreamEncoder {
                 output_tokens,
                 cache_read_tokens,
                 cache_creation_tokens,
+                cache_creation_5m_tokens,
+                cache_creation_1h_tokens,
             } => self.usage.update(
                 input_tokens,
                 output_tokens,
                 cache_read_tokens,
                 cache_creation_tokens,
+                cache_creation_5m_tokens,
+                cache_creation_1h_tokens,
             ),
             ConversationEvent::Completed { stop_reason } => self.complete(stop_reason, out),
             ConversationEvent::Failed { error } => {

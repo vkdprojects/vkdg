@@ -23,6 +23,7 @@ Theme: tokens recompute per `[data-theme]` subtree, so `data-theme="dark"` on an
 | Cooldown checks and formatting | `isCooling`, `secondsUntil`, `formatCountdown` from `$lib/status.ts`. |
 | Latency | `formatDuration` from `$lib/status.ts`. |
 | Numbers, dates, relative time | `$lib/format.ts`. |
+| A request's input estimate, cache write diagnostic or price snapshot | `requestAudit` from `$lib/request-audit.ts`. It keeps every unknown as `null`: show a missing figure as unknown, never as zero, and never an estimate as the provider's count. |
 | The add-connection wizard | `AddConnectionDialog` component and `$lib/connection-wizard.ts`. |
 | A delete confirmation | `ConfirmDeleteDialog` component. |
 | A provider logo | `ProviderLogo` component. Logos live in `static/providers/<id>.svg`. |

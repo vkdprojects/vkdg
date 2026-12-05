@@ -178,11 +178,20 @@ fn the_slowest_limit_is_named_and_the_others_are_listed() {
 }
 
 // Plausible wrong impl: pricing the tokens a second way, so the cap counts a figure the
-// request history never shows; or a cost of 0 recorded for a response that reported nothing.
+// request history never shows; a settlement that drops the lifetime split the history prices
+// by; or a cost of 0 recorded for a response that reported nothing.
 #[test]
 fn the_settled_cost_is_the_cost_the_history_records() {
     let price = ModelPrice::new("m", 3_000_000, 15_000_000);
     let log = RequestLog::new();
+    let split = BilledTokens {
+        input: 1_000_000,
+        cache_read: 600_000,
+        cache_write: 300_000,
+        cache_write_5m: Some(100_000),
+        cache_write_1h: Some(200_000),
+        output: 50_000,
+    };
     for (id, tokens) in [
         (
             "plain",
@@ -199,8 +208,10 @@ fn the_settled_cost_is_the_cost_the_history_records() {
                 cache_read: 600_000,
                 cache_write: 100_000,
                 output: 50_000,
+                ..BilledTokens::default()
             },
         ),
+        ("split", split),
         ("silent", BilledTokens::default()),
     ] {
         log.push(&row(id, "acct", STATUS_PENDING, T0, 0));
@@ -217,6 +228,9 @@ fn the_settled_cost_is_the_cost_the_history_records() {
         assert_eq!(settled_cost(&price, tokens), recorded, "{id}");
     }
     assert!(log.get("silent").expect("row").cost_microdollars.is_none());
+    // 100k fresh $0.30 + 600k reads $0.18 + 100k 5-minute writes $0.375 + 200k 1-hour writes
+    // $1.20 + 50k output $0.75. The 1-hour share is what a flat 1.25x would have undercounted.
+    assert_eq!(settled_cost(&price, split), Some(2_805_000));
 }
 
 // Plausible wrong impl: summary spend counted for a summary that made no call, from usage it

@@ -987,8 +987,8 @@ mod tests {
         let billed = BilledTokens {
             input: 1_000_000,
             cache_read: 600_000,
-            cache_write: 0,
             output: 100_000,
+            ..BilledTokens::default()
         };
         end(&log, "r1", "completed", billed, Some(&price));
 

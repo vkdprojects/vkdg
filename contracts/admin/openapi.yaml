@@ -145,6 +145,11 @@ components:
         connection_id: { type: string, nullable: true }
         started_at_ms: { type: integer }
         duration_ms:   { type: integer, nullable: true }
+        optimization:
+          allOf:
+            - $ref: "#/components/schemas/RequestDiagnostics"
+          nullable: true
+          description: Content-free measurements; absent on historical requests.
         decision:
           type: object
           nullable: true
@@ -153,6 +158,67 @@ components:
             route_id:            { type: string }
             attempt_count:       { type: integer }
             candidates_excluded: { type: array, items: { type: object } }
+
+    RequestDiagnostics:
+      type: object
+      additionalProperties: true
+      description: Diagnostic fields coexist with delivery, compression and other efficiency metadata.
+      properties:
+        upstream_model: { type: string, nullable: true }
+        input_estimate:
+          allOf:
+            - $ref: "#/components/schemas/InputEstimate"
+          nullable: true
+        provider_cache:
+          allOf:
+            - $ref: "#/components/schemas/CacheDiagnostic"
+          nullable: true
+        price:
+          allOf:
+            - $ref: "#/components/schemas/PriceSnapshot"
+          nullable: true
+
+    InputEstimate:
+      type: object
+      required: [raw_tokens, tokens, method, calibration_samples]
+      description: Predictions never replace provider-reported usage or billing.
+      properties:
+        raw_tokens: { type: integer, minimum: 0, description: Original byte-based estimate. }
+        tokens: { type: integer, minimum: 0, description: Prediction made before observing this response. }
+        method: { type: string, enum: [bytes_per_4, provider_calibrated] }
+        calibration_samples: { type: integer, minimum: 0 }
+        reported_tokens: { type: integer, nullable: true, minimum: 0 }
+        ratio: { type: number, nullable: true, description: Reported input divided by the raw estimate. }
+
+    CacheDiagnostic:
+      type: object
+      required: [reason, large_write]
+      description: Correlations only; timing does not prove cache expiry.
+      properties:
+        reason:
+          type: string
+          enum: [first_observation, untracked_session, account_changed, concurrent_request, compatible_with_expiry, context_shrank, new_content, unexplained_prefix_or_parallel_change]
+        large_write: { type: boolean }
+        previous_gap_ms: { type: integer, nullable: true, minimum: 0 }
+        connection_changed: { type: boolean, nullable: true }
+        message_count_delta: { type: integer, nullable: true }
+        input_tokens_delta: { type: integer, nullable: true }
+        cache_write_5m_tokens: { type: integer, nullable: true, minimum: 0 }
+        cache_write_1h_tokens: { type: integer, nullable: true, minimum: 0 }
+        cache_write_unspecified_tokens: { type: integer, nullable: true, minimum: 0 }
+
+    PriceSnapshot:
+      type: object
+      description: Rates selected for this request, in microdollars per million tokens. Missing for subscriptions and unpriced models.
+      required: [pattern, revision, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_5m_per_mtok, cache_write_1h_per_mtok]
+      properties:
+        pattern: { type: string }
+        revision: { type: string, description: Stable fingerprint of the rates and calculation rule; not a provider price-list version. }
+        input_per_mtok: { type: integer, minimum: 0 }
+        output_per_mtok: { type: integer, minimum: 0 }
+        cache_read_per_mtok: { type: integer, minimum: 0 }
+        cache_write_5m_per_mtok: { type: integer, minimum: 0 }
+        cache_write_1h_per_mtok: { type: integer, minimum: 0 }
 
     RequestList:
       type: object

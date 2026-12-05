@@ -55,6 +55,7 @@ pub fn vkdg_error_to_anthropic_response(err: &VkdgError) -> Response {
         VkdgError::NoEligibleConnection | VkdgError::NoRouteMatched => {
             (StatusCode::SERVICE_UNAVAILABLE, "api_error")
         }
+        VkdgError::ModelNotFound { .. } => (StatusCode::NOT_FOUND, "not_found_error"),
         VkdgError::UpstreamError { code, .. } => {
             let s = StatusCode::from_u16(*code).unwrap_or(StatusCode::BAD_GATEWAY);
             (s, "api_error")

@@ -559,8 +559,16 @@ pub enum ConversationEvent {
         output_tokens: UsageCount,
         /// Prompt tokens served from the provider's prompt cache.
         cache_read_tokens: UsageCount,
-        /// Prompt tokens written to the provider's prompt cache.
+        /// Prompt tokens written to the provider's prompt cache: the total over
+        /// every lifetime.
         cache_creation_tokens: UsageCount,
+        /// Part of `cache_creation_tokens` written with the 5-minute lifetime,
+        /// from a provider that splits its writes by lifetime (Anthropic's
+        /// `usage.cache_creation`). `Unknown` = not split, which is not a zero.
+        cache_creation_5m_tokens: UsageCount,
+        /// Part of `cache_creation_tokens` written with the 1-hour lifetime;
+        /// `Unknown` as above.
+        cache_creation_1h_tokens: UsageCount,
     },
     Completed {
         stop_reason: StopReason,

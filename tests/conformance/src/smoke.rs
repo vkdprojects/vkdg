@@ -795,6 +795,65 @@ async fn auto_routing_zero_config_routes_without_explicit_route() {
     );
 }
 
+/// Plausible wrong impl: a model no connection serves stays the gateway's 502 "no eligible
+/// connection". SDKs retry a 502, so an agent that names a model this gateway does not have loops
+/// on it. The client must read a 404 in its own dialect, as the wire it already parses, for a
+/// streaming request too, and the upstream must never be called.
+/// Scenario: `spec/scenarios/unknown_model_not_found.yaml`.
+#[tokio::test]
+async fn unknown_model_is_a_404_in_the_clients_dialect_and_never_reaches_the_upstream() {
+    std::env::set_var("VKDG_SMOKE_KEY", "test-token");
+    let fake = FakeUpstream::spawn(FakeUpstreamBehavior::AnthropicOk {
+        content: "must not be called".into(),
+    })
+    .await;
+    let pipeline = make_pipeline_with(fake.base_url.clone(), &AnthropicAdapter, "claude-*");
+    let message = "model `qwen3-coder-plus` not found: no configured connection serves it";
+
+    for (api_type, expected) in [
+        (
+            ApiType::AnthropicMessages,
+            serde_json::json!({"type": "error", "error": {
+                "type": "not_found_error",
+                "message": message,
+            }}),
+        ),
+        (
+            ApiType::OpenAiChatCompletions,
+            serde_json::json!({"error": {
+                "message": message,
+                "type": "invalid_request_error",
+                "param": null,
+                "code": "model_not_found",
+            }}),
+        ),
+        (
+            ApiType::OpenAiResponses,
+            serde_json::json!({"error": {
+                "message": message,
+                "type": "invalid_request_error",
+                "param": null,
+                "code": "model_not_found",
+            }}),
+        ),
+    ] {
+        let (ctx, op) = make_ctx_streaming("qwen3-coder-plus", api_type.clone());
+        let resp = run_conversation_pipeline(Arc::clone(&pipeline), ctx, op).await;
+
+        assert_eq!(resp.status(), 404, "{api_type:?}");
+        assert!(
+            resp.headers().get("retry-after").is_none(),
+            "{api_type:?}: nothing invites a retry"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .expect("error body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("a JSON error body");
+        assert_eq!(body, expected, "{api_type:?}");
+    }
+    assert_eq!(fake.call_count(), 0, "a missing model reaches no upstream");
+}
+
 /// Plausible wrong impl: context-relay is called but `relay_on_rotation` is
 /// never wired in inner.rs, so the new connection receives no conversation
 /// history.  This test calls `relay_on_rotation` directly to verify it

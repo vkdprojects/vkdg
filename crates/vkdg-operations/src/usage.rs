@@ -4,6 +4,12 @@
 //! tokens and the two cache counts are separate. `OpenAI` clients expect
 //! `prompt_tokens` to include cached tokens, so that is where the two dialects
 //! differ; the conversion lives here and nowhere else.
+//!
+//! Cache writes keep their split by lifetime in both dialects: Anthropic's
+//! `cache_creation` object is written as the provider reported it, and `OpenAI`
+//! usage carries the same object next to the gateway's
+//! `cache_creation_input_tokens` extension, so a translated response still
+//! tells a 5-minute write from a 1-hour one.
 
 use serde::Serialize;
 
@@ -20,6 +26,10 @@ pub struct UsageTally {
     output: u32,
     cache_read: u32,
     cache_creation: u32,
+    /// Parts of `cache_creation` by lifetime. `None` until an event reports one,
+    /// so a lifetime nobody reported is never written out as a zero.
+    cache_creation_5m: Option<u32>,
+    cache_creation_1h: Option<u32>,
     /// Some event reported at least one count.
     known: bool,
 }
@@ -31,6 +41,8 @@ impl UsageTally {
         output: &UsageCount,
         cache_read: &UsageCount,
         cache_creation: &UsageCount,
+        five_minute_tokens: &UsageCount,
+        hourly: &UsageCount,
     ) {
         for (slot, count) in [
             (&mut self.input, input),
@@ -40,6 +52,15 @@ impl UsageTally {
         ] {
             if !matches!(count, UsageCount::Unknown) {
                 *slot = count.value();
+                self.known = true;
+            }
+        }
+        for (slot, count) in [
+            (&mut self.cache_creation_5m, five_minute_tokens),
+            (&mut self.cache_creation_1h, hourly),
+        ] {
+            if !matches!(count, UsageCount::Unknown) {
+                *slot = Some(count.value());
                 self.known = true;
             }
         }
@@ -56,6 +77,7 @@ impl UsageTally {
             // Anthropic omits the cache fields when a provider reports none.
             cache_read_input_tokens: (self.cache_read > 0).then_some(self.cache_read),
             cache_creation_input_tokens: (self.cache_creation > 0).then_some(self.cache_creation),
+            cache_creation: self.cache_creation_by_lifetime(),
         }
     }
 
@@ -72,7 +94,20 @@ impl UsageTally {
                 cached_tokens: self.cache_read,
             }),
             cache_creation_input_tokens: (self.cache_creation > 0).then_some(self.cache_creation),
+            cache_creation: self.cache_creation_by_lifetime(),
         }
+    }
+
+    /// The writes by lifetime as the provider reported them: a lifetime no event
+    /// reported is left out rather than written as a zero, and nothing is written
+    /// when the provider gave no split at all.
+    fn cache_creation_by_lifetime(&self) -> Option<CacheCreation> {
+        (self.cache_creation_5m.is_some() || self.cache_creation_1h.is_some()).then_some(
+            CacheCreation {
+                ephemeral_5m_input_tokens: self.cache_creation_5m,
+                ephemeral_1h_input_tokens: self.cache_creation_1h,
+            },
+        )
     }
 }
 
@@ -87,6 +122,8 @@ pub struct AnthropicUsage {
     cache_read_input_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_creation_input_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_creation: Option<CacheCreation>,
 }
 
 #[derive(Debug, Serialize)]
@@ -98,9 +135,20 @@ pub struct OpenAiUsage {
     prompt_tokens_details: Option<PromptTokensDetails>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_creation_input_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_creation: Option<CacheCreation>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct PromptTokensDetails {
     cached_tokens: u32,
+}
+
+/// Anthropic's `usage.cache_creation`: the cache writes by lifetime.
+#[derive(Debug, Serialize)]
+pub struct CacheCreation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ephemeral_5m_input_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ephemeral_1h_input_tokens: Option<u32>,
 }

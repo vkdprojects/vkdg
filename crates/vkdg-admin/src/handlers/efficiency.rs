@@ -861,6 +861,71 @@ mod tests {
         assert_eq!(clamped["window"]["limit"], 10_000);
     }
 
+    // Refutes an endpoint that serves the estimate and cache sections from anything but the
+    // stored rows: a row written before they existed must read as unknown, never as a
+    // measurement, and a row that carries both halves of an estimate must pair.
+    #[tokio::test]
+    async fn stats_serve_estimates_and_cache_diagnostics_and_leave_old_rows_unknown() {
+        let s = state(None);
+        let log = Arc::clone(&s.request_log);
+        log.push(&history_row(
+            "old",
+            "m",
+            json!({"input_tokens": 900, "cache_write_tokens": 500}),
+        ));
+        log.push(&history_row(
+            "new",
+            "m",
+            json!({
+                "input_tokens": 1500,
+                "cache_write_tokens": 400,
+                "optimization": {
+                    "upstream_model": "m",
+                    "input_estimate": {
+                        "raw_tokens": 1000, "tokens": 1000, "method": "bytes_per_4",
+                        "calibration_samples": 0, "reported_tokens": 1500, "ratio": 1.5
+                    },
+                    "provider_cache": {
+                        "previous_gap_ms": null, "connection_changed": null,
+                        "message_count_delta": null, "input_tokens_delta": null,
+                        "reason": "first_observation", "large_write": false,
+                        "cache_write_5m_tokens": 100, "cache_write_1h_tokens": 300,
+                        "cache_write_unspecified_tokens": 0
+                    }
+                }
+            }),
+        ));
+        let cookie = cookie(&s);
+        let app = build_admin_router(s);
+
+        let (status, body) = call(
+            &app,
+            Some(&cookie),
+            Method::GET,
+            "/admin/v1/efficiency/stats",
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let estimates = &body["input_estimates"];
+        assert_eq!(
+            (
+                &estimates["requests"],
+                &estimates["paired"],
+                &estimates["unknown"]
+            ),
+            (&json!(1), &json!(1), &json!(1))
+        );
+        assert_eq!(estimates["fallback"]["raw"]["underestimated"], 1);
+        let cache = &body["cache_diagnostics"];
+        assert_eq!(
+            (&cache["requests"], &cache["unknown"]),
+            (&json!(1), &json!(1))
+        );
+        assert_eq!(cache["writes"]["cache_write_1h_tokens"], 300);
+        assert_eq!(cache["reasons"][0]["reason"], "first_observation");
+    }
+
     // Plausible wrong impl refuted: a handler (or a request type copied from it)
     // that knows only the first-round sections, so a save from the console would
     // silently drop the warm-up, shadow, duplicate and replay-list settings.

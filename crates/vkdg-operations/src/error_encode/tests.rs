@@ -88,6 +88,21 @@ fn cases() -> Vec<Case> {
             "api_error",
             "server_error",
         ),
+        // A model nobody serves: the dialects' own wording, and the code `OpenAI` clients
+        // branch on.
+        Case {
+            openai_code: Some("model_not_found"),
+            ..case(
+                VkdgError::ModelNotFound {
+                    model: "qwen3-coder".into(),
+                    detail: "no configured connection serves it".into(),
+                },
+                "model `qwen3-coder` not found: no configured connection serves it",
+                404,
+                "not_found_error",
+                "invalid_request_error",
+            )
+        },
         case(
             VkdgError::PluginError {
                 plugin_id: "p".into(),
@@ -363,6 +378,51 @@ fn a_spend_cap_is_a_402_that_clients_do_not_retry() {
             assert!(!matches!(out.status, 408 | 409 | 429 | 500..=599));
         }
     }
+}
+
+// Refutes: a model nobody serves left among the routing errors (502, which SDKs retry, so an
+// agent loop naming a model this gateway does not have hammers it for ever), sent with a
+// retry-after that invites a retry, or worded like the model that exists but is busy.
+#[test]
+fn a_model_nobody_serves_is_a_404_that_clients_do_not_retry() {
+    let missing = VkdgError::model_not_found("qwen3-coder", None);
+    assert_eq!(missing.http_status(), 404);
+    for api in [ApiType::AnthropicMessages, ApiType::OpenAiChatCompletions] {
+        let out = client_error(&api, &missing);
+        assert_eq!((out.status, out.retry_after), (404, None), "{api:?}");
+        assert!(!matches!(out.status, 408 | 409 | 429 | 500..=599));
+        assert_ne!(
+            out.body,
+            client_error(&api, &VkdgError::NoEligibleConnection).body,
+            "{api:?}: a missing model must not read like a busy one"
+        );
+    }
+}
+
+// Refutes: a Responses client (Codex) handed Anthropic's envelope for a model that does not
+// exist, so it cannot read `error.code == "model_not_found"`; or that fix applied to every error,
+// changing what the dialect has always been sent; or the other non-chat dialects moved with it.
+#[test]
+fn a_missing_model_is_an_openai_error_for_responses_clients_and_only_that_error() {
+    let missing = VkdgError::model_not_found("qwen3-coder", None);
+    let message = "model `qwen3-coder` not found: no configured connection serves it";
+    let out = client_error(&ApiType::OpenAiResponses, &missing);
+    assert_eq!((out.status, out.retry_after), (404, None));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.body).unwrap(),
+        json!({"error":{"message":message,"type":"invalid_request_error",
+                        "param":null,"code":"model_not_found"}})
+    );
+
+    // The native dialect keeps the Anthropic fallback, and so does every other error for Responses.
+    let native: Value =
+        serde_json::from_slice(&client_error(&ApiType::VkdgNative, &missing).body).unwrap();
+    assert_eq!(native["error"]["type"], "not_found_error", "{native}");
+    let busy: Value = serde_json::from_slice(
+        &client_error(&ApiType::OpenAiResponses, &VkdgError::NoEligibleConnection).body,
+    )
+    .unwrap();
+    assert_eq!(busy["type"], "error", "{busy}");
 }
 
 // Refutes: a body that is not exactly Anthropic's documented key order / shape.

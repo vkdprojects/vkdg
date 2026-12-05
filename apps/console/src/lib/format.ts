@@ -82,6 +82,38 @@ export function formatPercent(share: number): string {
   return new Intl.NumberFormat(getLocale(), { style: 'percent', maximumFractionDigits: 1 }).format(share);
 }
 
+/** A signed 0-1 share as a percentage, e.g. `-0.184` → "-18.4%". A change keeps its sign; zero has none. */
+export function formatSignedPercent(share: number): string {
+  return new Intl.NumberFormat(getLocale(), {
+    style: 'percent',
+    maximumFractionDigits: 1,
+    signDisplay: 'exceptZero',
+  }).format(share);
+}
+
+/** A signed count, e.g. `3200` → "+3,200", `-8` → "-8". For a change, where the direction is the point. */
+export function formatSigned(value: number): string {
+  return new Intl.NumberFormat(getLocale(), { signDisplay: 'exceptZero' }).format(value);
+}
+
+/** A ratio to two decimals, e.g. `1.1834` → "1.18". */
+export function formatDecimal(value: number): string {
+  return new Intl.NumberFormat(getLocale(), { maximumFractionDigits: 2 }).format(value);
+}
+
+/**
+ * A price in US dollars, e.g. `3` → "$3.00", `0.1875` → "$0.1875". Whole cents unless the price needs
+ * more digits, down to the microdollar the gateway prices in: a rate is never rounded to cents.
+ */
+export function formatUsdRate(dollars: number): string {
+  return new Intl.NumberFormat(getLocale(), {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 6,
+  }).format(dollars);
+}
+
 /** A size in binary units, e.g. `36000` → "35.2 KiB". */
 export function formatBytes(bytes: number): string {
   const { value, unit } = scaleBytes(bytes);

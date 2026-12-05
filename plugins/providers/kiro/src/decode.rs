@@ -151,6 +151,9 @@ impl KiroEventDecoder {
                 cache_creation_tokens: self
                     .cache_write
                     .map_or(UsageCount::Unknown, UsageCount::Reported),
+                // Kiro does not split its cache writes by lifetime.
+                cache_creation_5m_tokens: UsageCount::Unknown,
+                cache_creation_1h_tokens: UsageCount::Unknown,
             });
         }
         let stop_reason = if self.tool_indices.is_empty() {

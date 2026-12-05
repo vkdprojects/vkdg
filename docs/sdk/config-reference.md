@@ -364,6 +364,37 @@ Replies carry `x-vkdg-cache: hit|miss|none` and `x-vkdg-dedup` when a policy act
 
 Limits worth knowing: the cache lives in memory unless `response_cache.path` names a SQLite file (created private, 0600); changing a limit keeps stored entries; `POST /admin/v1/efficiency/cache/invalidate` clears one tenant. Routing runs before the cache lookup, so a replay is served even when every connection is busy or cooling, but not when no route matches the model.
 
+### Input estimates, cache writes and price provenance
+
+Input estimates are not provider usage. New requests record the original byte-based
+estimate and a calibrated prediction learned from earlier successful responses for the
+same client key, connection and resolved model. Until enough samples exist, the gateway
+uses the byte-based estimate. Predictions never replace reported usage, charges or
+quota counts, and they do not enable compaction or change the selected model.
+
+Cache diagnostics compare requests within a conversation and distinguish an account
+change, a context shrink, a long gap compatible with cache expiry, and an unexplained
+prefix change. A gap alone is not proof of expiry. Missing previous observations and
+older history rows remain unknown. These are metadata measurements; prompts are not
+stored.
+
+When the provider reports the split, five-minute cache writes are priced at 1.25 times
+the input rate and one-hour writes at twice the input rate. A write with no reported TTL
+split keeps the existing five-minute estimate and is labelled unspecified, not measured
+as a five-minute write. Each priced request records the matched price pattern, effective
+rates and calculation revision used for it. Historical costs are not recalculated using
+today's rates. Subscription and unpriced-model costs remain unknown.
+
+### Unavailable models
+
+A conversation model that no configured connection serves returns HTTP 404, without
+calling a provider: `not_found_error` for Anthropic clients and `model_not_found` for
+OpenAI clients. A known model whose connections are busy, cooling down or capped
+keeps its capacity or spend error; it is not reported as a missing model. An empty
+connection catalog also keeps its existing 502 configuration/capacity error. Combo
+names are checked against their resolved models. A connection test from the console
+can still probe a model directly.
+
 ## Complete example: Anthropic + OpenAI fallback
 
 ```yaml

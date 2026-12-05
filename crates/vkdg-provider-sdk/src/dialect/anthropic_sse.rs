@@ -4,7 +4,7 @@
 //!
 //! | upstream | event |
 //! |---|---|
-//! | `message_start` | `Started`, then `Usage` from `message.usage` |
+//! | `message_start` | `Started`, then `Usage` from `message.usage` (cache writes split by lifetime when it carries `cache_creation`) |
 //! | text / `thinking` deltas | `OutputDelta` / `ReasoningDelta`, source block index kept |
 //! | `tool_use` start, `input_json_delta` | `ToolCallDelta` (id and name once), `ToolCallEnd` at block stop |
 //! | `message_delta` | `Usage` (only the fields it reports), stop reason remembered |

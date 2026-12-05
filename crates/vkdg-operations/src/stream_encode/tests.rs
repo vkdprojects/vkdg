@@ -109,6 +109,20 @@ fn usage(input: UsageCount, output: UsageCount, read: UsageCount, creation: Usag
         output_tokens: output,
         cache_read_tokens: read,
         cache_creation_tokens: creation,
+        cache_creation_5m_tokens: Unknown,
+        cache_creation_1h_tokens: Unknown,
+    }
+}
+
+/// A usage event carrying only the cache-write counts: the total and its split by lifetime.
+fn writes(creation: UsageCount, five: UsageCount, hour: UsageCount) -> E {
+    E::Usage {
+        input_tokens: Unknown,
+        output_tokens: Unknown,
+        cache_read_tokens: Unknown,
+        cache_creation_tokens: creation,
+        cache_creation_5m_tokens: five,
+        cache_creation_1h_tokens: hour,
     }
 }
 
@@ -745,4 +759,148 @@ fn openai_final_usage_chunk_carries_prompt_tokens() {
     // input 500 (excludes cache) + cache_read 40 = OpenAI prompt_tokens 540.
     assert_eq!(chunk["usage"]["prompt_tokens"], 540, "{chunk}");
     assert_eq!(chunk["usage"]["completion_tokens"], 3, "{chunk}");
+}
+
+// ── Cache writes by lifetime ──────────────────────────────────────────────────
+
+/// The usage a provider streams in two steps: the input side, then the cache writes with
+/// their split, then an output-only update that must leave both alone.
+fn split_usage_events() -> Vec<E> {
+    vec![
+        started(),
+        usage(Reported(12), Reported(1), Reported(100), Unknown),
+        writes(Reported(90), Reported(60), Reported(30)),
+        usage(Unknown, Reported(42), Unknown, Unknown),
+        completed(StopReason::EndTurn),
+    ]
+}
+
+// Refutes: dropping the `cache_creation` object (a translated client then bills every write
+// at the 5-minute rate), an output-only update wiping the split, and a split that is not
+// the one reported.
+#[test]
+fn anthropic_final_usage_carries_the_lifetime_split_through_partial_updates() {
+    let rid = RequestId::new();
+    let mut enc = anthropic(&rid);
+    let out = run(&mut enc, &split_usage_events());
+    let delta = find_event(&frames(&out), "message_delta");
+    assert_eq!(
+        delta["usage"],
+        json!({
+            "input_tokens": 12,
+            "output_tokens": 42,
+            "cache_read_input_tokens": 100,
+            "cache_creation_input_tokens": 90,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 60,
+                "ephemeral_1h_input_tokens": 30
+            }
+        })
+    );
+}
+
+// Refutes: folding the split into `prompt_tokens` (cache creation never counts there), and an
+// OpenAI client losing the split that the gateway's own meter and any cost tooling need.
+#[test]
+fn openai_usage_chunk_repeats_the_lifetime_split_and_leaves_prompt_tokens_alone() {
+    let rid = RequestId::new();
+    let mut enc = openai(&rid);
+    let chunk = openai_usage_chunk(&frames(&run(&mut enc, &split_usage_events())));
+    assert_eq!(
+        chunk["usage"],
+        json!({
+            "prompt_tokens": 112,
+            "completion_tokens": 42,
+            "total_tokens": 154,
+            "prompt_tokens_details": {"cached_tokens": 100},
+            "cache_creation_input_tokens": 90,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": 60,
+                "ephemeral_1h_input_tokens": 30
+            }
+        })
+    );
+}
+
+// Refutes: a split invented for a provider that gave none, an unreported lifetime written as
+// a zero (which a cost calculation would read as "none was 5-minute"), and a reported zero
+// dropped as if nothing had been said.
+#[test]
+fn only_the_lifetimes_a_provider_reported_are_written() {
+    let cases = [
+        // (the split events, the `cache_creation` object expected on the wire, if any)
+        (vec![], None),
+        (
+            vec![writes(Unknown, Unknown, Reported(40))],
+            Some(json!({"ephemeral_1h_input_tokens": 40})),
+        ),
+        (
+            vec![writes(Unknown, Reported(40), Unknown)],
+            Some(json!({"ephemeral_5m_input_tokens": 40})),
+        ),
+        (
+            vec![writes(Reported(0), Reported(0), Reported(0))],
+            Some(json!({"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0})),
+        ),
+        // The later report replaces only the lifetime it carries.
+        (
+            vec![
+                writes(Reported(40), Reported(25), Reported(15)),
+                writes(Unknown, Unknown, Reported(20)),
+            ],
+            Some(json!({"ephemeral_5m_input_tokens": 25, "ephemeral_1h_input_tokens": 20})),
+        ),
+    ];
+    for (split, expected) in cases {
+        let mut events = vec![started(), usage(Reported(5), Reported(1), Unknown, Unknown)];
+        events.extend(split);
+        events.push(completed(StopReason::EndTurn));
+
+        let rid = RequestId::new();
+        let delta = find_event(
+            &frames(&run(&mut anthropic(&rid), &events)),
+            "message_delta",
+        );
+        assert_eq!(
+            delta["usage"].get("cache_creation"),
+            expected.as_ref(),
+            "{delta}"
+        );
+
+        let chunk = openai_usage_chunk(&frames(&run(&mut openai(&rid), &events)));
+        assert_eq!(
+            chunk["usage"].get("cache_creation"),
+            expected.as_ref(),
+            "{chunk}"
+        );
+    }
+}
+
+// Refutes: summing counts into the prompt or the total with plain `+` (a debug-build panic, a
+// release-build wrap), and the lifetime split being folded into any total.
+#[test]
+fn openai_usage_chunk_saturates_at_the_limit_and_keeps_the_split_apart() {
+    let max = u32::MAX;
+    let rid = RequestId::new();
+    let events = [
+        started(),
+        usage(Reported(max), Reported(max), Reported(max), Reported(max)),
+        writes(Reported(max), Reported(max), Reported(max)),
+        completed(StopReason::EndTurn),
+    ];
+    let chunk = openai_usage_chunk(&frames(&run(&mut openai(&rid), &events)));
+    assert_eq!(
+        chunk["usage"],
+        json!({
+            "prompt_tokens": max,
+            "completion_tokens": max,
+            "total_tokens": max,
+            "prompt_tokens_details": {"cached_tokens": max},
+            "cache_creation_input_tokens": max,
+            "cache_creation": {
+                "ephemeral_5m_input_tokens": max,
+                "ephemeral_1h_input_tokens": max
+            }
+        })
+    );
 }

@@ -201,7 +201,8 @@ fn tool_use_streams_fragments_unbuffered_and_ends_at_block_stop() {
 
 // Refutes: the message_delta usage (output only) overwriting the start usage with zero/Unknown
 // (the input and cache counts would vanish), reading the cache_creation object form as the
-// token count, and ignoring cache fields.
+// token count (the total stays the total; its lifetime split rides beside it), and ignoring
+// cache fields.
 #[test]
 fn cache_usage_survives_an_output_only_message_delta() {
     let start = r#"{"type":"message_start","message":{"id":"m","usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_read_input_tokens":200,"cache_creation":{"ephemeral_5m_input_tokens":60,"ephemeral_1h_input_tokens":40},"output_tokens":1}}}"#;
@@ -218,11 +219,79 @@ fn cache_usage_survives_an_output_only_message_delta() {
         input.as_bytes(),
         &[
             "started",
-            "usage in=R10 out=R1 cache_read=R200 cache_create=R100",
-            "usage in=R10 out=R42 cache_read=R200 cache_create=R100",
+            "usage in=R10 out=R1 cache_read=R200 cache_create=R100 cache_create_5m=R60 cache_create_1h=R40",
+            "usage in=R10 out=R42 cache_read=R200 cache_create=R100 cache_create_5m=R60 cache_create_1h=R40",
             "completed EndTurn",
         ],
     );
+}
+
+// Refutes: reading the lifetime split from the wrong keys, a cumulative message_delta that
+// restates only one lifetime wiping or zeroing the other, and the total being replaced by the
+// parts (the delta reports more written than the split accounts for).
+#[test]
+fn cache_write_lifetimes_are_updated_one_lifetime_at_a_time() {
+    let start = r#"{"type":"message_start","message":{"id":"m","usage":{"input_tokens":10,"cache_creation_input_tokens":100,"cache_creation":{"ephemeral_5m_input_tokens":60,"ephemeral_1h_input_tokens":40},"output_tokens":1}}}"#;
+    let delta_usage = r#"{"cache_creation_input_tokens":130,"cache_creation":{"ephemeral_1h_input_tokens":70},"output_tokens":9}"#;
+    let input = sse(&[
+        ("message_start", start),
+        ("message_delta", &message_delta("end_turn", delta_usage)),
+        ("message_stop", STOP),
+    ]);
+    assert_events_at_every_boundary(
+        make,
+        input.as_bytes(),
+        &[
+            "started",
+            "usage in=R10 out=R1 cache_read=- cache_create=R100 cache_create_5m=R60 cache_create_1h=R40",
+            "usage in=R10 out=R9 cache_read=- cache_create=R130 cache_create_5m=R60 cache_create_1h=R70",
+            "completed EndTurn",
+        ],
+    );
+}
+
+// Refutes: zeros for what was not reported (a missing, null, empty or non-numeric split), a
+// reported zero read as missing, a split without its total being dropped, and a count past
+// u32 wrapping instead of saturating like every other count.
+#[test]
+fn an_unreported_lifetime_stays_unknown_and_a_reported_zero_stays_zero() {
+    let total_only = "usage in=R1 out=- cache_read=- cache_create=R8";
+    let cases = [
+        (r#"{"input_tokens":1,"cache_creation_input_tokens":8}"#, total_only),
+        (
+            r#"{"input_tokens":1,"cache_creation_input_tokens":8,"cache_creation":null}"#,
+            total_only,
+        ),
+        (
+            r#"{"input_tokens":1,"cache_creation_input_tokens":8,"cache_creation":{}}"#,
+            total_only,
+        ),
+        (
+            r#"{"input_tokens":1,"cache_creation_input_tokens":8,"cache_creation":{"ephemeral_1h_input_tokens":"8"}}"#,
+            total_only,
+        ),
+        (
+            r#"{"input_tokens":1,"cache_creation_input_tokens":8,"cache_creation":{"ephemeral_1h_input_tokens":8}}"#,
+            "usage in=R1 out=- cache_read=- cache_create=R8 cache_create_5m=- cache_create_1h=R8",
+        ),
+        (
+            r#"{"input_tokens":1,"cache_creation_input_tokens":8,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}}"#,
+            "usage in=R1 out=- cache_read=- cache_create=R8 cache_create_5m=R0 cache_create_1h=R0",
+        ),
+        (
+            r#"{"cache_creation":{"ephemeral_1h_input_tokens":99999999999}}"#,
+            "usage in=- out=- cache_read=- cache_create=- cache_create_5m=- cache_create_1h=R4294967295",
+        ),
+    ];
+    for (usage, line) in cases {
+        let start = format!(r#"{{"type":"message_start","message":{{"id":"m","usage":{usage}}}}}"#);
+        let input = sse(&[("message_start", &start), ("message_stop", STOP)]);
+        assert_events_at_every_boundary(
+            make,
+            input.as_bytes(),
+            &["started", line, "completed EndTurn"],
+        );
+    }
 }
 
 // Refutes: ignoring input/cache fields on message_delta (reported cumulatively since 2025), so

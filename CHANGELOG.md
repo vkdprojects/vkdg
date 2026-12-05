@@ -7,6 +7,20 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Auditable input estimates:** request history separates the original byte-based estimate,
+  a bounded prediction calibrated from earlier responses for the same client, connection and
+  model, and the input tokens the provider actually reported. Calibration never replaces billed
+  usage or changes models, cache TTLs or compaction settings.
+- **Cache rewrite diagnostics:** the console distinguishes account changes, context shrinkage,
+  gaps compatible with expiry and unexplained large writes. It reports five-minute, one-hour
+  and unspecified cache writes separately. A timing correlation is not proof of a cache miss.
+- **Price provenance:** new priced requests retain the pattern, rates and calculation revision
+  used for that response. Explicit one-hour cache writes use the 2x input rate; five-minute
+  writes use 1.25x. Unspecified writes retain the legacy estimate and historical costs stay as
+  recorded. Subscription and unpriced-model costs remain unknown.
+- **Unavailable conversation models:** a model no configured connection serves returns a clear
+  HTTP 404 without an upstream call, instead of a retryable capacity error. Known models whose
+  accounts are full, cooling down or capped keep their existing capacity or spend behavior.
 - **Compressed request bodies:** the data plane decodes `Content-Encoding: gzip` (also `x-gzip`),
   `deflate` (zlib framing, as RFC 9110 defines it) and `zstd` on request bodies, in any case.
   `identity` or no header is unchanged. Any other coding, or a list of codings, is `415` naming the

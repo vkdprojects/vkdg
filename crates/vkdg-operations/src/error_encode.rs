@@ -4,7 +4,9 @@
 //! through here, so a given [`VkdgError`] has exactly one status, one error type
 //! and one body per client dialect. Only an `OpenAI` Chat client gets the
 //! `OpenAI` shape; every other dialect gets Anthropic's (the same fallback as
-//! [`stream_encoder_for`](crate::stream_encoder_for)).
+//! [`stream_encoder_for`](crate::stream_encoder_for)), except for an error that
+//! says otherwise: a model that does not exist is `OpenAI`-shaped for a Responses
+//! client too.
 
 use serde::Serialize;
 use vkdg_core::{ApiType, VkdgError};
@@ -25,6 +27,9 @@ struct Mapped {
     anthropic: &'static str,
     openai: &'static str,
     openai_code: Option<&'static str>,
+    /// A Responses client reads the `OpenAI` envelope for this error as a Chat client
+    /// does, instead of the Anthropic fallback every other error gets there.
+    openai_for_responses: bool,
 }
 
 impl Mapped {
@@ -34,6 +39,7 @@ impl Mapped {
             anthropic,
             openai,
             openai_code: None,
+            openai_for_responses: false,
         }
     }
 }
@@ -51,6 +57,15 @@ fn map(err: &VkdgError) -> Mapped {
         VkdgError::NoEligibleConnection | VkdgError::NoRouteMatched => {
             Mapped::new(502, "api_error", "server_error")
         }
+        // The dialects' own wording for a model that does not exist: Anthropic's
+        // `not_found_error`, and `OpenAI`'s `invalid_request_error` with code
+        // `model_not_found`, for Chat and Responses clients alike. A 404, which SDKs do
+        // not retry, unlike the 502 above.
+        VkdgError::ModelNotFound { .. } => Mapped {
+            openai_code: Some("model_not_found"),
+            openai_for_responses: true,
+            ..Mapped::new(404, "not_found_error", "invalid_request_error")
+        },
         VkdgError::PluginError { .. } | VkdgError::Internal(_) => {
             Mapped::new(500, "api_error", "server_error")
         }
@@ -127,6 +142,13 @@ fn is_openai_chat(api_type: &ApiType) -> bool {
     matches!(api_type, ApiType::OpenAiChatCompletions)
 }
 
+/// Whether `api_type` reads `OpenAI`'s error envelope for `mapped`: a Chat client always, a
+/// Responses client only for the errors that say so.
+fn is_openai_envelope(api_type: &ApiType, mapped: &Mapped) -> bool {
+    is_openai_chat(api_type)
+        || (mapped.openai_for_responses && matches!(api_type, ApiType::OpenAiResponses))
+}
+
 // Field order is the wire order: serde keeps struct fields in declaration order.
 
 #[derive(Serialize)]
@@ -158,7 +180,7 @@ struct OpenAiErrorBody<'a> {
 }
 
 fn body(api_type: &ApiType, mapped: &Mapped, message: &str) -> Vec<u8> {
-    let json = if is_openai_chat(api_type) {
+    let json = if is_openai_envelope(api_type, mapped) {
         serde_json::to_vec(&OpenAiError {
             error: OpenAiErrorBody {
                 message,

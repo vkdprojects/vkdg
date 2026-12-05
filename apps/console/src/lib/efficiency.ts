@@ -324,6 +324,8 @@ export interface Provenance {
   sessionRef: string | null;
   /** The model name the client sent, only when it differs from the recorded one. */
   requestedModel: string | null;
+  /** The model name sent upstream once a combo resolved, only when it differs from the recorded one. */
+  upstreamModel: string | null;
 }
 
 /** What the gateway recorded about a request beyond forwarding it; `null` when it recorded nothing. */
@@ -333,6 +335,7 @@ export function provenance(r: RequestSummary): Provenance | null {
   const ttftMs = r.ttft_ms ?? null;
   const sessionRef = r.session_ref ?? null;
   const requestedModel = r.model_requested && r.model_requested !== r.model ? r.model_requested : null;
+  const upstreamModel = report?.upstream_model && report.upstream_model !== r.model ? report.upstream_model : null;
   if (!report && ttfbMs === null && ttftMs === null && sessionRef === null && requestedModel === null) {
     return null;
   }
@@ -368,6 +371,7 @@ export function provenance(r: RequestSummary): Provenance | null {
     ttftMs,
     sessionRef,
     requestedModel,
+    upstreamModel,
   };
 }
 

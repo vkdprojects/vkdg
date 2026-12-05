@@ -43,6 +43,20 @@ fn usage(input: UsageCount, output: UsageCount, read: UsageCount, creation: Usag
         output_tokens: output,
         cache_read_tokens: read,
         cache_creation_tokens: creation,
+        cache_creation_5m_tokens: Unknown,
+        cache_creation_1h_tokens: Unknown,
+    }
+}
+
+/// A usage event carrying only the cache-write counts: the total and its split by lifetime.
+fn writes(creation: UsageCount, five: UsageCount, hour: UsageCount) -> E {
+    E::Usage {
+        input_tokens: Unknown,
+        output_tokens: Unknown,
+        cache_read_tokens: Unknown,
+        cache_creation_tokens: creation,
+        cache_creation_5m_tokens: five,
+        cache_creation_1h_tokens: hour,
     }
 }
 
@@ -513,6 +527,80 @@ fn accumulated_content_is_bounded() {
         assert_upstream_502(
             &err,
             "upstream response exceeds the non-streaming size limit",
+        );
+    }
+}
+
+// Refutes: a complete body that drops the lifetime split (the same response streamed keeps
+// it), loses it to an output-only update, or folds it into `prompt_tokens`.
+#[test]
+fn both_dialects_carry_the_cache_write_lifetimes_in_a_complete_body() {
+    let events = [
+        text("x", 0),
+        usage(Reported(12), Reported(1), Reported(100), Unknown),
+        writes(Reported(90), Reported(60), Reported(30)),
+        usage(Unknown, Reported(42), Unknown, Unknown),
+        completed(StopReason::EndTurn),
+    ];
+    let split = json!({"ephemeral_5m_input_tokens": 60, "ephemeral_1h_input_tokens": 30});
+    let rid = RequestId::new();
+    assert_eq!(
+        body(&ANTHROPIC, &rid, &events)["usage"],
+        json!({
+            "input_tokens": 12,
+            "output_tokens": 42,
+            "cache_read_input_tokens": 100,
+            "cache_creation_input_tokens": 90,
+            "cache_creation": split,
+        })
+    );
+    assert_eq!(
+        body(&OPENAI, &rid, &events)["usage"],
+        json!({
+            "prompt_tokens": 112,
+            "completion_tokens": 42,
+            "total_tokens": 154,
+            "prompt_tokens_details": {"cached_tokens": 100},
+            "cache_creation_input_tokens": 90,
+            "cache_creation": split,
+        })
+    );
+}
+
+// Refutes: inventing a split for a provider that gave none, and writing the lifetime nobody
+// reported as a zero.
+#[test]
+fn a_complete_body_writes_only_the_lifetimes_that_were_reported() {
+    for api in [ANTHROPIC, OPENAI] {
+        let rid = RequestId::new();
+        let unsplit = body(
+            &api,
+            &rid,
+            &[
+                text("x", 0),
+                usage(Reported(5), Reported(1), Unknown, Reported(40)),
+                completed(StopReason::EndTurn),
+            ],
+        );
+        assert!(
+            unsplit["usage"].get("cache_creation").is_none(),
+            "{unsplit}"
+        );
+
+        let one_hour = body(
+            &api,
+            &rid,
+            &[
+                text("x", 0),
+                usage(Reported(5), Reported(1), Unknown, Reported(40)),
+                writes(Unknown, Unknown, Reported(40)),
+                completed(StopReason::EndTurn),
+            ],
+        );
+        assert_eq!(
+            one_hour["usage"]["cache_creation"],
+            json!({"ephemeral_1h_input_tokens": 40}),
+            "{one_hour}"
         );
     }
 }

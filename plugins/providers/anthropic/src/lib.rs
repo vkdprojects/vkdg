@@ -377,10 +377,31 @@ mod price_tests {
         let tokens = vkdg_core::pricing::BilledTokens {
             input: 1_000_000,
             cache_read: 1_000_000,
-            cache_write: 0,
-            output: 0,
+            ..vkdg_core::pricing::BilledTokens::default()
         };
         assert_eq!(price.cost_microdollars(tokens), 200_000);
+    }
+
+    // Anthropic's prompt-caching table lists 5-minute writes at 1.25x and 1-hour writes at 2x
+    // of the input price for every model, including the two whose cache reads are cheaper
+    // (Opus 5.5 $4 -> $5 / $8, Sonnet 5.5 $2 -> $2.50 / $4), so no table entry changes them.
+    // https://platform.claude.com/docs/en/build-with-claude/prompt-caching#pricing
+    #[test]
+    fn cache_write_lifetimes_bill_at_the_documented_rates_for_every_family() {
+        let writes = |m: &str| {
+            vkdg_core::pricing::price_for(PRICES, m).map(|p| {
+                let s = p.snapshot();
+                (s.cache_write_5m_per_mtok, s.cache_write_1h_per_mtok)
+            })
+        };
+        assert_eq!(writes("claude-opus-5-5"), Some((5_000_000, 8_000_000)));
+        assert_eq!(writes("claude-opus-5"), Some((6_250_000, 10_000_000)));
+        assert_eq!(writes("claude-opus-4-5"), Some((6_250_000, 10_000_000)));
+        assert_eq!(writes("claude-opus-4-1"), Some((18_750_000, 30_000_000)));
+        assert_eq!(writes("claude-sonnet-5-5"), Some((2_500_000, 4_000_000)));
+        assert_eq!(writes("claude-sonnet-5"), Some((2_500_000, 4_000_000)));
+        assert_eq!(writes("claude-sonnet-4-6"), Some((3_750_000, 6_000_000)));
+        assert_eq!(writes("claude-haiku-4-5"), Some((1_250_000, 2_000_000)));
     }
 }
 

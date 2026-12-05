@@ -514,6 +514,17 @@ describe('provenance', () => {
     expect(provenance(request({ ttfb_ms: 40 }))).toMatchObject({ ttfbMs: 40, ttftMs: null });
   });
 
+  // Wrong impl: repeating the recorded model as an "upstream model", or losing the model a combo resolved to.
+  it('names the upstream model only when a combo sent another one', () => {
+    const upstream = (name: string | null | undefined) =>
+      provenance(request({ optimization: { ...report, upstream_model: name } }))?.upstreamModel;
+
+    expect(upstream('claude-haiku-5')).toBe('claude-haiku-5');
+    expect(upstream('m')).toBeNull();
+    expect(upstream(null)).toBeNull();
+    expect(upstream(undefined)).toBeNull();
+  });
+
   // Wrong impl: a wait invented for the request that sent first, or the outcome lost.
   it('keeps the warm-up outcome and its wait, and has none for a request the gate never saw', () => {
     const held = provenance(request({ optimization: { ...report, warmup: 'follower', warmup_wait_ms: 1_800 } }));

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-type Routes = Arc<Vec<(&'static str, &'static str)>>;
+type Routes = Arc<Vec<(&'static str, u16, &'static str)>>;
 type Seen = Arc<Mutex<Vec<(String, IpAddr)>>>;
 
 pub struct Fixture {
@@ -19,8 +19,21 @@ pub struct Fixture {
 }
 
 impl Fixture {
-    /// Serves `routes` (request path, JSON body); any other path answers 404.
+    /// Serves `routes` (request path, JSON body) as HTTP 200; any other path
+    /// answers 404.
     pub async fn start(routes: &[(&'static str, &'static str)]) -> Self {
+        Self::start_status(
+            &routes
+                .iter()
+                .map(|(path, body)| (*path, 200, *body))
+                .collect::<Vec<_>>(),
+        )
+        .await
+    }
+
+    /// Serves `routes` (request path, status, JSON body); any other path answers 404.
+    /// The scripted status is the response's, so a test can answer a refused refresh.
+    pub async fn start_status(routes: &[(&'static str, u16, &'static str)]) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let routes: Routes = Arc::new(routes.to_vec());
@@ -87,9 +100,10 @@ async fn serve(mut stream: TcpStream, peer: IpAddr, routes: Routes, seen: Seen) 
             .unwrap_or("/")
             .to_owned();
         seen.lock().unwrap().push((path.clone(), peer));
-        let response = match routes.iter().find(|(route, _)| *route == path) {
-            Some((_, body)) => format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+        let response = match routes.iter().find(|(route, _, _)| *route == path) {
+            Some((_, status, body)) => format!(
+                "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                reason(*status),
                 body.len()
             ),
             None => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".to_owned(),
@@ -97,6 +111,17 @@ async fn serve(mut stream: TcpStream, peer: IpAddr, routes: Routes, seen: Seen) 
         if stream.write_all(response.as_bytes()).await.is_err() {
             return;
         }
+    }
+}
+
+/// Reason phrase for the statuses a scripted fixture answers; anything else has none.
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        500 => "Internal Server Error",
+        _ => "Status",
     }
 }
 

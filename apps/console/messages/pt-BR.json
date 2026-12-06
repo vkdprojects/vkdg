@@ -895,5 +895,8 @@
   "eff_cw_ttl_tokens": "5 min {m5} · 1 hora {h1} · sem TTL informado {unspecified}",
   "eff_cw_ttl_requests": "O provedor informou a divisão de TTL em {split} requisições e não informou em {unsplit}. Tokens sem TTL informado têm o custo calculado com a tarifa de 5 minutos.",
   "eff_cw_gap": "Intervalo desde a requisição anterior: p50 {p50} · p95 {p95} em {n} requisições",
-  "eff_cw_note": "Os motivos vêm do tempo e do formato da requisição. Um intervalo longo significa que a entrada pode ter expirado, não que expirou, e nenhuma economia em dólares é inferida."
+  "eff_cw_note": "Os motivos vêm do tempo e do formato da requisição. Um intervalo longo significa que a entrada pode ter expirado, não que expirou, e nenhuma economia em dólares é inferida.",
+  "overview_reauth_title": "Login expirado",
+  "overview_reauth_desc": "{labels}. Reconecte-as para restaurar a capacidade.",
+  "overview_reauth_action": "Ir para Contas"
 }

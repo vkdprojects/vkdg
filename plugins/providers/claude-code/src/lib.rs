@@ -255,9 +255,20 @@ async fn refresh(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(ProviderError::TokenRefresh(format!(
-            "HTTP {status}: {body}"
-        )));
+        // A rejected grant is permanent: the upstream revoked or expired the refresh
+        // token itself, so no retry can succeed. Classified like kiro's
+        // `refresh_failure`: the credential manager parks the account (the console
+        // shows `needs_login`) until a new sign-in. Anything else stays retryable.
+        let grant_rejected =
+            status.as_u16() == 401 || (status.as_u16() == 400 && body.contains("invalid_grant"));
+        return Err(if grant_rejected {
+            ProviderError::CredentialRevoked {
+                status: status.as_u16(),
+                message: format!("HTTP {status}: {body}"),
+            }
+        } else {
+            ProviderError::TokenRefresh(format!("HTTP {status}: {body}"))
+        });
     }
     let json: Value = resp
         .json()
@@ -810,6 +821,60 @@ mod egress_tests {
             fixture.paths().is_empty(),
             "no request may leave by another address"
         );
+    }
+
+    // Plausible wrong impl refuted: a refresh whose grant was rejected, classified as a
+    // transient failure, was retried on every request for days (the account served 253
+    // wasted 401 attempts in one day) while the console kept showing it as active. The
+    // opposite wrong impl, parking every failure as revoked, would disable healthy
+    // accounts on a passing 5xx or a malformed 400. Only a rejected grant parks.
+    #[tokio::test]
+    async fn a_rejected_grant_parks_the_account_and_transient_failures_stay_retryable() {
+        let revoked = Fixture::start_status(&[(
+            "/oauth/token",
+            400,
+            r#"{"error":"invalid_grant","error_description":"Refresh token expired"}"#,
+        )])
+        .await;
+        let url = format!("{}/oauth/token", revoked.base_url());
+        let err = refresh(&url, "rt", &assigned("127.0.0.2"))
+            .await
+            .expect_err("a rejected grant is a failure");
+        match err {
+            ProviderError::CredentialRevoked { status, message } => {
+                assert_eq!(status, 400);
+                assert!(message.contains("invalid_grant"), "{message}");
+            }
+            other => panic!("a rejected grant must park, got {other:?}"),
+        }
+
+        let unauthorized =
+            Fixture::start_status(&[("/oauth/token", 401, r#"{"error":"unauthorized"}"#)]).await;
+        let url = format!("{}/oauth/token", unauthorized.base_url());
+        let err = refresh(&url, "rt", &HashMap::new())
+            .await
+            .expect_err("an unauthorized token endpoint is a failure");
+        assert!(
+            matches!(err, ProviderError::CredentialRevoked { status: 401, .. }),
+            "a 401 from the token endpoint must park: {err:?}"
+        );
+
+        for (status, body) in [
+            (500u16, r#"{"error":"internal"}"#),
+            (503, r#"{"error":"unavailable"}"#),
+            (400, r#"{"error":"invalid_request"}"#),
+        ] {
+            let fixture = Fixture::start_status(&[("/oauth/token", status, body)]).await;
+            let url = format!("{}/oauth/token", fixture.base_url());
+            let err = refresh(&url, "rt", &HashMap::new())
+                .await
+                .expect_err("the scripted status is a failure");
+            assert!(
+                matches!(err, ProviderError::TokenRefresh(ref refusal)
+                    if refusal.contains(&status.to_string())),
+                "{status} with {body} must stay retryable, got {err:?}"
+            );
+        }
     }
 
     // Refutes a reconnect whose code exchange and bootstrap lookup leave from the default route

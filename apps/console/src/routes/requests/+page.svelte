@@ -87,7 +87,10 @@
         onclick={() => (paused = !paused)}
         aria-label={paused ? m.request_resume_label() : m.request_pause_label()}
       >
-        {#if paused}<PlayIcon size={14} aria-hidden="true" />{m.request_resume()}{:else}<PauseIcon size={14} aria-hidden="true" />{m.request_pause()}{/if}
+        {#snippet leading()}
+          {#if paused}<PlayIcon size={14} aria-hidden="true" />{:else}<PauseIcon size={14} aria-hidden="true" />{/if}
+        {/snippet}
+        {#if paused}{m.request_resume()}{:else}{m.request_pause()}{/if}
       </Button>
     </div>
   </div>

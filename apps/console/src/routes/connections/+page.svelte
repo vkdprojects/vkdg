@@ -97,9 +97,11 @@
     <div class="page-actions">
       <RefreshButton busy={refreshing} onRefresh={load} />
       <Button variant="filled" size="sm" onclick={() => (dialogOpen = true)}>
-        <PlusIcon size={14} />
-        {m.connection_add()}
-      </Button>
+{#snippet leading()}
+  <PlusIcon size={14} />
+{/snippet}
+{m.connection_add()}
+</Button>
     </div>
   </div>
 
@@ -177,7 +179,9 @@
               disabled={syncingId === conn.id}
               aria-label={`${m.connection_sync_models()} ${conn.id}`}
             >
-              <RefreshCwIcon size={14} aria-hidden="true" />
+              {#snippet leading()}
+                <RefreshCwIcon size={14} aria-hidden="true" />
+              {/snippet}
               {m.connection_sync_models()}
             </Button>
             {#if isCooling(conn)}

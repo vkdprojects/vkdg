@@ -40,10 +40,16 @@
 
   {#snippet actions()}
     <Button variant="ghost" tone="neutral" onclick={onback}>
-      <ArrowLeft size={14} /> {m.common_back()}
+      {#snippet leading()}
+        <ArrowLeft size={14} />
+      {/snippet}
+      {m.common_back()}
     </Button>
     <Button disabled={apiKey.trim().length === 0} onclick={ontest}>
-      {m.setup_test_connection()} <ArrowRight size={14} />
+      {m.setup_test_connection()}
+      {#snippet trailing()}
+        <ArrowRight size={14} />
+      {/snippet}
     </Button>
   {/snippet}
 </StepShell>

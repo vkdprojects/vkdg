@@ -95,9 +95,13 @@
       disabled={sending || !userMessage.trim()}
       onclick={onsend}
     >
-      {#if sending}<Spinner size="var(--icon-sm)" />{/if}
+      {#snippet leading()}
+        {#if sending}<Spinner size="var(--icon-sm)" />{/if}
+      {/snippet}
       {m.playground_send()}
-      {#if !sending}<SendHorizonal size={14} aria-hidden="true" />{/if}
+      {#snippet trailing()}
+        {#if !sending}<SendHorizonal size={14} aria-hidden="true" />{/if}
+      {/snippet}
     </Button>
   </div>
 </section>

@@ -206,7 +206,12 @@
       <div class="page-actions">
         <RefreshButton busy={refreshing} onRefresh={load} />
         {#if provider.category === 'oauth_ide'}<Button size="sm" onclick={() => connect()}>{m.provider_detail_connect()}</Button>{/if}
-        <Button size="sm" onclick={() => (dialogOpen = true)}><PlusIcon size={14} aria-hidden="true" /> {m.connection_add()}</Button>
+        <Button size="sm" onclick={() => (dialogOpen = true)}>
+{#snippet leading()}
+  <PlusIcon size={14} aria-hidden="true" />
+{/snippet}
+{m.connection_add()}
+</Button>
       </div>
     </div>
 

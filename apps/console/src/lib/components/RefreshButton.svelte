@@ -11,7 +11,9 @@
   let { busy, onRefresh }: Props = $props();
 </script>
 
-<Button variant="outlined" tone="neutral" size="sm" onclick={onRefresh} disabled={busy} aria-label={m.common_refresh()}>
+<Button variant="outlined" tone="neutral" size="sm" onclick={onRefresh} disabled={busy} disabledReason={m.common_loading()} aria-label={m.common_refresh()}>
+{#snippet leading()}
   <RefreshCwIcon size={14} aria-hidden="true" />
-  {m.common_refresh()}
+{/snippet}
+{m.common_refresh()}
 </Button>

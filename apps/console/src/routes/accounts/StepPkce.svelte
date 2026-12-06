@@ -65,9 +65,11 @@
     <div class="dialog-footer">
       <Button variant="outlined" tone="neutral" onclick={oncancel}>{m.common_cancel()}</Button>
       <Button type="submit" disabled={busy || !code.trim()}>
-        {#if busy}<Spinner size="var(--icon-sm)" />{/if}
-        {m.acct_submit_code()}
-      </Button>
+{#snippet leading()}
+  {#if busy}<Spinner size="var(--icon-sm)" />{/if}
+{/snippet}
+{m.acct_submit_code()}
+</Button>
     </div>
   </form>
 {/if}

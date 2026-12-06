@@ -65,8 +65,11 @@
     {#if !loading && connections.length === 0}
       <div class="page-actions">
         <Button size="sm" href="/connections">
-          <PlusIcon size={14} />{m.connection_add()}
-        </Button>
+{#snippet leading()}
+  <PlusIcon size={14} />
+{/snippet}
+{m.connection_add()}
+</Button>
       </div>
     {/if}
   </div>

@@ -131,9 +131,11 @@
   <div class="dialog-footer">
     <Button variant="outlined" tone="neutral" onclick={oncancel}>{m.common_cancel()}</Button>
     <Button type="submit" disabled={busy || !method}>
-      {#if busy}<Spinner size="var(--icon-sm)" />{/if}
-      {method?.id === 'api_key' ? m.common_save() : m.acct_start()}
-    </Button>
+{#snippet leading()}
+  {#if busy}<Spinner size="var(--icon-sm)" />{/if}
+{/snippet}
+{method?.id === 'api_key' ? m.common_save() : m.acct_start()}
+</Button>
   </div>
 </form>
 

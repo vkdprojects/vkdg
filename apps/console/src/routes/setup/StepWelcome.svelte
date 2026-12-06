@@ -20,7 +20,10 @@
   {/snippet}
   {#snippet sub()}{m.setup_welcome_sub()}{/snippet}
   <Button size="lg" onclick={onstart}>
-    {m.setup_get_started()} <ArrowRight size={15} />
+    {m.setup_get_started()}
+    {#snippet trailing()}
+      <ArrowRight size={15} />
+    {/snippet}
   </Button>
 </StepShell>
 

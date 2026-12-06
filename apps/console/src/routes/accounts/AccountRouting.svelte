@@ -120,7 +120,10 @@
     <div class="idle">
       <span class="idle-note">{m.routing_idle()}</span>
       <Button variant="outlined" tone="neutral" size="sm" disabled={enabling} onclick={enable} aria-label={`${m.routing_enable()} ${account.label}`}>
-        {#if enabling}<Spinner size="var(--icon-sm)" />{:else}{m.routing_enable()}{/if}
+        {#snippet leading()}
+          {#if enabling}<Spinner size="var(--icon-sm)" />{/if}
+        {/snippet}
+        {#if !enabling}{m.routing_enable()}{/if}
       </Button>
     </div>
   {:else}
@@ -186,14 +189,20 @@
             {/if}
           </span>
           <Button variant="outlined" tone="neutral" size="sm" disabled={testing === c.id} onclick={() => test(c.id)}>
-            {#if testing === c.id}<Spinner size="var(--icon-sm)" />{:else}{m.connection_test()}{/if}
+            {#snippet leading()}
+              {#if testing === c.id}<Spinner size="var(--icon-sm)" />{/if}
+            {/snippet}
+            {#if testing !== c.id}{m.connection_test()}{/if}
           </Button>
           <Button
             type="submit"
             size="sm"
             disabled={saving === c.id || Object.keys(d.patch).length === 0 || !!(d.errors.models || d.errors.weight || d.errors.maxConcurrent)}
           >
-            {#if saving === c.id}<Spinner size="var(--icon-sm)" />{:else}{m.common_save()}{/if}
+            {#snippet leading()}
+              {#if saving === c.id}<Spinner size="var(--icon-sm)" />{/if}
+            {/snippet}
+            {#if saving !== c.id}{m.common_save()}{/if}
           </Button>
         </div>
       </form>

@@ -1,9 +1,10 @@
 <script lang="ts">
+  import { Button } from '@codeatlasdev/ui';
   import { onMount } from 'svelte';
   import { api } from '$lib/api.js';
   import type { ComboInput, ComboStrategy, ComboSummary, ConnectionSummary } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
-  import { Badge, EmptyState, Button, PageCount, Select, SkeletonRows } from '$lib/components/index.js';
+  import { Badge, EmptyState, PageCount, Select, SkeletonRows } from '$lib/components/index.js';
   import { toast } from 'svelte-sonner';
 
   let combos = $state<ComboSummary[]>([]);
@@ -176,8 +177,8 @@
                 </td>
                 <td>
                   <div class="actions">
-                    <Button size="sm" variant="outline" onclick={() => openEdit(c)} ariaLabel={m.combo_edit_label({ id: c.id })}>{m.common_edit()}</Button>
-                    <Button size="sm" variant="ghost" onclick={() => remove(c)} ariaLabel={m.combo_delete_label({ id: c.id })}>{m.common_delete()}</Button>
+                    <Button size="sm" variant="outlined" tone="neutral" onclick={() => openEdit(c)} aria-label={m.combo_edit_label({ id: c.id })}>{m.common_edit()}</Button>
+                    <Button size="sm" variant="ghost" tone="neutral" onclick={() => remove(c)} aria-label={m.combo_delete_label({ id: c.id })}>{m.common_delete()}</Button>
                   </div>
                 </td>
               </tr>
@@ -259,7 +260,7 @@
    </div>
 
     <div class="dialog-footer">
-      <Button variant="ghost" type="button" onclick={closeDialog}>{m.common_cancel()}</Button>
+      <Button variant="ghost" tone="neutral" type="button" onclick={closeDialog}>{m.common_cancel()}</Button>
       <Button type="submit" disabled={saving}>{editingId ? m.common_save() : m.combo_create()}</Button>
     </div>
   </form>

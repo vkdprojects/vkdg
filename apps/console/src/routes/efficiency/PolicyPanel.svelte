@@ -1,9 +1,10 @@
 <script lang="ts">
+  import { Button, TextField } from '@codeatlasdev/ui';
   import { untrack } from 'svelte';
   import { toast } from 'svelte-sonner';
   import { api, ApiError } from '$lib/api.js';
   import type { EfficiencyView } from '$lib/api.js';
-  import { Badge, Button, ConfirmDeleteDialog, Input, Select, SurfaceCard } from '$lib/components/index.js';
+  import { Badge, ConfirmDeleteDialog, Select, SurfaceCard } from '$lib/components/index.js';
   import {
     MAX_PATTERNS,
     compressionMode,
@@ -228,7 +229,7 @@
 </script>
 
 {#snippet number(path: string)}
-  <Input
+  <TextField
     id={`eff-${path}`}
     label={labels[path]()}
     type="number"
@@ -274,7 +275,7 @@
             <span>{m.eff_enabled()}</span>
           </label>
           {#if f.id === 'response_cache'}
-            <Input id="eff-cache-path" label={m.eff_f_cache_path()} bind:value={draft.response_cache.path} disabled={locked} />
+            <TextField id="eff-cache-path" label={m.eff_f_cache_path()} bind:value={draft.response_cache.path} disabled={locked} />
           {/if}
           {#if f.id === 'compaction'}
             <Select
@@ -315,7 +316,7 @@
             />
           {/if}
           {#if f.id === 'compaction'}
-            <Input
+            <TextField
               id="eff-summary-model"
               label={m.eff_f_summary_model()}
               bind:value={draft.compaction.model}
@@ -332,9 +333,9 @@
 
     <div class="actions-row">
       <Button disabled={locked || !changed || issues.length > 0} onclick={apply}>{m.eff_apply()}</Button>
-      <Button variant="outline" disabled={locked || !changed} onclick={discard}>{m.eff_discard()}</Button>
+      <Button variant="outlined" tone="neutral" disabled={locked || !changed} onclick={discard}>{m.eff_discard()}</Button>
       {#if view.editable && view.source === 'admin'}
-        <Button variant="ghost" disabled={busy} onclick={() => (confirmReset = true)}>{m.eff_use_file()}</Button>
+        <Button variant="ghost" tone="neutral" disabled={busy} onclick={() => (confirmReset = true)}>{m.eff_use_file()}</Button>
       {/if}
       {#if changed && issues.length > 0}<span class="note">{m.eff_fix_fields()}</span>{/if}
     </div>

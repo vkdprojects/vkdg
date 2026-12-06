@@ -1,11 +1,12 @@
 <script lang="ts">
+  import { Button, Spinner } from '@codeatlasdev/ui';
   import { tick } from 'svelte';
   import { Search, XIcon } from 'lucide-svelte';
   import { toast } from 'svelte-sonner';
   import { api } from '$lib/api.js';
   import type { Account, ConnectionSummary, OAuthProvider } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
-  import { Button, EmptyState, Spinner } from '$lib/components/index.js';
+  import { EmptyState } from '$lib/components/index.js';
   import { poll } from '$lib/live.svelte.js';
   import ProviderCard from './ProviderCard.svelte';
   import type { Health } from './ProviderCard.svelte';
@@ -208,18 +209,18 @@
   </div>
 
   {#if loading}
-    <div class="loading"><Spinner size="sm" />{m.common_loading()}</div>
+    <div class="loading"><Spinner size="var(--icon-sm)" />{m.common_loading()}</div>
   {:else if providers.length === 0}
     <EmptyState title={m.providers_empty()} description={m.providers_connect_first()} />
   {:else if sections.length === 0}
     {#if needle}
       <EmptyState title={m.providers_no_match_title({ query: query.trim() })} description={m.providers_no_match_hint()}>
         {#snippet icon()}<Search size={20} />{/snippet}
-        {#snippet action()}<Button variant="outline" onclick={clearSearch}>{m.providers_clear_search()}</Button>{/snippet}
+        {#snippet action()}<Button variant="outlined" tone="neutral" onclick={clearSearch}>{m.providers_clear_search()}</Button>{/snippet}
       </EmptyState>
     {:else}
       <EmptyState title={m.providers_none_configured_title()} description={m.providers_none_configured_hint()}>
-        {#snippet action()}<Button variant="outline" onclick={() => setMode('all')}>{m.providers_show_all()}</Button>{/snippet}
+        {#snippet action()}<Button variant="outlined" tone="neutral" onclick={() => setMode('all')}>{m.providers_show_all()}</Button>{/snippet}
       </EmptyState>
     {/if}
   {:else}

@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { Button, Spinner } from '@codeatlasdev/ui';
   import { ExternalLink } from 'lucide-svelte';
   import { m } from '$lib/paraglide/messages.js';
-  import { Button, CopyButton, Spinner } from '$lib/components/index.js';
+  import { CopyButton } from '$lib/components/index.js';
 
   interface Props {
     authorizeUrl: string;
@@ -27,13 +28,13 @@
     <p class="muted status-row">The window opened at claude.ai. After you sign in, this dialog completes automatically.</p>
   </div>
   <div class="dialog-footer">
-    <Button variant="outline" onclick={onmanual}>{m.acct_enter_code_manually()}</Button>
-    <Button variant="outline" onclick={oncancel}>{m.common_cancel()}</Button>
+    <Button variant="outlined" tone="neutral" onclick={onmanual}>{m.acct_enter_code_manually()}</Button>
+    <Button variant="outlined" tone="neutral" onclick={oncancel}>{m.common_cancel()}</Button>
   </div>
 {:else if busy}
   <!-- Code received, exchange in progress. -->
   <div class="pkce-auto">
-    <Spinner size="lg" />
+    <Spinner size="var(--icon-xl)" />
     <p class="step-intro">Completing sign-in…</p>
   </div>
 {:else}
@@ -44,7 +45,7 @@
       <code class="pkce-url" title={authorizeUrl}>{authorizeUrl.slice(0, 60)}…</code>
       <CopyButton text={authorizeUrl} />
     </div>
-    <Button variant="outline" onclick={onreopen}>
+    <Button variant="outlined" tone="neutral" onclick={onreopen}>
       <ExternalLink size={14} aria-hidden="true" />
       Reopen popup
     </Button>
@@ -62,11 +63,13 @@
       />
     </div>
     <div class="dialog-footer">
-      <Button variant="outline" onclick={oncancel}>{m.common_cancel()}</Button>
+      <Button variant="outlined" tone="neutral" onclick={oncancel}>{m.common_cancel()}</Button>
       <Button type="submit" disabled={busy || !code.trim()}>
-        {#if busy}<Spinner size="sm" />{/if}
-        {m.acct_submit_code()}
-      </Button>
+{#snippet leading()}
+  {#if busy}<Spinner size="var(--icon-sm)" />{/if}
+{/snippet}
+{m.acct_submit_code()}
+</Button>
     </div>
   </form>
 {/if}

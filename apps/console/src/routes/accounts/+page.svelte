@@ -1,11 +1,12 @@
 <script lang="ts">
+  import { Button, Card, Spinner } from '@codeatlasdev/ui';
   import { onMount } from 'svelte';
   import { AlertDialog } from 'bits-ui';
   import { toast } from 'svelte-sonner';
   import { api } from '$lib/api.js';
   import type { Account, ConnectionOutcome, ConnectionSummary } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
-  import { AccountCredits, Badge, Button, Card, EmptyState, Spinner, StatusDot, UsageOverview } from '$lib/components/index.js';
+  import { AccountCredits, Badge, EmptyState, StatusDot, UsageOverview } from '$lib/components/index.js';
   import { formatRelativeTime } from '$lib/format.js';
   import AccountRouting from './AccountRouting.svelte';
   import ConnectAccountModal from './ConnectAccountModal.svelte';
@@ -92,14 +93,14 @@
   </div>
 
   {#if loading}
-    <div class="loading"><Spinner size="sm" /> {m.common_loading()}</div>
+    <div class="loading"><Spinner size="var(--icon-sm)" /> {m.common_loading()}</div>
   {:else if accounts.length === 0}
     <EmptyState title={m.acct_empty()} description={m.acct_empty_desc()} />
   {:else}
     <div class="overview-slot"><UsageOverview {accounts} /></div>
     <div class="account-grid">
       {#each accounts as account (account.id)}
-        <Card padding="0">
+        <Card flush material="glass">
           <article class="account-card" class:needs-login={account.status === 'needs_login'}>
             <header class="account-header">
               <div class="account-identity">
@@ -141,16 +142,18 @@
 
             <footer class="account-actions">
               <Button
-                variant={account.status === 'needs_login' ? 'primary' : 'outline'}
+                class="account-action"
+                variant={account.status === 'needs_login' ? 'filled' : 'outlined'} tone="neutral"
                 size="sm"
                 onclick={() => connect(account.provider, account.id)}
-                ariaLabel={`${m.acct_reauth()} ${account.label}`}
+                aria-label={`${m.acct_reauth()} ${account.label}`}
               >{m.acct_reauth()}</Button>
               <Button
-                variant="danger"
+                class="account-action"
+                variant="outlined" tone="danger"
                 size="sm"
                 onclick={() => (pendingDelete = account)}
-                ariaLabel={`${m.acct_delete()} ${account.label}`}
+                aria-label={`${m.acct_delete()} ${account.label}`}
               >{m.acct_delete()}</Button>
             </footer>
           </article>
@@ -314,13 +317,9 @@
     border-top: var(--border-w) solid var(--border);
   }
 
-  .account-actions :global(.btn + .btn) {
-    margin-left: 0;
-  }
-
   @media (max-width: 480px) {
     .account-actions { justify-content: stretch; }
-    .account-actions :global(.btn) { flex: 1 1 auto; }
+    .account-actions :global(.account-action) { flex: 1 1 auto; }
   }
 
   .confirm {

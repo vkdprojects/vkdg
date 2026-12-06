@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { Spinner } from '@codeatlasdev/ui';
   import { onMount } from 'svelte';
   import { Check, X } from 'lucide-svelte';
-  import { Spinner } from '$lib/components/index.js';
+
 
   // Extracted from URL params after mount (SSR-safe).
   let status = $state<'pending' | 'done' | 'error'>('pending');
@@ -82,7 +83,7 @@
 <div class="callback-page">
   <div class="callback-card" role="status" aria-live="polite">
     {#if status === 'pending'}
-      <div class="icon pending"><Spinner size="lg" /></div>
+      <div class="icon pending"><Spinner size="var(--icon-xl)" /></div>
       <p class="msg">{message}</p>
     {:else if status === 'done'}
       <div class="icon success"><Check size={28} strokeWidth={2.5} aria-hidden="true" /></div>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button, Spinner } from '@codeatlasdev/ui';
   import { page } from '$app/stores';
   import { goto } from '$app/navigation';
   import { ExternalLink, PlusIcon, ArrowLeftIcon } from 'lucide-svelte';
@@ -7,7 +8,7 @@
   import { m } from '$lib/paraglide/messages.js';
   import { formatTime } from '$lib/format.js';
   import { deleteConnection, syncConnectionModels } from '$lib/connection-actions.js';
-  import { AddConnectionDialog, Button, ConfirmDeleteDialog, EmptyState, RefreshButton, Spinner, Stat, ProviderLogo } from '$lib/components/index.js';
+  import { AddConnectionDialog, ConfirmDeleteDialog, EmptyState, RefreshButton, Stat, ProviderLogo } from '$lib/components/index.js';
   import { poll } from '$lib/live.svelte.js';
   import { isCooling } from '$lib/status.js';
   import ConnectAccountModal from '../../accounts/ConnectAccountModal.svelte';
@@ -158,7 +159,7 @@
 
 <div class="page">
   {#if loading}
-    <div class="loading"><Spinner size="sm" /> {m.common_loading()}</div>
+    <div class="loading"><Spinner size="var(--icon-sm)" /> {m.common_loading()}</div>
   {:else if provider}
     <a class="back" href="/providers"><ArrowLeftIcon size={14} aria-hidden="true" /> {m.pd_back()}</a>
 
@@ -205,7 +206,12 @@
       <div class="page-actions">
         <RefreshButton busy={refreshing} onRefresh={load} />
         {#if provider.category === 'oauth_ide'}<Button size="sm" onclick={() => connect()}>{m.provider_detail_connect()}</Button>{/if}
-        <Button size="sm" onclick={() => (dialogOpen = true)}><PlusIcon size={14} aria-hidden="true" /> {m.connection_add()}</Button>
+        <Button size="sm" onclick={() => (dialogOpen = true)}>
+{#snippet leading()}
+  <PlusIcon size={14} aria-hidden="true" />
+{/snippet}
+{m.connection_add()}
+</Button>
       </div>
     </div>
 

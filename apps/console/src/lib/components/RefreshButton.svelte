@@ -1,7 +1,7 @@
 <script lang="ts">
+  import { Button } from '@codeatlasdev/ui';
   import { RefreshCwIcon } from 'lucide-svelte';
   import { m } from '$lib/paraglide/messages.js';
-  import Button from './Button.svelte';
 
   interface Props {
     busy: boolean;
@@ -11,7 +11,9 @@
   let { busy, onRefresh }: Props = $props();
 </script>
 
-<Button variant="outline" size="sm" onclick={onRefresh} disabled={busy} ariaLabel={m.common_refresh()}>
+<Button variant="outlined" tone="neutral" size="sm" onclick={onRefresh} disabled={busy} disabledReason={m.common_loading()} aria-label={m.common_refresh()}>
+{#snippet leading()}
   <RefreshCwIcon size={14} aria-hidden="true" />
-  {m.common_refresh()}
+{/snippet}
+{m.common_refresh()}
 </Button>

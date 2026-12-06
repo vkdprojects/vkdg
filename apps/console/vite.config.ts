@@ -2,6 +2,8 @@ import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig } from 'vite';
 import tailwindcss from '@tailwindcss/vite';
 import { paraglideVitePlugin } from '@inlang/paraglide-js';
+import { caThemePlugin } from '@codeatlasdev/ui/vite';
+import { theme } from './src/lib/theme.ts';
 import { realpathSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { createRequire } from 'node:module';
@@ -17,6 +19,7 @@ export default defineConfig({
   plugins: [
     tailwindcss(),
     sveltekit(),
+    caThemePlugin(theme),
     paraglideVitePlugin({
       project: './project.inlang',
       outdir: './src/lib/paraglide',

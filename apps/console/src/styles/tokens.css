@@ -40,7 +40,7 @@
   color-scheme: dark;
 }
 
-:root[data-theme="light"], [data-theme="light"] {
+:root:not(.dark), [data-theme="light"] {
   --l-base: 0.985; --l-surface: 1; --l-elevated: 0.97; --l-inset: 0.96;
   --l-text: 0.22;
   --l-sem: 0.56; --c-sem: 0.15;
@@ -54,7 +54,7 @@
 /* Wide-gamut screens (P3/OLED): same hues, more chroma. sRGB stays logo-exact. */
 @media (color-gamut: p3) {
   :root, [data-theme="dark"] { --c-accent: 0.15; --c-sem: 0.19; }
-  :root[data-theme="light"], [data-theme="light"] { --c-accent: 0.13; --c-sem: 0.18; }
+  :root:not(.dark), [data-theme="light"] { --c-accent: 0.13; --c-sem: 0.18; }
 }
 
 /* ── 2. Semantic (recomputed per themed subtree) ──────────────────────── */
@@ -104,6 +104,23 @@
 
   --dot-color: oklch(var(--l-text) 0 0 / 0.07);
   --dot-field: radial-gradient(circle at 1px 1px, var(--dot-color) 1px, transparent 1.5px) 0 0 / var(--dot-gap) var(--dot-gap);
+
+  /* Keep the VKDG palette for primitives rendered by CodeAtlas UI. */
+  --ca-brand-main: var(--accent);
+  --ca-brand-fill: var(--accent);
+  --ca-brand-fill-hover: var(--accent-hover);
+  --ca-brand-contrast: var(--on-accent);
+  --ca-brand-text: var(--accent);
+  --ca-action-hover: var(--bg-hover);
+  --ca-action-selected: var(--accent-subtle);
+  --ca-text-primary: var(--text-1);
+  --ca-text-secondary: var(--text-2);
+  --ca-text-hint: var(--text-2);
+  --ca-outline-default: var(--border);
+  --ca-outline-control: var(--border-strong);
+  --ca-surface-base: var(--bg-base);
+  --ca-field-bg: var(--bg-inset);
+  --ca-font-sans: var(--font-sans);
 
   color: var(--text-1);
 }

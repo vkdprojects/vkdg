@@ -1,6 +1,7 @@
 <script lang="ts">
+  import { Spinner, TextField } from '@codeatlasdev/ui';
   import type { ConnectionSummary } from '$lib/api.js';
-  import { Input, Select, Spinner } from '$lib/components/index.js';
+  import { Select } from '$lib/components/index.js';
   import { m } from '$lib/paraglide/messages.js';
   import { ChevronDown, ChevronUp } from 'lucide-svelte';
 
@@ -35,7 +36,7 @@
 
 <aside class="panel config" aria-label={m.playground_heading()}>
   <div class="panel-body controls">
-    <Input
+    <TextField
       id="api-key"
       type="password"
       label={m.playground_api_key()}
@@ -48,7 +49,7 @@
     <div class="field">
       <span class="field-label">{m.playground_connection()} <span class="optional">optional</span></span>
       {#if loadingConnections}
-        <p class="field-hint hint-row"><Spinner size="sm" /> {m.common_loading()}</p>
+        <p class="field-hint hint-row"><Spinner size="var(--icon-sm)" /> {m.common_loading()}</p>
       {:else if connections.length === 0}
         <p class="field-hint hint-row">{m.connection_empty()}</p>
       {:else}
@@ -56,7 +57,7 @@
       {/if}
     </div>
 
-    <Input
+    <TextField
       id="model"
       type="text"
       label={`${m.playground_model_label()} (optional)`}

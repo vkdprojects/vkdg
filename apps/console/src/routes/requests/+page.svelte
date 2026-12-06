@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { Button, Spinner } from '@codeatlasdev/ui';
   import { api } from '$lib/api.js';
   import type { RequestStatusFilter, RequestSummary } from '$lib/api.js';
-  import { Button, EmptyState, Spinner } from '$lib/components/index.js';
+  import { EmptyState } from '$lib/components/index.js';
   import { poll } from '$lib/live.svelte.js';
   import { m } from '$lib/paraglide/messages.js';
   import { PauseIcon, PlayIcon, SearchIcon } from 'lucide-svelte';
@@ -81,12 +82,15 @@
     </div>
     <div class="page-actions">
       <Button
-        variant="outline"
+        variant="outlined" tone="neutral"
         size="md"
         onclick={() => (paused = !paused)}
-        ariaLabel={paused ? m.request_resume_label() : m.request_pause_label()}
+        aria-label={paused ? m.request_resume_label() : m.request_pause_label()}
       >
-        {#if paused}<PlayIcon size={14} aria-hidden="true" />{m.request_resume()}{:else}<PauseIcon size={14} aria-hidden="true" />{m.request_pause()}{/if}
+        {#snippet leading()}
+          {#if paused}<PlayIcon size={14} aria-hidden="true" />{:else}<PauseIcon size={14} aria-hidden="true" />{/if}
+        {/snippet}
+        {#if paused}{m.request_resume()}{:else}{m.request_pause()}{/if}
       </Button>
     </div>
   </div>
@@ -125,7 +129,7 @@
     </div>
     {#if loading}
       <div class="panel-body">
-        <div class="loading"><Spinner size="sm" /> {m.common_loading()}</div>
+        <div class="loading"><Spinner size="var(--icon-sm)" /> {m.common_loading()}</div>
       </div>
     {:else if requests.length === 0}
       <div class="panel-body">
@@ -216,7 +220,6 @@
     pointer-events: none;
   }
 
-  .search-form :global(.btn) { min-height: var(--control-h-sm); }
 
   @media (max-width: 640px) {
     .toolbar { flex-direction: column; align-items: stretch; }

@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { Button, Spinner } from '@codeatlasdev/ui';
   import { ExternalLink } from 'lucide-svelte';
   import { m } from '$lib/paraglide/messages.js';
-  import { Button, CopyButton, Spinner } from '$lib/components/index.js';
+  import { CopyButton } from '$lib/components/index.js';
 
   interface Props {
     userCode: string;
@@ -28,12 +29,12 @@
   {m.acct_open_verification()}
 </a>
 <div class="muted status-row" role="status">
-  <Spinner size="sm" /> {m.acct_waiting()}
+  <Spinner size="var(--icon-sm)" /> {m.acct_waiting()}
 </div>
 <!-- Countdown updates every second; keep it out of the live region to avoid chatter. -->
 <p class="muted mono status-row" aria-live="off">{m.acct_expires_in({ time: countdown })}</p>
 <div class="dialog-footer">
-  <Button variant="outline" onclick={oncancel}>{m.common_cancel()}</Button>
+  <Button variant="outlined" tone="neutral" onclick={oncancel}>{m.common_cancel()}</Button>
 </div>
 
 <style>

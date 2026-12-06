@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { Button, Spinner } from '@codeatlasdev/ui';
   import { onMount } from 'svelte';
   import { api } from '$lib/api.js';
   import type { SystemInfo, ConnectionSummary, RequestSummary, Account, EfficiencyStats, EfficiencyView } from '$lib/api.js';
-  import { Badge, StatusDot, Button, EmptyState, Spinner, AccountCredits, Stat } from '$lib/components/index.js';
+  import { Badge, StatusDot, EmptyState, AccountCredits, Stat } from '$lib/components/index.js';
   import { enabledFeatures } from '$lib/efficiency.js';
   import { formatNumber, formatPercent, formatTime } from '$lib/format.js';
   import { connectionStatusLabel, formatCountdown, formatDuration, requestStatusLabel, secondsUntil } from '$lib/status.js';
@@ -63,9 +64,12 @@
     </div>
     {#if !loading && connections.length === 0}
       <div class="page-actions">
-        <Button size="sm" onclick={() => (window.location.href = '/connections')}>
-          <PlusIcon size={14} />{m.connection_add()}
-        </Button>
+        <Button size="sm" href="/connections">
+{#snippet leading()}
+  <PlusIcon size={14} />
+{/snippet}
+{m.connection_add()}
+</Button>
       </div>
     {/if}
   </div>
@@ -73,7 +77,7 @@
     <div class="hero" aria-hidden="true">
       {#each [0, 1, 2, 3] as i (i)}<div class="tile skeleton"></div>{/each}
     </div>
-    <div class="loading"><Spinner size="sm" />{m.common_loading()}</div>
+    <div class="loading"><Spinner size="var(--icon-sm)" />{m.common_loading()}</div>
   {:else if error}
     <p class="error-msg" role="alert">{error}</p>
   {:else if system}

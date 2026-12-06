@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { Button } from '@codeatlasdev/ui';
   import { FlameIcon, RefreshCwIcon } from 'lucide-svelte';
   import type { ConnectionSummary } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
-  import { Button } from '$lib/components/index.js';
+
   import { clock } from '$lib/live.svelte.js';
   import { formatCountdown, secondsUntil } from '$lib/status.js';
 
@@ -44,11 +45,11 @@
           {#if c.failure_count != null}<span class="muted">{m.connection_failures({ n: c.failure_count })}</span>{/if}
         </div>
         <Button
-          variant="outline"
+          variant="outlined" tone="neutral"
           size="sm"
           disabled={resetting[c.id]}
           onclick={() => onReset(c)}
-          ariaLabel={m.pd_cooling_reset_label({ id: c.id })}
+          aria-label={m.pd_cooling_reset_label({ id: c.id })}
         >
           <RefreshCwIcon size={14} aria-hidden="true" />
           {m.connection_reset_cooldown()}

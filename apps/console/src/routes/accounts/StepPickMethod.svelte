@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { Button, Spinner } from '@codeatlasdev/ui';
   import { Check } from 'lucide-svelte';
   import type { LoginMethod } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
-  import { Button, Select, SpendLimitInputs, Spinner } from '$lib/components/index.js';
+  import { Select, SpendLimitInputs } from '$lib/components/index.js';
   import { draftProblems } from '$lib/spend-limits.js';
   import type { Draft } from '$lib/spend-limits.js';
 
@@ -54,7 +55,7 @@
   <Select label={m.acct_provider()} options={providers} bind:value={selected} disabled={busy} />
 
   {#if loadingMethods}
-    <div class="muted status-row"><Spinner size="sm" /> {m.common_loading()}</div>
+    <div class="muted status-row"><Spinner size="var(--icon-sm)" /> {m.common_loading()}</div>
   {:else if methods.length === 0}
     <p class="muted status-row">{m.acct_no_methods()}</p>
   {:else}
@@ -128,11 +129,13 @@
     {/if}
   {/if}
   <div class="dialog-footer">
-    <Button variant="outline" onclick={oncancel}>{m.common_cancel()}</Button>
+    <Button variant="outlined" tone="neutral" onclick={oncancel}>{m.common_cancel()}</Button>
     <Button type="submit" disabled={busy || !method}>
-      {#if busy}<Spinner size="sm" />{/if}
-      {method?.id === 'api_key' ? m.common_save() : m.acct_start()}
-    </Button>
+{#snippet leading()}
+  {#if busy}<Spinner size="var(--icon-sm)" />{/if}
+{/snippet}
+{method?.id === 'api_key' ? m.common_save() : m.acct_start()}
+</Button>
   </div>
 </form>
 

@@ -35,6 +35,8 @@ allow = [
     "OpenSSL",
     "Zlib",
     "CC0-1.0",
+    # webpki-roots (rustls root store) ships Mozilla's root data under CDLA.
+    "CDLA-Permissive-2.0",
 ]
 
 [bans]

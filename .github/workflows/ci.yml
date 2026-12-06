@@ -60,7 +60,8 @@ jobs:
       - run: cargo test --locked --workspace --all-targets
 
   msrv:
-    name: MSRV (${{ env.MSRV }})
+    # Job names cannot read the env context; the version lives in env.MSRV below.
+    name: MSRV
     needs: [fmt, clippy]
     runs-on: ubuntu-24.04
     steps:

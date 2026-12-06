@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from '@codeatlasdev/ui';
   import { untrack } from 'svelte';
   import { toast } from 'svelte-sonner';
   import { api } from '$lib/api.js';
@@ -7,7 +8,6 @@
   import { formatDate, formatUsd } from '$lib/format.js';
   import { draftFrom, emptyDraft, isDirty, limitsOf, toMicrodollars } from '$lib/spend-limits.js';
   import type { Draft } from '$lib/spend-limits.js';
-  import Button from './Button.svelte';
   import ConfirmDeleteDialog from './ConfirmDeleteDialog.svelte';
   import SpendLimitInputs from './SpendLimitInputs.svelte';
 
@@ -116,12 +116,12 @@
 
   <div class="actions">
     <Button size="sm" disabled={!dirty || busy} onclick={save}>{m.spend_save()}</Button>
-    <Button variant="outline" size="sm" disabled={!dirty || busy} onclick={discard}>{m.spend_discard()}</Button>
+    <Button variant="outlined" tone="neutral" size="sm" disabled={!dirty || busy} onclick={discard}>{m.spend_discard()}</Button>
     {#if total}
-      <Button variant="outline" size="sm" disabled={busy} onclick={() => (resetOpen = true)}>{m.spend_reset_total()}</Button>
+      <Button variant="outlined" tone="neutral" size="sm" disabled={busy} onclick={() => (resetOpen = true)}>{m.spend_reset_total()}</Button>
     {/if}
     {#if limits.length > 0}
-      <Button variant="danger" size="sm" disabled={busy} onclick={() => (removeOpen = true)}>{m.spend_remove_all()}</Button>
+      <Button variant="outlined" tone="danger" size="sm" disabled={busy} onclick={() => (removeOpen = true)}>{m.spend_remove_all()}</Button>
     {/if}
   </div>
 

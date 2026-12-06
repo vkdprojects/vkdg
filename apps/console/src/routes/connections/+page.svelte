@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { Button, Spinner } from '@codeatlasdev/ui';
   import { api } from '$lib/api.js';
   import type { ConnectionSummary } from '$lib/api.js';
-  import { AddConnectionDialog, Badge, Button, ConfirmDeleteDialog, ConnectionModelsDialog, EmptyState, Meter, RefreshButton, Spinner, Stat } from '$lib/components/index.js';
+  import { AddConnectionDialog, Badge, ConfirmDeleteDialog, ConnectionModelsDialog, EmptyState, Meter, RefreshButton, Stat } from '$lib/components/index.js';
   import { m } from '$lib/paraglide/messages.js';
   import { formatTime, formatRelativeFrom } from '$lib/format.js';
   import { deleteConnection, syncConnectionModels } from '$lib/connection-actions.js';
@@ -95,7 +96,7 @@
     </div>
     <div class="page-actions">
       <RefreshButton busy={refreshing} onRefresh={load} />
-      <Button variant="primary" size="sm" onclick={() => (dialogOpen = true)}>
+      <Button variant="filled" size="sm" onclick={() => (dialogOpen = true)}>
         <PlusIcon size={14} />
         {m.connection_add()}
       </Button>
@@ -110,7 +111,7 @@
   {/if}
 
   {#if loading}
-    <div class="loading"><Spinner size="sm" /> {m.common_loading()}</div>
+    <div class="loading"><Spinner size="var(--icon-sm)" /> {m.common_loading()}</div>
   {:else if connections.length === 0}
     <EmptyState title={m.connection_empty()} description={m.connection_empty_desc()} />
   {:else}
@@ -170,32 +171,32 @@
           <footer class="conn-actions">
             <span class="sr-only">{m.connection_actions()}</span>
             <Button
-              variant="outline"
+              variant="outlined" tone="neutral"
               size="sm"
               onclick={() => syncModels(conn)}
               disabled={syncingId === conn.id}
-              ariaLabel={`${m.connection_sync_models()} ${conn.id}`}
+              aria-label={`${m.connection_sync_models()} ${conn.id}`}
             >
               <RefreshCwIcon size={14} aria-hidden="true" />
               {m.connection_sync_models()}
             </Button>
             {#if isCooling(conn)}
               <Button
-                variant="outline"
+                variant="outlined" tone="neutral"
                 size="sm"
                 onclick={() => resetCooldown(conn)}
                 disabled={resettingId === conn.id}
-                ariaLabel={`${m.connection_reset_cooldown()} ${conn.id}`}
+                aria-label={`${m.connection_reset_cooldown()} ${conn.id}`}
               >
                 <RefreshCwIcon size={14} aria-hidden="true" />
                 {m.connection_reset_cooldown()}
               </Button>
             {/if}
             <Button
-              variant="danger"
+              variant="outlined" tone="danger"
               size="sm"
               onclick={() => (pendingDelete = conn)}
-              ariaLabel={`${m.connection_delete()} ${conn.id}`}
+              aria-label={`${m.connection_delete()} ${conn.id}`}
             >{m.connection_delete()}</Button>
           </footer>
         </article>

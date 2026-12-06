@@ -18,8 +18,8 @@ async function revealedKey(page: Page): Promise<string> {
   return (await code.textContent())!.trim();
 }
 
-function row(page: Page, name: string) {
-  return page.getByRole('row').filter({ hasText: name });
+function card(page: Page, name: string) {
+  return page.getByRole('listitem').filter({ has: page.getByText(name, { exact: true }) });
 }
 
 /** Click a row action and require the admin call behind it to succeed. */
@@ -44,10 +44,12 @@ test('a key created in the console gates the data plane through its whole life',
 
   const key = await revealedKey(page);
   expect(key).toMatch(/^vkdg_[0-9a-f]{32}$/);
-  await expect(row(page, 'e2e-claude')).toContainText('Active');
-  await expect(row(page, 'e2e-claude')).toContainText('claude-*');
+  const entry = card(page, 'e2e-claude');
+  await expect(entry).toContainText('Active');
+  await entry.getByRole('button', { name: 'Details', exact: true }).click();
+  await expect(entry).toContainText('claude-*');
   // The list shows only the prefix, never the secret.
-  await expect(row(page, 'e2e-claude')).not.toContainText(key);
+  await expect(entry).not.toContainText(key);
 
   // The key works, and only for the models it allows.
   const allowed = await dataPlane(page, key);
@@ -55,11 +57,11 @@ test('a key created in the console gates the data plane through its whole life',
   expect(allowed.body.data.map((m: { id: string }) => m.id)).toEqual(['claude-sonnet-4.5']);
 
   await act(page, 'Disable e2e-claude', /\/keys\/[^/]+\/disable$/);
-  await expect(row(page, 'e2e-claude')).toContainText('Disabled');
+  await expect(entry).toContainText('Disabled');
   expect((await dataPlane(page, key)).status).toBe(401);
 
   await act(page, 'Enable e2e-claude', /\/keys\/[^/]+\/enable$/);
-  await expect(row(page, 'e2e-claude')).toContainText('Active');
+  await expect(entry).toContainText('Active');
   expect((await dataPlane(page, key)).status).toBe(200);
 
   await act(page, 'Regenerate e2e-claude', /\/keys\/[^/]+\/regenerate$/);
@@ -69,7 +71,7 @@ test('a key created in the console gates the data plane through its whole life',
   expect((await dataPlane(page, rotated)).status).toBe(200);
 
   await act(page, 'Revoke e2e-claude', /\/keys\/[^/]+$/);
-  await expect(row(page, 'e2e-claude')).toContainText('Revoked');
+  await expect(entry).toContainText('Revoked');
   expect((await dataPlane(page, rotated)).status).toBe(401);
 });
 
@@ -79,5 +81,5 @@ test('invalid limits are refused in the form, not stored', async ({ page }) => {
   await page.getByLabel('Allowed IPs').fill('192.168.');
   await page.getByRole('button', { name: 'Create key' }).click();
   await expect(page.getByRole('alert').filter({ hasText: 'allowed_ips[0]' })).toBeVisible();
-  await expect(row(page, 'bad-ip')).toHaveCount(0);
+  await expect(card(page, 'bad-ip')).toHaveCount(0);
 });

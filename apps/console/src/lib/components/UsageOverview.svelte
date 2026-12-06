@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Card } from '@codeatlasdev/ui';
   import type { Account } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
   import { formatRelativeTime } from '$lib/format.js';
@@ -6,7 +7,6 @@
   import { usageLabels } from '$lib/usage-labels.js';
   import Meter from './Meter.svelte';
   import Badge from './Badge.svelte';
-  import Card from './Card.svelte';
 
   /**
    * Every metered account side by side — one row per account, one bar per
@@ -29,7 +29,7 @@
 </script>
 
 {#if rows.length > 0}
-  <Card padding="0">
+  <Card flush material="glass">
     <section class="overview" data-testid="usage-overview">
       <header class="head">
         <h2>{m.usage_overview_title()}</h2>

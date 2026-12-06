@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Button, Input } from '$lib/components/index.js';
+  import { Button, TextField } from '@codeatlasdev/ui';
+
   import { ArrowRight, ArrowLeft } from 'lucide-svelte';
   import { m } from '$lib/paraglide/messages.js';
   import StepShell from './StepShell.svelte';
@@ -27,7 +28,7 @@
   {/snippet}
 
   <div class="form-group">
-    <Input
+    <TextField
       label={m.setup_api_key_label()}
       type="password"
       placeholder="sk-..."
@@ -38,7 +39,7 @@
   </div>
 
   {#snippet actions()}
-    <Button variant="ghost" onclick={onback}>
+    <Button variant="ghost" tone="neutral" onclick={onback}>
       <ArrowLeft size={14} /> {m.common_back()}
     </Button>
     <Button disabled={apiKey.trim().length === 0} onclick={ontest}>

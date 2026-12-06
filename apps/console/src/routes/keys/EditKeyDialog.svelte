@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { Button } from '@codeatlasdev/ui';
   import { api } from '$lib/api.js';
   import type { ClientKey, KeyPatch } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
-  import { Button } from '$lib/components/index.js';
+
   import { Dialog } from 'bits-ui';
   import { XIcon } from 'lucide-svelte';
   import { toast } from 'svelte-sonner';
@@ -135,7 +136,7 @@
         {/if}
 
         <div class="dialog-footer">
-          <Button variant="outline" onclick={() => (open = false)}>{m.common_cancel()}</Button>
+          <Button variant="outlined" tone="neutral" onclick={() => (open = false)}>{m.common_cancel()}</Button>
           <Button type="submit" disabled={editSaving}>{m.common_save()}</Button>
         </div>
       </form>

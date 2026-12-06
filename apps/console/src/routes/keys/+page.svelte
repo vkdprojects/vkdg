@@ -1,9 +1,10 @@
 <script lang="ts">
+  import { Spinner } from '@codeatlasdev/ui';
   import { onMount } from 'svelte';
   import { api } from '$lib/api.js';
   import type { ClientKey, CreatedKey } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
-  import { EmptyState, Spinner } from '$lib/components/index.js';
+  import { EmptyState } from '$lib/components/index.js';
   import { toast } from 'svelte-sonner';
   import ClaudeCodeSetup from './ClaudeCodeSetup.svelte';
   import CreateKeyForm from './CreateKeyForm.svelte';
@@ -105,7 +106,7 @@
       </div>
       <div class="panel-body">
         {#if loading}
-          <div class="loading"><Spinner size="sm" /> {m.common_loading()}</div>
+          <div class="loading"><Spinner size="var(--icon-sm)" /> {m.common_loading()}</div>
         {:else if keys.length === 0}
           <EmptyState title={m.key_empty()} description={m.key_empty_desc()} />
         {:else}

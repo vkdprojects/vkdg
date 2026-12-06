@@ -1,11 +1,12 @@
 <script lang="ts">
+  import { Button, Spinner, TextField } from '@codeatlasdev/ui';
   import { toast } from 'svelte-sonner';
   import { api } from '$lib/api.js';
   import type { Account, ConnectionPatch, ConnectionSummary, ConnectionTestResult } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
   import { formatDateTime } from '$lib/format.js';
   import { connectionStatusLabel } from '$lib/status.js';
-  import { Badge, Button, Input, Spinner, StatusDot } from '$lib/components/index.js';
+  import { Badge, StatusDot } from '$lib/components/index.js';
 
   interface Props {
     account: Account;
@@ -118,8 +119,8 @@
   {#if connections.length === 0}
     <div class="idle">
       <span class="idle-note">{m.routing_idle()}</span>
-      <Button variant="outline" size="sm" disabled={enabling} onclick={enable} ariaLabel={`${m.routing_enable()} ${account.label}`}>
-        {#if enabling}<Spinner size="sm" />{:else}{m.routing_enable()}{/if}
+      <Button variant="outlined" tone="neutral" size="sm" disabled={enabling} onclick={enable} aria-label={`${m.routing_enable()} ${account.label}`}>
+        {#if enabling}<Spinner size="var(--icon-sm)" />{:else}{m.routing_enable()}{/if}
       </Button>
     </div>
   {:else}
@@ -145,18 +146,18 @@
           {/if}
         </div>
 
-        <Input
+        <TextField
           id={`routing-${c.id}-models`}
           label={m.connection_models()}
           bind:value={() => edit?.models ?? c.models.join(', '), (v) => setEdit(c.id, 'models', v)}
-          hint={m.routing_models_hint()}
+          description={m.routing_models_hint()}
           error={d.errors.models}
           disabled={saving === c.id}
           autocomplete="off"
         />
 
         <div class="numbers">
-          <Input
+          <TextField
             id={`routing-${c.id}-weight`}
             type="number"
             min={1}
@@ -165,7 +166,7 @@
             error={d.errors.weight}
             disabled={saving === c.id}
           />
-          <Input
+          <TextField
             id={`routing-${c.id}-max`}
             type="number"
             min={1}
@@ -184,15 +185,15 @@
               </span>
             {/if}
           </span>
-          <Button variant="outline" size="sm" disabled={testing === c.id} onclick={() => test(c.id)}>
-            {#if testing === c.id}<Spinner size="sm" />{:else}{m.connection_test()}{/if}
+          <Button variant="outlined" tone="neutral" size="sm" disabled={testing === c.id} onclick={() => test(c.id)}>
+            {#if testing === c.id}<Spinner size="var(--icon-sm)" />{:else}{m.connection_test()}{/if}
           </Button>
           <Button
             type="submit"
             size="sm"
             disabled={saving === c.id || Object.keys(d.patch).length === 0 || !!(d.errors.models || d.errors.weight || d.errors.maxConcurrent)}
           >
-            {#if saving === c.id}<Spinner size="sm" />{:else}{m.common_save()}{/if}
+            {#if saving === c.id}<Spinner size="var(--icon-sm)" />{:else}{m.common_save()}{/if}
           </Button>
         </div>
       </form>

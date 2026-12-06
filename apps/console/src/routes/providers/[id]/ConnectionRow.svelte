@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { Button, Spinner } from '@codeatlasdev/ui';
   import { RefreshCwIcon, Trash2Icon, ZapIcon } from 'lucide-svelte';
   import type { Account, ConnectionSummary, ConnectionTestResult } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
-  import { Badge, Button, Meter, Spinner, SpendLimitLine, StatusDot } from '$lib/components/index.js';
+  import { Badge, Meter, SpendLimitLine, StatusDot } from '$lib/components/index.js';
   import { connectionStatusLabel } from '$lib/status.js';
 
   interface Props {
@@ -52,16 +53,16 @@
         </span>
       {/if}
     </span>
-    <Button variant="outline" size="sm" disabled={testing} onclick={() => onTest(c)} ariaLabel={m.pd_test_label({ id: c.id })}>
-      {#if testing}<Spinner size="sm" />{:else}<ZapIcon size={14} aria-hidden="true" />{/if}
+    <Button variant="outlined" tone="neutral" size="sm" disabled={testing} onclick={() => onTest(c)} aria-label={m.pd_test_label({ id: c.id })}>
+      {#if testing}<Spinner size="var(--icon-sm)" />{:else}<ZapIcon size={14} aria-hidden="true" />{/if}
       {m.connection_test()}
     </Button>
     <span class="secondary-actions actions-row">
-      <Button variant="outline" size="sm" disabled={syncing} onclick={() => onSync(c)} ariaLabel={m.pd_sync_label({ id: c.id })}>
-        {#if syncing}<Spinner size="sm" />{:else}<RefreshCwIcon size={14} aria-hidden="true" />{/if}
+      <Button variant="outlined" tone="neutral" size="sm" disabled={syncing} onclick={() => onSync(c)} aria-label={m.pd_sync_label({ id: c.id })}>
+        {#if syncing}<Spinner size="var(--icon-sm)" />{:else}<RefreshCwIcon size={14} aria-hidden="true" />{/if}
         {m.connection_sync_models()}
       </Button>
-      <Button variant="danger" size="sm" onclick={() => onDelete(c)} ariaLabel={m.pd_delete_label({ id: c.id })}>
+      <Button variant="outlined" tone="danger" size="sm" onclick={() => onDelete(c)} aria-label={m.pd_delete_label({ id: c.id })}>
         <Trash2Icon size={14} aria-hidden="true" /> {m.connection_delete()}
       </Button>
     </span>

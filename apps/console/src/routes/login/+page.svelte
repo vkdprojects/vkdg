@@ -3,7 +3,7 @@
   import { goto } from '$app/navigation';
   import { api } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
-  import { Button, Spinner } from '$lib/components/index.js';
+  import { Button, Spinner, TextField } from '@codeatlasdev/ui';
 
   // `token`: first run, sign in with the bootstrap token.
   // `password`: a console password exists; the token no longer works.
@@ -74,11 +74,9 @@
       {/if}
       {#if mode !== 'loading'}
         <form onsubmit={submit}>
-          <label for="secret">
-            {mode === 'token' ? m.login_token_label() : mode === 'set' ? m.login_new_password_label() : m.login_password_label()}
-          </label>
-          <input
+          <TextField
             id="secret"
+            label={mode === 'token' ? m.login_token_label() : mode === 'set' ? m.login_new_password_label() : m.login_password_label()}
             type="password"
             name={mode === 'token' ? 'token' : 'password'}
             required
@@ -88,9 +86,9 @@
             aria-describedby={error ? 'login-error' : undefined}
           />
           {#if mode === 'set'}
-            <label for="confirm">{m.login_confirm_password_label()}</label>
-            <input
+            <TextField
               id="confirm"
+              label={m.login_confirm_password_label()}
               type="password"
               name="confirm"
               required
@@ -102,12 +100,12 @@
           {#if error}
             <p id="login-error" class="error-msg" role="alert">{error}</p>
           {/if}
-          <Button type="submit" size="lg" disabled={loading}>
+          <Button type="submit" size="lg" fullWidth disabled={loading}>
             {loading ? m.login_busy() : mode === 'set' ? m.login_set_submit() : m.login_submit()}
           </Button>
         </form>
       {:else}
-        <div class="loading-row"><Spinner size="sm" /> {m.common_loading()}</div>
+        <div class="loading-row"><Spinner size="var(--icon-sm)" aria-hidden="true" /> {m.common_loading()}</div>
       {/if}
     </div>
   </main>
@@ -202,10 +200,6 @@
     gap: var(--space-3);
   }
 
-  input {
-    min-height: var(--control-h-lg);
-  }
-
   .error-msg {
     margin: 0;
     padding: var(--space-2) var(--space-3);
@@ -224,16 +218,10 @@
     padding: var(--space-3) 0;
   }
 
-  :global(form button[type='submit']) {
-    margin-top: var(--space-1);
-    width: 100%;
-  }
-
   @media (max-width: 999px) {
-    /* Fox owns the top; card docks to the bottom like a sheet. */
-    .login-shell { align-items: end; padding-bottom: max(var(--space-5), env(safe-area-inset-bottom)); }
+    .login-shell { padding-bottom: max(var(--space-5), env(safe-area-inset-bottom)); }
     .hero {
-      height: 62%; object-position: 50% 40%;
+      height: 52%; object-position: 50% 40%;
       /* melt the render's bottom edge into the background: no horizontal seam */
       mask-image: linear-gradient(180deg, var(--bg-base) 55%, transparent 100%);
       -webkit-mask-image: linear-gradient(180deg, var(--bg-base) 55%, transparent 100%);

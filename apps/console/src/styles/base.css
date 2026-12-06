@@ -3,7 +3,6 @@
 * { box-sizing: border-box; }
 html, body { height: 100%; }
 html {
-  font-size: clamp(14px, 12px + 0.28vw, 19px);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -11,7 +10,7 @@ body {
   margin: 0;
   font-family: var(--font-sans);
   font-feature-settings: "ss01", "cv11";
-  font-size: 1rem;
+  font-size: var(--ca-font-size-body1);
   line-height: var(--leading);
   color: var(--text-1);
   background-color: var(--bg-base);

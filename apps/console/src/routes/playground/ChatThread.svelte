@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Button, EmptyState, Spinner, Stat } from '$lib/components/index.js';
+  import { Button, Spinner } from '@codeatlasdev/ui';
+  import { EmptyState, Stat } from '$lib/components/index.js';
   import { m } from '$lib/paraglide/messages.js';
   import { SendHorizonal } from 'lucide-svelte';
 
@@ -54,7 +55,7 @@
         <div class="bubble-row assistant">
           <div class="bubble bubble-assistant">
             {#if sending && !response}
-              <div class="loading-hint"><Spinner size="sm" /> {m.playground_waiting()}</div>
+              <div class="loading-hint"><Spinner size="var(--icon-sm)" /> {m.playground_waiting()}</div>
             {:else}
               <pre class="response-text">{response}<span class="cursor" class:visible={sending}>▌</span></pre>
             {/if}
@@ -89,12 +90,12 @@
       required
     ></textarea>
     <Button
-      variant="primary"
+      variant="filled"
       size="md"
       disabled={sending || !userMessage.trim()}
       onclick={onsend}
     >
-      {#if sending}<Spinner size="sm" />{/if}
+      {#if sending}<Spinner size="var(--icon-sm)" />{/if}
       {m.playground_send()}
       {#if !sending}<SendHorizonal size={14} aria-hidden="true" />{/if}
     </Button>
@@ -230,8 +231,6 @@
     border-radius: var(--radius);
     font-size: var(--text-base);
   }
-
-  .composer :global(.btn) { min-height: var(--control-h); }
 
   @media (max-width: 900px) {
     .chat { height: auto; min-height: 0; max-height: none; }

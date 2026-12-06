@@ -1,9 +1,10 @@
 <script lang="ts">
+  import { Button } from '@codeatlasdev/ui';
   import { RefreshCwIcon, Trash2Icon } from 'lucide-svelte';
   import type { Account, ConnectionSummary } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
   import { formatDateTime, formatRelativeFrom } from '$lib/format.js';
-  import { AccountCredits, Badge, Button } from '$lib/components/index.js';
+  import { AccountCredits, Badge } from '$lib/components/index.js';
   import { clock } from '$lib/live.svelte.js';
   import AccountRouting from '../../accounts/AccountRouting.svelte';
 
@@ -57,19 +58,19 @@
 
   <footer class="actions-row account-actions">
     <Button
-      variant={a.status === 'needs_login' ? 'primary' : 'outline'}
+      variant={a.status === 'needs_login' ? 'filled' : 'outlined'} tone="neutral"
       size="sm"
       onclick={() => onConnect(a.id)}
-      ariaLabel={m.pd_account_reconnect_label({ label: a.label })}
+      aria-label={m.pd_account_reconnect_label({ label: a.label })}
     >
       <RefreshCwIcon size={14} aria-hidden="true" /> {m.acct_reauth()}
     </Button>
     <Button
-      variant="danger"
+      variant="outlined" tone="danger"
       size="sm"
       disabled={deleting}
       onclick={() => onDelete(a)}
-      ariaLabel={m.pd_account_delete_label({ label: a.label })}
+      aria-label={m.pd_account_delete_label({ label: a.label })}
     >
       <Trash2Icon size={14} aria-hidden="true" /> {m.acct_delete()}
     </Button>

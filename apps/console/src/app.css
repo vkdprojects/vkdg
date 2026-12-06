@@ -9,7 +9,7 @@
 @import "@fontsource-variable/doto";
 
 @import "./styles/tokens.css";
-@import "./styles/base.css";
+@import "./styles/base.css" layer(ca.vkdg-base);
 @import "./styles/components.css";
 
 @theme inline {

@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Button } from '$lib/components/index.js';
+  import { Button } from '@codeatlasdev/ui';
+
   import { Zap, ArrowRight } from 'lucide-svelte';
   import { m } from '$lib/paraglide/messages.js';
   import StepShell from './StepShell.svelte';

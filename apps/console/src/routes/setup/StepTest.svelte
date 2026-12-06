@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Button, Spinner } from '$lib/components/index.js';
+  import { Button, Spinner } from '@codeatlasdev/ui';
+
   import { ArrowRight, CheckCircle2 } from 'lucide-svelte';
   import { m } from '$lib/paraglide/messages.js';
   import StepShell from './StepShell.svelte';
@@ -14,7 +15,7 @@
 
 <StepShell variant="center">
   {#if testing}
-    <Spinner size="lg" />
+    <Spinner size="var(--icon-xl)" />
     <p class="testing-label">{m.setup_testing_connection()}</p>
   {:else}
     <div class="success-icon">

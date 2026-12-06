@@ -78,6 +78,7 @@ impl ProviderAdapter for OpenAIAdapter {
                     headers,
                     body,
                     is_streaming: req.stream,
+                    request_gzip: false,
                 })
             }
             Operation::ImageGenerate(req) => {
@@ -89,6 +90,7 @@ impl ProviderAdapter for OpenAIAdapter {
                     headers,
                     body,
                     is_streaming: false,
+                    request_gzip: false,
                 })
             }
             Operation::ImageEdit(_) => Err(ProviderError::UnsupportedOperation),
@@ -101,6 +103,7 @@ impl ProviderAdapter for OpenAIAdapter {
                     headers,
                     body,
                     is_streaming: false,
+                    request_gzip: false,
                 })
             }
             _ => Err(ProviderError::UnsupportedOperation),

@@ -17,6 +17,8 @@ use vkdg_provider_sdk::{
 mod catalog;
 #[cfg(all(test, target_os = "linux"))]
 mod fixture;
+#[cfg(test)]
+mod request_tests;
 mod usage;
 
 pub struct ClaudeCodeAdapter;
@@ -98,6 +100,7 @@ impl ProviderAdapter for ClaudeCodeAdapter {
         );
 
         Ok(PreparedRequest {
+            request_gzip: vkdg_provider_sdk::anthropic_messages::supports_request_gzip(&url),
             url,
             headers,
             body,

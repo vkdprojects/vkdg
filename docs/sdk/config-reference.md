@@ -301,11 +301,31 @@ gzip -c request.json | curl -sS http://localhost:8080/v1/messages \
   -H "x-api-key: $VKDG_KEY" --data-binary @-
 ```
 
-This saves upload bandwidth and latency. It does not change what a provider bills: providers charge for tokens, so a compressed request costs what the same request costs uncompressed. The gateway does not compress what it sends to providers, or the SSE responses it streams back.
+This saves upload bandwidth and latency. It does not change what a provider bills: providers charge for tokens, so a compressed request costs what the same request costs uncompressed. SSE responses remain uncompressed.
 
 Request history records `request_encoding`, `request_wire_bytes` and `request_decoded_bytes` for a request that arrived encoded. The gateway counts both sizes from the bytes it read and decoded; neither comes from a client header.
 
 Limitation: a client with a valid key can still send a few kilobytes that decode to the full `max_body_bytes` (32 MiB by default), and each such request holds that memory while it is decoded. Lower `max_body_bytes` if that matters.
+
+### Gzip from VKDG to Anthropic
+
+VKDG compresses request bodies for Anthropic API and Claude Code connections targeting
+`https://api.anthropic.com/v1/messages`. This works even when the client sends an uncompressed
+request to VKDG. Custom compatible endpoints and other providers remain unchanged.
+
+Bodies smaller than 1 KiB, already encoded bodies, and bodies that do not shrink stay
+uncompressed. Larger bodies use fast gzip; bodies over 64 KiB compress on the blocking pool.
+The original JSON, token usage, prompt-cache breakpoints and response stream are unchanged.
+
+An explicit HTTP `415` rejection triggers one retry without compression on the same
+account and source address. No compression fallback occurs on other errors or transport
+failures. Set `VKDG_UPSTREAM_GZIP=0` on the gateway process and restart it to disable outbound
+gzip. The switch is read at startup, not on configuration reload.
+
+Debug logs with event `upstream_request_gzip` report original bytes, sent bytes, saved bytes
+and compression time, without prompts or credentials. These are network savings, not token
+or dollar savings. Request-history `request_*` encoding fields describe the client upload
+only, not this independent outbound compression.
 
 ---
 

@@ -132,6 +132,7 @@ impl ProviderAdapter for AnthropicAdapter {
         }
 
         Ok(PreparedRequest {
+            request_gzip: vkdg_provider_sdk::anthropic_messages::supports_request_gzip(&url),
             url,
             headers,
             body,
@@ -410,7 +411,7 @@ mod prepare_tests {
     use super::*;
     use vkdg_connections::AuthKind;
 
-    fn url_for(provider: ProviderKind) -> Result<String, ProviderError> {
+    fn prepare_for(provider: ProviderKind) -> Result<PreparedRequest, ProviderError> {
         let config = ConnectionConfig {
             id: vkdg_core::ConnectionId("c".into()),
             provider,
@@ -425,12 +426,10 @@ mod prepare_tests {
             capabilities: vkdg_operations::CapabilitySet::default(),
         };
         let op = Operation::Conversation(ConversationRequest {
-            model: "claude-sonnet-4-6".into(),
+            model: "claude-sonnet-5-5".into(),
             ..Default::default()
         });
-        AnthropicAdapter
-            .prepare(&op, &config, &Credential::bearer("k"))
-            .map(|prepared| prepared.url)
+        AnthropicAdapter.prepare(&op, &config, &Credential::bearer("k"))
     }
 
     // Defeat: the key sent to a host the connection did not name (another
@@ -438,14 +437,21 @@ mod prepare_tests {
     // base URL ends in `/`.
     #[test]
     fn the_key_goes_only_to_the_host_the_connection_names() {
+        let official = prepare_for(ProviderKind::Anthropic).unwrap();
+        assert_eq!(official.url, "https://api.anthropic.com/v1/messages");
+        assert_eq!(official.headers["x-api-key"], "k");
+        assert!(official.request_gzip);
         assert_eq!(
-            url_for(ProviderKind::Anthropic).unwrap(),
-            "https://api.anthropic.com/v1/messages"
+            serde_json::from_slice::<serde_json::Value>(&official.body).unwrap()["model"],
+            "claude-sonnet-5-5"
         );
-        let proxy = ProviderKind::AnthropicCompat {
+        let proxy = prepare_for(ProviderKind::AnthropicCompat {
             base_url: "https://proxy.example/".into(),
-        };
-        assert_eq!(url_for(proxy).unwrap(), "https://proxy.example/v1/messages");
+        })
+        .unwrap();
+        assert_eq!(proxy.url, "https://proxy.example/v1/messages");
+        assert_eq!(proxy.headers["x-api-key"], "k");
+        assert!(!proxy.request_gzip);
         for foreign in [
             ProviderKind::OpenAI,
             ProviderKind::Google,
@@ -453,7 +459,10 @@ mod prepare_tests {
                 base_url: "https://other.example".into(),
             },
         ] {
-            assert!(matches!(url_for(foreign), Err(ProviderError::Config(_))));
+            assert!(matches!(
+                prepare_for(foreign),
+                Err(ProviderError::Config(_))
+            ));
         }
     }
 }

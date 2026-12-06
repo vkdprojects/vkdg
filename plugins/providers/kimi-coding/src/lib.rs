@@ -84,6 +84,7 @@ impl ProviderAdapter for KimiCodingAdapter {
             headers,
             body,
             is_streaming: req.stream,
+            request_gzip: false,
         })
     }
 }

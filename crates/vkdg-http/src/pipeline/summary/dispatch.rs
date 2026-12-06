@@ -2,7 +2,7 @@
 //!
 //! It runs on the gateway's own routing, catalog, credential, adapter and HTTP pieces and
 //! deliberately not through `run_conversation_pipeline`: nothing a client request gets (response
-//! cache, dedup, compression, compaction, memory, the global system prompt) is applied to it, so
+//! cache, dedup, context compression, compaction, memory, the global system prompt) is applied to it, so
 //! a summary can never trigger another summary. Routing eligibility, tier hints, route hooks,
 //! cooldowns and failover are the ones normal traffic uses; no tier is bypassed.
 

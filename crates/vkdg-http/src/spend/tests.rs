@@ -430,6 +430,7 @@ impl ProviderAdapter for Priced {
             headers: http::HeaderMap::new(),
             body: Bytes::new(),
             is_streaming: false,
+            request_gzip: false,
         })
     }
     fn prices(&self) -> &[ModelPrice] {
@@ -461,6 +462,7 @@ impl ProviderAdapter for Unpriced {
             headers: http::HeaderMap::new(),
             body: Bytes::new(),
             is_streaming: false,
+            request_gzip: false,
         })
     }
 }

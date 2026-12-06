@@ -7,7 +7,10 @@
 
 mod blocks;
 mod cache_policy;
+mod request_gzip;
 mod thinking;
+
+pub use request_gzip::supports_request_gzip;
 
 use bytes::Bytes;
 use serde_json::{json, Map, Value};

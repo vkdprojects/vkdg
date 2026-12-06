@@ -7,6 +7,11 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Outbound Anthropic gzip:** Anthropic API and Claude Code requests to the official Messages
+  endpoint use fast gzip when a body of at least 1 KiB shrinks. Large bodies compress off the
+  async workers. An explicit 415 gets one identity retry; other failures never trigger a
+  compression replay. `VKDG_UPSTREAM_GZIP=0` disables it at startup. Custom endpoints and SSE
+  responses stay unchanged. This reduces network bytes, not billed tokens.
 - **Auditable input estimates:** request history separates the original byte-based estimate,
   a bounded prediction calibrated from earlier responses for the same client, connection and
   model, and the input tokens the provider actually reported. Calibration never replaces billed
@@ -29,8 +34,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
   after at most one limit of memory. Bodies over 64 KiB decode on the blocking pool. Request
   history records `request_encoding`, `request_wire_bytes` and `request_decoded_bytes` for
   requests that arrived encoded. This saves upload bandwidth and latency only: providers bill
-  tokens, so a request costs the same compressed or not. The gateway does not compress what it
-  sends to providers, or SSE responses.
+  tokens, so a request costs the same compressed or not. SSE responses stay uncompressed.
 - **Per-connection spend limits (opt-in):** `spend_limits` on a connection is a list of up to five
   limits, one per period: `hour`, `day`, `week` and `month` (rolling windows of 60 minutes, 24 hours,
   7 days and 30 days, not calendar periods) and `total` (everything counted since the limit was set or

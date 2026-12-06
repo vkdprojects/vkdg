@@ -1613,6 +1613,7 @@ mod tests {
                 headers: http::HeaderMap::new(),
                 body: Bytes::new(),
                 is_streaming: false,
+                request_gzip: false,
             })
         }
     }

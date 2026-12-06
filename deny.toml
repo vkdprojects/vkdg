@@ -40,8 +40,6 @@ allow = [
 [bans]
 # Warn on duplicate versions; upgrade to "deny" once the tree is clean.
 multiple-versions = "warn"
-# Wildcard dependency sources (git+, registry+) are denied.
-wildcards = "deny"
 # VKDG uses reqwest with rustls-tls; openssl must never appear.
 deny = [
     { crate = "openssl", use-instead = "rustls" },

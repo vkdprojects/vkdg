@@ -18,8 +18,9 @@ linker = "x86_64-w64-mingw32-gcc"
 
 # ── Linux ─────────────────────────────────────────────────────────────────────
 [target.x86_64-unknown-linux-gnu]
-# mold: install via `sudo apt install mold` or `brew install mold`
-# Falls back to system linker if mold is not installed.
+# mold is REQUIRED on Linux: gcc has no fallback when it is absent, so a
+# machine without mold fails every link with "collect2: fatal error:
+# cannot find ld". CI installs it (ci.yml); Arch: pacman -S mold.
 rustflags = ["-C", "link-arg=-fuse-ld=mold"]
 
 [target.aarch64-unknown-linux-gnu]

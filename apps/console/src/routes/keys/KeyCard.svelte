@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { Button } from '@codeatlasdev/ui';
   import type { ClientKey } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
-  import { Badge, Button, Meter } from '$lib/components/index.js';
+  import { Badge, Meter } from '$lib/components/index.js';
   import { formatNumber, formatDateTime } from '$lib/format.js';
   import { humanizeDate, keyStatusLabels } from './keyLimits.js';
 
@@ -99,14 +100,14 @@
     </button>
     <span class="spacer"></span>
     {#if k.status !== 'revoked'}
-      <Button variant="outline" size="sm" onclick={onedit} ariaLabel={`${m.key_edit()} ${k.name}`}>{m.key_edit()}</Button>
-      <Button variant="outline" size="sm" disabled={busy} onclick={onregenerate} ariaLabel={`${m.key_regenerate()} ${k.name}`}>{m.key_regenerate()}</Button>
+      <Button variant="outlined" tone="neutral" size="sm" onclick={onedit} aria-label={`${m.key_edit()} ${k.name}`}>{m.key_edit()}</Button>
+      <Button variant="outlined" tone="neutral" size="sm" disabled={busy} onclick={onregenerate} aria-label={`${m.key_regenerate()} ${k.name}`}>{m.key_regenerate()}</Button>
       {#if k.status === 'disabled'}
-        <Button variant="outline" size="sm" disabled={busy} onclick={ontoggledisabled} ariaLabel={`${m.key_enable()} ${k.name}`}>{m.key_enable()}</Button>
+        <Button variant="outlined" tone="neutral" size="sm" disabled={busy} onclick={ontoggledisabled} aria-label={`${m.key_enable()} ${k.name}`}>{m.key_enable()}</Button>
       {:else}
-        <Button variant="ghost" size="sm" disabled={busy} onclick={ontoggledisabled} ariaLabel={`${m.key_disable()} ${k.name}`}>{m.key_disable()}</Button>
+        <Button variant="ghost" tone="neutral" size="sm" disabled={busy} onclick={ontoggledisabled} aria-label={`${m.key_disable()} ${k.name}`}>{m.key_disable()}</Button>
       {/if}
-      <Button variant="danger" size="sm" onclick={onrevoke} ariaLabel={`${m.key_revoke()} ${k.name}`}>{m.key_revoke()}</Button>
+      <Button variant="outlined" tone="danger" size="sm" onclick={onrevoke} aria-label={`${m.key_revoke()} ${k.name}`}>{m.key_revoke()}</Button>
     {/if}
   </div>
 </li>

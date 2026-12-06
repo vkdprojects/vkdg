@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { Button } from '@codeatlasdev/ui';
   import { toast } from 'svelte-sonner';
   import { api } from '$lib/api.js';
-  import { Button, ConfirmDeleteDialog, Select } from '$lib/components/index.js';
+  import { ConfirmDeleteDialog, Select } from '$lib/components/index.js';
   import { formatNumber } from '$lib/format.js';
   import { m } from '$lib/paraglide/messages.js';
 
@@ -46,7 +47,7 @@
     <p class="note">{m.eff_invalidate_desc()}</p>
     <div class="row">
       <Select id="eff-tenant" label={m.eff_invalidate_tenant()} {options} bind:value={tenant} disabled={!usable || busy} />
-      <Button variant="outline" disabled={!usable || busy} onclick={() => (confirming = true)}>
+      <Button variant="outlined" tone="neutral" disabled={!usable || busy} onclick={() => (confirming = true)}>
         {m.eff_invalidate_action()}
       </Button>
     </div>

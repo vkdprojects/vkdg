@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { TextField } from '@codeatlasdev/ui';
   import type { SpendLimitState, SpendPeriod, SpendTotal } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
   import { formatDate, formatRelativeTime, formatUsd } from '$lib/format.js';
@@ -6,7 +7,6 @@
   import { PERIODS, byPeriod, capShare, capState, draftProblems, resetsIn, toMicrodollars } from '$lib/spend-limits.js';
   import type { Draft } from '$lib/spend-limits.js';
   import Badge from './Badge.svelte';
-  import Input from './Input.svelte';
   import Meter from './Meter.svelte';
 
   /**
@@ -63,7 +63,7 @@
       </div>
 
       {#if draft[period].on}
-        <Input
+        <TextField
           id={`${idPrefix}-${period}`}
           label={m.spend_amount_label()}
           bind:value={draft[period].usd}

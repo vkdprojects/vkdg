@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { Button } from '@codeatlasdev/ui';
   import { api } from '$lib/api.js';
   import type { CreatedKey, KeyLimits, KeyScope } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
-  import { Button } from '$lib/components/index.js';
+
   import { splitList } from './keyLimits.js';
 
   interface Props {

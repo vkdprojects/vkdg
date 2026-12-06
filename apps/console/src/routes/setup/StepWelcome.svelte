@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Button } from '$lib/components/index.js';
+  import { Button } from '@codeatlasdev/ui';
+
   import { Zap, ArrowRight } from 'lucide-svelte';
   import { m } from '$lib/paraglide/messages.js';
   import StepShell from './StepShell.svelte';
@@ -19,7 +20,10 @@
   {/snippet}
   {#snippet sub()}{m.setup_welcome_sub()}{/snippet}
   <Button size="lg" onclick={onstart}>
-    {m.setup_get_started()} <ArrowRight size={15} />
+    {m.setup_get_started()}
+    {#snippet trailing()}
+      <ArrowRight size={15} />
+    {/snippet}
   </Button>
 </StepShell>
 

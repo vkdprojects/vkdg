@@ -7,6 +7,8 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Console controls:** buttons, text fields, cards, badges and loading indicators use CodeAtlas
+  UI 5. The mobile sign-in form no longer sits at the bottom of the screen.
 - **Outbound Anthropic gzip:** Anthropic API and Claude Code requests to the official Messages
   endpoint use fast gzip when a body of at least 1 KiB shrinks. Large bodies compress off the
   async workers. An explicit 415 gets one identity retry; other failures never trigger a

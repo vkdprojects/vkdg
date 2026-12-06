@@ -1,9 +1,10 @@
 <script lang="ts">
+  import { Button } from '@codeatlasdev/ui';
   import { onMount } from 'svelte';
   import { api } from '$lib/api.js';
   import type { RouteSummary, RoutePreview } from '$lib/api.js';
   import { m } from '$lib/paraglide/messages.js';
-  import { Badge, Button, EmptyState, PageCount, SkeletonRows } from '$lib/components/index.js';
+  import { Badge, EmptyState, PageCount, SkeletonRows } from '$lib/components/index.js';
   import { routeStrategyHint, routeStrategyLabel } from '$lib/status.js';
   import { toast } from 'svelte-sonner';
 
@@ -58,7 +59,7 @@
           {m.route_preview_model_label()}
           <input type="text" bind:value={previewModel} placeholder="e.g. claude-3-5-sonnet-20241022" />
         </label>
-        <Button type="submit" disabled={previewing}>{m.route_preview_button()}</Button>
+        <Button type="submit" class="preview-action" disabled={previewing}>{m.route_preview_button()}</Button>
       </form>
 
       {#if previewError}
@@ -141,12 +142,8 @@
     min-width: 0;
   }
 
-  .preview-form :global(.btn) {
-    min-height: var(--control-h);
-  }
-
   @media (max-width: 480px) {
-    .preview-form :global(.btn) {
+    .preview-form :global(.preview-action) {
       width: 100%;
     }
   }

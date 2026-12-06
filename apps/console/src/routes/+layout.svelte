@@ -1,10 +1,12 @@
 <script lang="ts">
   import '../app.css';
-  import type { Snippet } from 'svelte';
+  import '@codeatlasdev/ui/styles/core.css';
+  import { onMount, type Snippet } from 'svelte';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import { m } from '$lib/paraglide/messages.js';
-    import { Toaster } from 'svelte-sonner';
+  import { colorScheme } from '@codeatlasdev/ui';
+  import { Toaster } from 'svelte-sonner';
   import { Home, Combine, Route, List, Gamepad2, Key, Settings, Puzzle, LayoutGrid, Cable, Users, Gauge, PanelLeft, Menu, Zap } from 'lucide-svelte';
   import { Logo, StatusDot, UserMenu } from '$lib/components/index.js';
   import { api } from '$lib/api.js';
@@ -41,14 +43,8 @@
     peeking = false;
   }
 
-  let theme = $state<'dark' | 'light'>(
-    typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light' ? 'light' : 'dark',
-  );
-  function setTheme(next: 'dark' | 'light') {
-    theme = next;
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem('vkdg.theme', theme);
-  }
+  const theme = $derived(colorScheme.resolved);
+  onMount(() => colorScheme.init());
 
   // Mobile: off-canvas drawer, closed on every navigation.
   let drawerOpen = $state(false);
@@ -118,7 +114,7 @@
 </script>
 
 {#if isPublic || !user}
-  <main class="main public">{#if isPublic}{@render children()}{/if}</main>
+  {#if isPublic}{@render children()}{/if}
 {:else}
   <div class="shell" class:collapsed class:drawer-open={drawerOpen}>
     <button type="button" class="scrim" aria-label={m.shell_collapse_nav()} onclick={() => (drawerOpen = false)}></button>
@@ -166,7 +162,7 @@
           <UserMenu
             role={user.role}
             {theme}
-            onThemeChange={setTheme}
+            onThemeChange={colorScheme.setPreference}
             onSignOut={signOut}
             compact={collapsed && !peeking && !drawerOpen}
           />

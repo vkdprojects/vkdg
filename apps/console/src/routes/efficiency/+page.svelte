@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { Spinner } from '@codeatlasdev/ui';
   import { onMount } from 'svelte';
   import { api } from '$lib/api.js';
   import type { EfficiencyStats, EfficiencyView } from '$lib/api.js';
-  import { RefreshButton, Spinner } from '$lib/components/index.js';
+  import { RefreshButton } from '$lib/components/index.js';
   import { tenantsOf } from '$lib/efficiency.js';
   import { m } from '$lib/paraglide/messages.js';
   import CacheInvalidation from './CacheInvalidation.svelte';
@@ -66,7 +67,7 @@
   </div>
 
   {#if loading}
-    <div class="loading"><Spinner size="sm" />{m.common_loading()}</div>
+    <div class="loading"><Spinner size="var(--icon-sm)" />{m.common_loading()}</div>
   {:else if !view || !stats}
     <p class="error-msg" role="alert">{error}</p>
   {:else}

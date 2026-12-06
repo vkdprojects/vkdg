@@ -1,6 +1,7 @@
 <script lang="ts">
+  import { Spinner } from '@codeatlasdev/ui';
   import type { RequestSummary } from '$lib/api.js';
-  import { Badge, Spinner } from '$lib/components/index.js';
+  import { Badge } from '$lib/components/index.js';
   import {
     cacheOutcomeLabel,
     cacheReasonLabel,
@@ -53,7 +54,7 @@
 
       <div class="drawer-body" aria-live="polite">
         {#if loading}
-          <div class="loading"><Spinner size="sm" /> {m.common_loading()}</div>
+          <div class="loading"><Spinner size="var(--icon-sm)" /> {m.common_loading()}</div>
         {:else if error}
           <p class="error-msg" role="alert">{error}</p>
         {:else if detail}

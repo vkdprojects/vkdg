@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { Button } from '@codeatlasdev/ui';
   import { AlertTriangle } from 'lucide-svelte';
   import { m } from '$lib/paraglide/messages.js';
-  import { Button } from '$lib/components/index.js';
+
 
   interface Props {
     message: string;
@@ -17,7 +18,7 @@
   <p>{message}</p>
 </div>
 <div class="dialog-footer">
-  <Button variant="outline" onclick={onclose}>{m.acct_close()}</Button>
+  <Button variant="outlined" tone="neutral" onclick={onclose}>{m.acct_close()}</Button>
   <Button onclick={onretry}>{m.acct_retry()}</Button>
 </div>
 

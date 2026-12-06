@@ -1,8 +1,9 @@
 <script lang="ts">
+  import { Button } from '@codeatlasdev/ui';
   import { onMount } from 'svelte';
   import { api } from '$lib/api.js';
   import type { PluginSummary } from '$lib/api.js';
-  import { Badge, EmptyState, Button, PageCount, SurfaceCard } from '$lib/components/index.js';
+  import { Badge, EmptyState, PageCount, SurfaceCard } from '$lib/components/index.js';
   import { toast } from 'svelte-sonner';
   import { m } from '$lib/paraglide/messages.js';
 
@@ -153,7 +154,7 @@
 
           {#if p.removable}
             <footer class="plugin-foot">
-              <Button variant="ghost" size="sm" onclick={() => remove(p.name)} ariaLabel={`${m.common_delete()} ${p.name}`}>{m.common_delete()}</Button>
+              <Button variant="ghost" tone="neutral" size="sm" onclick={() => remove(p.name)} aria-label={`${m.common_delete()} ${p.name}`}>{m.common_delete()}</Button>
             </footer>
           {/if}
         </SurfaceCard>
@@ -189,7 +190,7 @@
    </div>
 
     <div class="dialog-footer">
-      <Button type="button" variant="ghost" onclick={closeDialog}>{m.common_cancel()}</Button>
+      <Button type="button" variant="ghost" tone="neutral" onclick={closeDialog}>{m.common_cancel()}</Button>
       <Button type="submit" disabled={installing}>
         {installing ? m.plugin_installing() : m.common_create()}
       </Button>

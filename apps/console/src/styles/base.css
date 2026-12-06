@@ -71,11 +71,12 @@ td { color: var(--text-2); font-variant-numeric: tabular-nums; }
 tbody tr:last-child td { border-bottom: 0; }
 tbody tr:hover td { background: var(--bg-hover); }
 
-label {
+/* CodeAtlas fields own their layout; a native input's min-height can overflow the kit frame at zoom. */
+label:where(:not(:has(+ [data-ca-field-ring]))) {
   display: flex; flex-direction: column; gap: var(--space-2);
   font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--text-2);
 }
-input:is([type="text"], [type="password"], [type="email"], [type="number"], [type="url"], [type="search"]), select, textarea {
+:is(input:is([type="text"], [type="password"], [type="email"], [type="number"], [type="url"], [type="search"]), select, textarea):where(:not([data-ca-field-ring] *)) {
   width: 100%;
   min-height: var(--control-h);
   padding: var(--space-2) var(--control-px);
@@ -86,9 +87,9 @@ input:is([type="text"], [type="password"], [type="email"], [type="number"], [typ
   border: var(--border-w) solid var(--border);
   border-radius: var(--radius);
 }
-:is(input, select, textarea):hover:not(:focus, :disabled) { border-color: var(--border-strong); }
-:is(input, select, textarea):focus { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
-:is(input, select, textarea):disabled { opacity: 0.5; cursor: not-allowed; }
+:is(input, select, textarea):where(:not([data-ca-field-ring] *)):hover:not(:focus, :disabled) { border-color: var(--border-strong); }
+:is(input, select, textarea):where(:not([data-ca-field-ring] *)):focus { outline: none; border-color: var(--accent); box-shadow: var(--ring); }
+:is(input, select, textarea):where(:not([data-ca-field-ring] *)):disabled { opacity: 0.5; cursor: not-allowed; }
 ::placeholder { color: var(--text-3); }
 input:is([type="checkbox"], [type="radio"]) { accent-color: var(--accent); }
 

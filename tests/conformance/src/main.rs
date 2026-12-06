@@ -7,6 +7,7 @@ mod efficiency;
 mod fake_upstream;
 mod fusion_chain;
 mod ingress_anthropic;
+mod input_estimates;
 mod prefix_warmup;
 mod prompt_caching;
 mod request_encoding;

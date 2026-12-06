@@ -422,9 +422,9 @@ export interface RequestSummary {
   /** Kiro context window usage (0–100+%). Only present for Kiro-backed requests. */
   context_usage_pct?: number | null;
   /**
-   * What the gateway did besides forwarding the request: where the response
-   * came from, cache and dedup outcomes, compression, summarisation. Absent
-   * for a plain upstream request and for rows written by an older gateway.
+   * What the gateway did besides forwarding the request (where the response came from, cache and dedup
+   * outcomes, compression, summarisation) and what it recorded to audit it: the input estimate, the
+   * cache write diagnostic and the price. Absent when nothing was recorded, and on rows from an older gateway.
    */
   optimization?: OptimizationReport | null;
   /** Short hash of the conversation (never the client's own session id). */
@@ -494,6 +494,73 @@ export interface SummaryOutcome {
   error_code: string | null;
 }
 
+/**
+ * How the gateway sized a request's input before sending it. An estimate: the provider's count is
+ * what is billed, and nothing here changes provider usage, cost or quotas.
+ */
+export interface InputEstimate {
+  /** The request as sent upstream, measured the way the compressor measures it: roughly bytes ÷ 4. */
+  raw_tokens: number;
+  /** The prediction made before the request ran: `raw_tokens` until enough earlier requests were measured, then calibrated. */
+  tokens: number;
+  /** `bytes_per_4` (the fallback) or `provider_calibrated`. Another value comes from a newer gateway. */
+  method: string;
+  /** Earlier measured requests the calibration held for this request's scope (key, connection, upstream model and size band) when it was predicted; 0 when it held none. */
+  calibration_samples: number;
+  /** Input the provider reported, cached tokens included. `null` while unmeasured: a failed or cancelled response, one without usage, or a reported 0, which the gateway counts as unmeasured. */
+  reported_tokens: number | null;
+  /** `reported_tokens / raw_tokens`: the measurement a calibration learns from. `null` when `reported_tokens` is, and when the raw estimate was 0. */
+  ratio: number | null;
+}
+
+/**
+ * Why a request wrote to the provider's prompt cache, set against the previous request of its
+ * conversation. The reason is a heuristic from timing and request shape: the provider never says why
+ * it missed its cache, and a long gap makes expiry possible, not certain.
+ */
+export interface CacheDiagnostic {
+  /** Milliseconds from the start of the previous request to the start of this one; never negative. `null` with no earlier request. */
+  previous_gap_ms: number | null;
+  /** Whether the previous request ran on another connection; `null` when unknown. */
+  connection_changed: boolean | null;
+  /** Messages in this request minus those in the previous one; negative when the conversation shrank. */
+  message_count_delta: number | null;
+  /** Input tokens the provider reported for this request minus the previous one's. */
+  input_tokens_delta: number | null;
+  /**
+   * `first_observation`, `account_changed`, `concurrent_request`, `compatible_with_expiry`,
+   * `context_shrank`, `new_content`, `unexplained_prefix_or_parallel_change` or `untracked_session`.
+   * Another value comes from a newer gateway.
+   */
+  reason: string;
+  /** The write reached the gateway's large-write threshold (`EfficiencyCacheDiagnosticStats.large_write_tokens`). */
+  large_write: boolean;
+  /** Tokens written with the 5-minute lifetime, as the provider reported them. `null`: no such figure was reported. `0`: none were written. */
+  cache_write_5m_tokens: number | null;
+  /** Tokens written with the 1-hour lifetime, as the provider reported them. `null`: no such figure was reported. `0`: none were written. */
+  cache_write_1h_tokens: number | null;
+  /** Written tokens whose lifetime the provider did not say; 0 when the reported lifetimes cover the whole write. */
+  cache_write_unspecified_tokens: number | null;
+}
+
+/**
+ * The list price a request's cost was computed from, copied when the request settled: a later price
+ * change never alters it. Rates are microdollars per million tokens, so `$3/M` is `3_000_000`.
+ */
+export interface PriceSnapshot {
+  /** The pricing pattern that matched, not the model the client asked for. */
+  pattern: string;
+  input_per_mtok: number;
+  output_per_mtok: number;
+  cache_read_per_mtok: number;
+  /** Cache writes with the 5-minute lifetime. */
+  cache_write_5m_per_mtok: number;
+  /** Cache writes with the 1-hour lifetime. */
+  cache_write_1h_per_mtok: number;
+  /** Fingerprint of the matched pattern, the five rates and the cost rule. Not a provider list version. */
+  revision: string;
+}
+
 export interface OptimizationReport {
   delivery: DeliverySource;
   cache: CacheOutcome | null;
@@ -509,6 +576,14 @@ export interface OptimizationReport {
   request_encoding?: string | null;
   request_wire_bytes?: number | null;
   request_decoded_bytes?: number | null;
+  /** Absent on a row from a gateway that predates input estimates, and on a request that never reached an upstream attempt. */
+  input_estimate?: InputEstimate | null;
+  /** Set only for a request that wrote to the provider's cache. Absent on an older row. */
+  provider_cache?: CacheDiagnostic | null;
+  /** The price the cost was computed from. Absent for an unpriced, subscription or replayed request, and on a row from before prices were recorded. */
+  price?: PriceSnapshot | null;
+  /** The model name sent upstream, after a combo's own model replaced the combo id. Absent on an older row. */
+  upstream_model?: string | null;
 }
 
 export interface ResponseCacheConfig {
@@ -792,6 +867,88 @@ export interface EfficiencyRequestBodyStats {
   wire_ratio: number | null;
 }
 
+/**
+ * How far an estimate was from the provider's count over the paired requests of one method. Errors are
+ * fractions of the provider's count (0.12 is 12%). `null` while no request was paired, never 0.
+ */
+export interface EstimateErrorStats {
+  /** Paired requests: both the estimate and the provider's count were recorded. */
+  samples: number;
+  /** Median of |estimate - reported| / reported. */
+  median_abs_error: number | null;
+  p95_abs_error: number | null;
+  /** Median of (estimate - reported) / reported: negative means the estimate was too low. */
+  median_signed_error: number | null;
+  underestimated: number;
+  overestimated: number;
+}
+
+/** One estimation method over the same paired requests: the raw bytes ÷ 4 count and the prediction. For the fallback they are the same number. */
+export interface EstimateMethodStats {
+  /** Requests whose prediction used this method. */
+  requests: number;
+  /** Of those, the requests the provider counted: the only ones the errors cover. */
+  paired: number;
+  raw: EstimateErrorStats;
+  predicted: EstimateErrorStats;
+}
+
+/** Replayed responses are left out: they carry no estimate and no provider usage. */
+export interface EfficiencyInputEstimateStats {
+  /** Upstream-served requests that carry an estimate. */
+  requests: number;
+  /** Of those, the requests with the provider's count: the only ones any error covers. */
+  paired: number;
+  /** Of those, the requests with no provider count (failed, cancelled or no usage): left out, never counted as zero error. */
+  unmeasured: number;
+  /** Upstream-served requests with no estimate: recorded before estimates existed, or never sent upstream. Left out. */
+  unknown: number;
+  /** Earlier measured requests a scope (key, connection, upstream model and size band) needs before its prediction is calibrated. */
+  min_calibration_samples: number;
+  fallback: EstimateMethodStats;
+  calibrated: EstimateMethodStats;
+  /** The provider's count divided by the raw estimate, over the paired requests. */
+  reported_to_raw: { samples: number; p05: number | null; p50: number | null; p95: number | null };
+}
+
+/** Cache tokens written, split by the lifetime the provider reported. */
+export interface CacheWriteTotals {
+  cache_write_tokens: number;
+  cache_write_5m_tokens: number;
+  cache_write_1h_tokens: number;
+  /** Written with no reported lifetime. */
+  cache_write_unspecified_tokens: number;
+}
+
+export interface CacheReasonStats extends CacheWriteTotals {
+  /** A value outside the vocabulary of `CacheDiagnostic.reason` comes from a newer gateway. */
+  reason: string;
+  requests: number;
+  large_writes: number;
+  median_gap_ms: number | null;
+}
+
+/** Requests that wrote cache tokens. Replayed responses are left out. */
+export interface EfficiencyCacheDiagnosticStats {
+  /** Upstream-served requests that carry a diagnostic. */
+  requests: number;
+  /** Upstream-served requests that wrote cache tokens but carry no diagnostic (recorded before diagnostics existed). In none of the figures here. */
+  unknown: number;
+  /** Tokens written from which a write counts as large. */
+  large_write_tokens: number;
+  large_writes: number;
+  writes: CacheWriteTotals & {
+    /** Requests whose provider reported a 5-minute and 1-hour split. */
+    requests_with_ttl_split: number;
+    /** Requests with no split: the whole write sits in `cache_write_unspecified_tokens`. */
+    requests_without_ttl_split: number;
+  };
+  /** Start-to-start gap to the previous request, over the requests that have one. */
+  gap_ms: Percentiles;
+  /** Most requests first. Never includes the unknown requests. */
+  reasons: CacheReasonStats[];
+}
+
 export interface EfficiencyStats {
   /** Counted from this gateway's own request history, not from the provider. */
   source: 'gateway_requests';
@@ -817,6 +974,10 @@ export interface EfficiencyStats {
   warmup: EfficiencyWarmupStats;
   shadow_compression: EfficiencyShadowStats;
   request_bodies: EfficiencyRequestBodyStats;
+  /** Absent on a gateway that predates input estimates. */
+  input_estimates?: EfficiencyInputEstimateStats;
+  /** Absent on a gateway that predates cache diagnostics. */
+  cache_diagnostics?: EfficiencyCacheDiagnosticStats;
 }
 
 /** Strategies a combo can run. Snake-case strings; `scored`/`fusion` carry fields. */

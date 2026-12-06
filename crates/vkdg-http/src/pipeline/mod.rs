@@ -7,6 +7,7 @@
 pub(crate) mod entry;
 pub(crate) mod helpers;
 pub(crate) mod inner;
+mod model_availability;
 pub mod phases;
 pub(crate) mod session_affinity;
 pub(crate) mod summary;

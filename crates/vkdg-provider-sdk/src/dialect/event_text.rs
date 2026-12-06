@@ -8,6 +8,8 @@
 //! text[0] "Hello"                       reasoning[0] "hm"
 //! tool[1] id="toolu_1" name="f" args="{}"      tool_end[1]
 //! usage in=R25 out=R1 cache_read=- cache_create=-    (R reported, E estimated, - unknown)
+//! usage in=R25 out=R1 cache_read=- cache_create=R100 cache_create_5m=R60 cache_create_1h=R40
+//!                                                    (the split only when the provider gave one)
 //! completed EndTurn
 //! failed 502 "message"
 //! ```
@@ -47,13 +49,29 @@ pub(super) fn render(event: &ConversationEvent) -> String {
             output_tokens,
             cache_read_tokens,
             cache_creation_tokens,
-        } => format!(
-            "usage in={} out={} cache_read={} cache_create={}",
-            count(input_tokens),
-            count(output_tokens),
-            count(cache_read_tokens),
-            count(cache_creation_tokens)
-        ),
+            cache_creation_5m_tokens,
+            cache_creation_1h_tokens,
+        } => {
+            let line = format!(
+                "usage in={} out={} cache_read={} cache_create={}",
+                count(input_tokens),
+                count(output_tokens),
+                count(cache_read_tokens),
+                count(cache_creation_tokens)
+            );
+            if matches!(
+                (cache_creation_5m_tokens, cache_creation_1h_tokens),
+                (UsageCount::Unknown, UsageCount::Unknown)
+            ) {
+                line
+            } else {
+                format!(
+                    "{line} cache_create_5m={} cache_create_1h={}",
+                    count(cache_creation_5m_tokens),
+                    count(cache_creation_1h_tokens)
+                )
+            }
+        }
         ConversationEvent::Completed { stop_reason } => format!("completed {stop_reason:?}"),
         ConversationEvent::Failed {
             error: VkdgError::UpstreamError { code, message, .. },

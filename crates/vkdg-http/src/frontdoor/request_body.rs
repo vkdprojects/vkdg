@@ -6,9 +6,9 @@
 //! `Content-Encoding` header.
 //!
 //! This saves upload bandwidth and latency; a provider bills tokens, so a compressed request
-//! costs what the same plain request costs. The gateway does not compress what it sends to
-//! providers (compressed request bodies are not a documented provider feature) or the SSE
-//! responses it streams back (that adds latency, and the proxy in front keeps gzip off).
+//! costs what the same plain request costs. Outbound request gzip is independent and handled
+//! by the upstream transport for endpoints whose adapters opt in. SSE responses are not
+//! compressed here, and the proxy in front keeps response gzip off.
 
 use std::io::{self, Read};
 

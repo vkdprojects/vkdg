@@ -65,6 +65,7 @@ pub fn vkdg_error_to_oai_response(err: &VkdgError) -> Response {
         VkdgError::NoEligibleConnection | VkdgError::NoRouteMatched => {
             (StatusCode::SERVICE_UNAVAILABLE, "api_error")
         }
+        VkdgError::ModelNotFound { .. } => (StatusCode::NOT_FOUND, "invalid_request_error"),
         VkdgError::UpstreamError { code, .. } => {
             let s = StatusCode::from_u16(*code).unwrap_or(StatusCode::BAD_GATEWAY);
             (s, "api_error")
@@ -83,7 +84,11 @@ pub fn vkdg_error_to_oai_response(err: &VkdgError) -> Response {
         VkdgError::SpendCapReached { .. } => (StatusCode::PAYMENT_REQUIRED, "spend_cap_exceeded"),
     };
 
-    let body = OaiErrorBody::new(error_type, err.to_string());
+    let mut body = OaiErrorBody::new(error_type, err.to_string());
+    // The code `OpenAI` clients branch on for a model that does not exist.
+    if matches!(err, VkdgError::ModelNotFound { .. }) {
+        body.error.code = Some("model_not_found".to_owned());
+    }
     let json = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
 
     let mut headers = HeaderMap::new();

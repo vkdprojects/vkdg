@@ -301,11 +301,31 @@ gzip -c request.json | curl -sS http://localhost:8080/v1/messages \
   -H "x-api-key: $VKDG_KEY" --data-binary @-
 ```
 
-This saves upload bandwidth and latency. It does not change what a provider bills: providers charge for tokens, so a compressed request costs what the same request costs uncompressed. The gateway does not compress what it sends to providers, or the SSE responses it streams back.
+This saves upload bandwidth and latency. It does not change what a provider bills: providers charge for tokens, so a compressed request costs what the same request costs uncompressed. SSE responses remain uncompressed.
 
 Request history records `request_encoding`, `request_wire_bytes` and `request_decoded_bytes` for a request that arrived encoded. The gateway counts both sizes from the bytes it read and decoded; neither comes from a client header.
 
 Limitation: a client with a valid key can still send a few kilobytes that decode to the full `max_body_bytes` (32 MiB by default), and each such request holds that memory while it is decoded. Lower `max_body_bytes` if that matters.
+
+### Gzip from VKDG to Anthropic
+
+VKDG compresses request bodies for Anthropic API and Claude Code connections targeting
+`https://api.anthropic.com/v1/messages`. This works even when the client sends an uncompressed
+request to VKDG. Custom compatible endpoints and other providers remain unchanged.
+
+Bodies smaller than 1 KiB, already encoded bodies, and bodies that do not shrink stay
+uncompressed. Larger bodies use fast gzip; bodies over 64 KiB compress on the blocking pool.
+The original JSON, token usage, prompt-cache breakpoints and response stream are unchanged.
+
+An explicit HTTP `415` rejection triggers one retry without compression on the same
+account and source address. No compression fallback occurs on other errors or transport
+failures. Set `VKDG_UPSTREAM_GZIP=0` on the gateway process and restart it to disable outbound
+gzip. The switch is read at startup, not on configuration reload.
+
+Debug logs with event `upstream_request_gzip` report original bytes, sent bytes, saved bytes
+and compression time, without prompts or credentials. These are network savings, not token
+or dollar savings. Request-history `request_*` encoding fields describe the client upload
+only, not this independent outbound compression.
 
 ---
 
@@ -363,6 +383,37 @@ Clients can pick a profile per request with `X-VKDG-Compression`: `none`, `auto`
 Replies carry `x-vkdg-cache: hit|miss|none` and `x-vkdg-dedup` when a policy acted. The console Efficiency page shows what is in effect, the measured provider cache reads, local token estimates (labelled as estimates), summary spend and latency by delivery source.
 
 Limits worth knowing: the cache lives in memory unless `response_cache.path` names a SQLite file (created private, 0600); changing a limit keeps stored entries; `POST /admin/v1/efficiency/cache/invalidate` clears one tenant. Routing runs before the cache lookup, so a replay is served even when every connection is busy or cooling, but not when no route matches the model.
+
+### Input estimates, cache writes and price provenance
+
+Input estimates are not provider usage. New requests record the original byte-based
+estimate and a calibrated prediction learned from earlier successful responses for the
+same client key, connection and resolved model. Until enough samples exist, the gateway
+uses the byte-based estimate. Predictions never replace reported usage, charges or
+quota counts, and they do not enable compaction or change the selected model.
+
+Cache diagnostics compare requests within a conversation and distinguish an account
+change, a context shrink, a long gap compatible with cache expiry, and an unexplained
+prefix change. A gap alone is not proof of expiry. Missing previous observations and
+older history rows remain unknown. These are metadata measurements; prompts are not
+stored.
+
+When the provider reports the split, five-minute cache writes are priced at 1.25 times
+the input rate and one-hour writes at twice the input rate. A write with no reported TTL
+split keeps the existing five-minute estimate and is labelled unspecified, not measured
+as a five-minute write. Each priced request records the matched price pattern, effective
+rates and calculation revision used for it. Historical costs are not recalculated using
+today's rates. Subscription and unpriced-model costs remain unknown.
+
+### Unavailable models
+
+A conversation model that no configured connection serves returns HTTP 404, without
+calling a provider: `not_found_error` for Anthropic clients and `model_not_found` for
+OpenAI clients. A known model whose connections are busy, cooling down or capped
+keeps its capacity or spend error; it is not reported as a missing model. An empty
+connection catalog also keeps its existing 502 configuration/capacity error. Combo
+names are checked against their resolved models. A connection test from the console
+can still probe a model directly.
 
 ## Complete example: Anthropic + OpenAI fallback
 

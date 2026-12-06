@@ -410,6 +410,7 @@ fn usage_of(events: &[ConversationEvent]) -> [String; 4] {
                 output_tokens,
                 cache_read_tokens,
                 cache_creation_tokens,
+                ..
             } => Some([
                 format!("{input_tokens:?}"),
                 format!("{output_tokens:?}"),

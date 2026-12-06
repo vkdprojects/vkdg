@@ -80,6 +80,8 @@ pub fn parse_sse_line(data: &str, request_id: &RequestId) -> Vec<ConversationEve
                 output_tokens: UsageCount::Reported(usage.completion_tokens),
                 cache_read_tokens: UsageCount::Unknown,
                 cache_creation_tokens: UsageCount::Unknown,
+                cache_creation_5m_tokens: UsageCount::Unknown,
+                cache_creation_1h_tokens: UsageCount::Unknown,
             }];
         }
     }

@@ -173,6 +173,7 @@ impl ProviderAdapter for WasmProviderAdapter {
             headers,
             body: prepared.body.into(),
             is_streaming: prepared.is_streaming,
+            request_gzip: false,
         })
     }
 }

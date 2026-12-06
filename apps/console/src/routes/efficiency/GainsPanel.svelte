@@ -6,6 +6,8 @@
   import { formatBytes, formatDate, formatNumber, formatPercent, formatUsd } from '$lib/format.js';
   import { m } from '$lib/paraglide/messages.js';
   import BodiesCard from './BodiesCard.svelte';
+  import CacheWriteCard from './CacheWriteCard.svelte';
+  import EstimateCard from './EstimateCard.svelte';
   import GroupTable from './GroupTable.svelte';
   import ResultCard from './ResultCard.svelte';
   import ShadowCard from './ShadowCard.svelte';
@@ -208,6 +210,8 @@
         </ResultCard>
 
         <WarmupCard warmup={stats.warmup} on={config.prefix_warmup?.enabled ?? false} />
+        {#if stats.input_estimates}<EstimateCard estimates={stats.input_estimates} />{/if}
+        {#if stats.cache_diagnostics}<CacheWriteCard diagnostics={stats.cache_diagnostics} />{/if}
         <ShadowCard shadow={stats.shadow_compression} on={measuring} />
       </div>
 

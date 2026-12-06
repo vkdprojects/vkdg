@@ -12,6 +12,9 @@ pub struct PreparedRequest {
     pub headers: HeaderMap,
     pub body: Bytes,
     pub is_streaming: bool,
+    /// Allow transport gzip for this endpoint. The body remains plain until dispatch;
+    /// adapters must opt in only for destinations known to accept gzip requests.
+    pub request_gzip: bool,
 }
 
 /// The model id to send upstream: the one the client asked for (after any

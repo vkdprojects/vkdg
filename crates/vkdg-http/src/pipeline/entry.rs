@@ -60,6 +60,7 @@ pub async fn run_conversation_pipeline(
             next_outcome,
             Err(VkdgError::NoEligibleConnection
                 | VkdgError::NoRouteMatched
+                | VkdgError::ModelNotFound { .. }
                 | VkdgError::SpendCapReached { .. })
         ) {
             // That attempt never started upstream, but whatever summary spend
@@ -137,16 +138,7 @@ pub(super) fn emit_decision_record(
     outcome: &Result<Response, VkdgError>,
     attempt: u32,
 ) {
-    let result = match outcome {
-        Ok(_) => AttemptResult::Completed,
-        Err(e) => AttemptResult::Failed {
-            code: format!("{e}"),
-            phase: format!("{:?}", ctx.state),
-            retryable: !ctx.committed
-                && !matches!(e, VkdgError::UpstreamError { code, .. } if matches!(code, 401 | 403)),
-            committed: ctx.committed,
-        },
-    };
+    let result = attempt_result(ctx, outcome);
     let record = DecisionRecord {
         request_id: ctx.envelope.request_id.clone(),
         config_version: 0,
@@ -159,6 +151,28 @@ pub(super) fn emit_decision_record(
         result,
     };
     pipeline.exporter.export(&record);
+}
+
+/// How an attempt ended, as the decision record states it. `retryable` says whether sending
+/// the same request again can still change the outcome: not once bytes were committed, not
+/// for a credential the upstream refused, and not for a model that no connection serves.
+fn attempt_result(ctx: &PipelineCtx, outcome: &Result<Response, VkdgError>) -> AttemptResult {
+    match outcome {
+        Ok(_) => AttemptResult::Completed,
+        Err(e) => AttemptResult::Failed {
+            code: format!("{e}"),
+            phase: format!("{:?}", ctx.state),
+            retryable: !ctx.committed
+                && !matches!(
+                    e,
+                    VkdgError::UpstreamError {
+                        code: 401 | 403,
+                        ..
+                    } | VkdgError::ModelNotFound { .. }
+                ),
+            committed: ctx.committed,
+        },
+    }
 }
 
 /// The request-history row for a pipeline response, handed to
@@ -300,7 +314,11 @@ fn kept_report(report: &OptimizationReport) -> Option<OptimizationReport> {
         || report.summary.is_some()
         || report.warmup.is_some()
         || report.warmup_wait_ms.is_some()
-        || report.request_encoding.is_some();
+        || report.request_encoding.is_some()
+        || report.input_estimate.is_some()
+        || report.provider_cache.is_some()
+        || report.price.is_some()
+        || report.upstream_model.is_some();
     touched.then(|| report.clone())
 }
 
@@ -395,9 +413,91 @@ mod tests {
                 request_decoded_bytes: Some(40),
                 ..Default::default()
             },
+            OptimizationReport {
+                input_estimate: Some(vkdg_core::efficiency::InputEstimate {
+                    raw_tokens: 1,
+                    tokens: 1,
+                    method: vkdg_core::efficiency::ESTIMATE_BYTES_PER_4.into(),
+                    calibration_samples: 0,
+                    reported_tokens: None,
+                    ratio: None,
+                }),
+                ..Default::default()
+            },
+            OptimizationReport {
+                provider_cache: Some(vkdg_core::efficiency::CacheDiagnostic {
+                    previous_gap_ms: None,
+                    connection_changed: None,
+                    message_count_delta: None,
+                    input_tokens_delta: None,
+                    reason: vkdg_core::efficiency::cache_reason::FIRST_OBSERVATION.into(),
+                    large_write: false,
+                    cache_write_5m_tokens: None,
+                    cache_write_1h_tokens: None,
+                    cache_write_unspecified_tokens: Some(1),
+                }),
+                ..Default::default()
+            },
+            OptimizationReport {
+                price: Some(vkdg_core::pricing::ModelPrice::new("m", 1, 1).snapshot()),
+                ..Default::default()
+            },
+            OptimizationReport {
+                upstream_model: Some("m".into()),
+                ..Default::default()
+            },
         ];
         for report in &touched {
             assert!(kept_report(report).is_some(), "{report:?}");
         }
+    }
+
+    fn ctx_for_record() -> PipelineCtx {
+        PipelineCtx::new(vkdg_core::RequestEnvelope {
+            request_id: vkdg_core::RequestId::new(),
+            client_id: vkdg_core::ClientId("test".into()),
+            tenant_id: vkdg_core::TenantId("default".into()),
+            session_key: None,
+            api_type: vkdg_core::ApiType::AnthropicMessages,
+            model_requested: "claude-sonnet-5".into(),
+            deadline: None,
+            mode_pack_override: None,
+            compression_override: None,
+            cache_bypass: false,
+            content_storage_bypass: false,
+            include_think_tags: false,
+            client_ip: None,
+        })
+    }
+
+    // Plausible wrong impl: a model no connection serves is recorded as retryable, so the
+    // decision record (what `request explain` reads) says to send the same request again; or
+    // the fix makes every failure final.
+    #[test]
+    fn a_missing_model_is_recorded_as_not_retryable_and_other_failures_keep_their_flag() {
+        let is_retryable =
+            |ctx: &PipelineCtx, error: VkdgError| match attempt_result(ctx, &Err(error)) {
+                AttemptResult::Failed { retryable, .. } => retryable,
+                other => panic!("not a failure: {other:?}"),
+            };
+        let upstream = |code| VkdgError::UpstreamError {
+            code,
+            message: "m".into(),
+            retry_after: None,
+        };
+        let fresh = ctx_for_record();
+        assert!(!is_retryable(
+            &fresh,
+            VkdgError::model_not_found("qwen3-coder", None)
+        ));
+        assert!(!is_retryable(&fresh, upstream(401)) && !is_retryable(&fresh, upstream(403)));
+        assert!(is_retryable(&fresh, VkdgError::NoEligibleConnection));
+        assert!(is_retryable(&fresh, upstream(429)));
+        let mut committed = ctx_for_record();
+        committed.mark_committed();
+        assert!(
+            !is_retryable(&committed, VkdgError::NoEligibleConnection),
+            "nothing is retried after commit"
+        );
     }
 }

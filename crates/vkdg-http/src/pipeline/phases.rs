@@ -232,6 +232,33 @@ fn merge_compression(current: &mut Option<CompressionOutcome>, next: Option<Comp
     }
 }
 
+/// Records, before the request is sent, what it is expected to cost in input tokens: the plain
+/// estimate of `operation` exactly as it will go upstream (after compression, compaction and
+/// injected context, so figures from before and after compression are never mixed) and, once
+/// earlier responses taught enough, a calibrated prediction for this key, connection and model.
+/// The model is the one that goes upstream, which a combo's own model has already replaced.
+///
+/// Metadata only: provider usage, quotas and prices are never read from it. Without a request
+/// log there is nothing to settle it against, so nothing is recorded.
+pub(super) fn record_input_estimate(
+    pipeline: &PipelineState,
+    ctx: &mut vkdg_core::pipeline::PipelineCtx,
+    operation: &Operation,
+    connection_id: &ConnectionId,
+) {
+    let (Some(log), Operation::Conversation(request)) = (&pipeline.request_log, operation) else {
+        return;
+    };
+    let raw_tokens = vkdg_policy_compress::estimate_request_tokens(request);
+    ctx.optimization.input_estimate = Some(log.predict_input(
+        &ctx.envelope.client_id.0,
+        &connection_id.0,
+        &request.model,
+        raw_tokens,
+    ));
+    ctx.optimization.upstream_model = Some(request.model.clone());
+}
+
 pub(super) async fn post_response_accounting(
     pipeline: &PipelineState,
     ctx: &vkdg_core::pipeline::PipelineCtx,

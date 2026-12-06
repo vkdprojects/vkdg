@@ -132,6 +132,7 @@ impl ProviderAdapter for AnthropicAdapter {
         }
 
         Ok(PreparedRequest {
+            request_gzip: vkdg_provider_sdk::anthropic_messages::supports_request_gzip(&url),
             url,
             headers,
             body,
@@ -377,10 +378,31 @@ mod price_tests {
         let tokens = vkdg_core::pricing::BilledTokens {
             input: 1_000_000,
             cache_read: 1_000_000,
-            cache_write: 0,
-            output: 0,
+            ..vkdg_core::pricing::BilledTokens::default()
         };
         assert_eq!(price.cost_microdollars(tokens), 200_000);
+    }
+
+    // Anthropic's prompt-caching table lists 5-minute writes at 1.25x and 1-hour writes at 2x
+    // of the input price for every model, including the two whose cache reads are cheaper
+    // (Opus 5.5 $4 -> $5 / $8, Sonnet 5.5 $2 -> $2.50 / $4), so no table entry changes them.
+    // https://platform.claude.com/docs/en/build-with-claude/prompt-caching#pricing
+    #[test]
+    fn cache_write_lifetimes_bill_at_the_documented_rates_for_every_family() {
+        let writes = |m: &str| {
+            vkdg_core::pricing::price_for(PRICES, m).map(|p| {
+                let s = p.snapshot();
+                (s.cache_write_5m_per_mtok, s.cache_write_1h_per_mtok)
+            })
+        };
+        assert_eq!(writes("claude-opus-5-5"), Some((5_000_000, 8_000_000)));
+        assert_eq!(writes("claude-opus-5"), Some((6_250_000, 10_000_000)));
+        assert_eq!(writes("claude-opus-4-5"), Some((6_250_000, 10_000_000)));
+        assert_eq!(writes("claude-opus-4-1"), Some((18_750_000, 30_000_000)));
+        assert_eq!(writes("claude-sonnet-5-5"), Some((2_500_000, 4_000_000)));
+        assert_eq!(writes("claude-sonnet-5"), Some((2_500_000, 4_000_000)));
+        assert_eq!(writes("claude-sonnet-4-6"), Some((3_750_000, 6_000_000)));
+        assert_eq!(writes("claude-haiku-4-5"), Some((1_250_000, 2_000_000)));
     }
 }
 
@@ -389,7 +411,7 @@ mod prepare_tests {
     use super::*;
     use vkdg_connections::AuthKind;
 
-    fn url_for(provider: ProviderKind) -> Result<String, ProviderError> {
+    fn prepare_for(provider: ProviderKind) -> Result<PreparedRequest, ProviderError> {
         let config = ConnectionConfig {
             id: vkdg_core::ConnectionId("c".into()),
             provider,
@@ -404,12 +426,10 @@ mod prepare_tests {
             capabilities: vkdg_operations::CapabilitySet::default(),
         };
         let op = Operation::Conversation(ConversationRequest {
-            model: "claude-sonnet-4-6".into(),
+            model: "claude-sonnet-5-5".into(),
             ..Default::default()
         });
-        AnthropicAdapter
-            .prepare(&op, &config, &Credential::bearer("k"))
-            .map(|prepared| prepared.url)
+        AnthropicAdapter.prepare(&op, &config, &Credential::bearer("k"))
     }
 
     // Defeat: the key sent to a host the connection did not name (another
@@ -417,14 +437,21 @@ mod prepare_tests {
     // base URL ends in `/`.
     #[test]
     fn the_key_goes_only_to_the_host_the_connection_names() {
+        let official = prepare_for(ProviderKind::Anthropic).unwrap();
+        assert_eq!(official.url, "https://api.anthropic.com/v1/messages");
+        assert_eq!(official.headers["x-api-key"], "k");
+        assert!(official.request_gzip);
         assert_eq!(
-            url_for(ProviderKind::Anthropic).unwrap(),
-            "https://api.anthropic.com/v1/messages"
+            serde_json::from_slice::<serde_json::Value>(&official.body).unwrap()["model"],
+            "claude-sonnet-5-5"
         );
-        let proxy = ProviderKind::AnthropicCompat {
+        let proxy = prepare_for(ProviderKind::AnthropicCompat {
             base_url: "https://proxy.example/".into(),
-        };
-        assert_eq!(url_for(proxy).unwrap(), "https://proxy.example/v1/messages");
+        })
+        .unwrap();
+        assert_eq!(proxy.url, "https://proxy.example/v1/messages");
+        assert_eq!(proxy.headers["x-api-key"], "k");
+        assert!(!proxy.request_gzip);
         for foreign in [
             ProviderKind::OpenAI,
             ProviderKind::Google,
@@ -432,7 +459,10 @@ mod prepare_tests {
                 base_url: "https://other.example".into(),
             },
         ] {
-            assert!(matches!(url_for(foreign), Err(ProviderError::Config(_))));
+            assert!(matches!(
+                prepare_for(foreign),
+                Err(ProviderError::Config(_))
+            ));
         }
     }
 }

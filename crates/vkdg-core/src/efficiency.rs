@@ -340,6 +340,106 @@ pub enum WarmupOutcome {
     LeaderFailed,
 }
 
+/// How an input estimate was made: the request's own size, `ceil(bytes / 4)`.
+pub const ESTIMATE_BYTES_PER_4: &str = "bytes_per_4";
+/// How an input estimate was made: the size estimate scaled by what the provider reported for
+/// earlier requests of the same key, connection, model and request size.
+pub const ESTIMATE_PROVIDER_CALIBRATED: &str = "provider_calibrated";
+
+/// What the gateway expected the provider to count as input for one request and, once the
+/// response completed, what the provider reported. Counts only: no prompt content.
+///
+/// An estimate, never a tokenization: the gateway has no tokenizer for the provider's model, and
+/// a request's size and the provider's count carry different overhead. Provider usage, cost and
+/// quotas are never taken from it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputEstimate {
+    /// The request as it was sent upstream (after compression, compaction and injected context),
+    /// measured the way the compressor measures: `ceil(bytes / 4)` for text, a flat 1,000 per
+    /// image, plus framing per message, the system prompt and the tool declarations.
+    pub raw_tokens: u32,
+    /// The prediction made before the request ran: `raw_tokens` while the gateway has too little
+    /// to calibrate from, else `raw_tokens` scaled by the median `reported / raw` ratio of earlier
+    /// requests (same key, connection, model and size band). This request's own measurement never
+    /// feeds it.
+    pub tokens: u32,
+    /// [`ESTIMATE_BYTES_PER_4`] or [`ESTIMATE_PROVIDER_CALIBRATED`].
+    pub method: String,
+    /// Earlier measurements the calibration held for this request's scope when `tokens` was
+    /// predicted; `0` when it held none or does not track the scope.
+    pub calibration_samples: u32,
+    /// Input tokens the provider reported for the response, cached tokens included. Set only when
+    /// the response completed and reported input. Absent for a failed or cancelled response, a
+    /// replay and a response without usage: absent never means zero.
+    pub reported_tokens: Option<u64>,
+    /// `reported_tokens / raw_tokens`: the measurement a calibration learns from. Absent whenever
+    /// `reported_tokens` is, and when the raw estimate was zero.
+    pub ratio: Option<f64>,
+}
+
+/// Tokens written to the provider's prompt cache by one request at or above which the write
+/// counts as large (`CacheDiagnostic::large_write`).
+pub const LARGE_CACHE_WRITE_TOKENS: u64 = 100_000;
+
+/// The `reason` of a [`CacheDiagnostic`]: content-free labels for why a request wrote to the
+/// provider's cache. Each says what the history shows, never that it proved the cause.
+pub mod cache_reason {
+    /// No earlier request of this key, session and model is known to the gateway.
+    pub const FIRST_OBSERVATION: &str = "first_observation";
+    /// The previous request of the session ran on another connection; provider caches are
+    /// per account.
+    pub const ACCOUNT_CHANGED: &str = "account_changed";
+    /// Another request of the session was running when this one started, so its cache entry
+    /// may not have existed yet.
+    pub const CONCURRENT_REQUEST: &str = "concurrent_request";
+    /// The gap since the previous request is longer than a cache entry's lifetime (five minutes,
+    /// or one hour once the session wrote one-hour entries). The entry may have expired; the gap
+    /// alone does not prove that it did.
+    pub const COMPATIBLE_WITH_EXPIRY: &str = "compatible_with_expiry";
+    /// The conversation has fewer messages, or fewer input tokens, than the previous request.
+    pub const CONTEXT_SHRANK: &str = "context_shrank";
+    /// The write is no larger than the conversation's growth since the previous request: the
+    /// new turn, not a rewritten prefix.
+    pub const NEW_CONTENT: &str = "new_content";
+    /// A prefix was rewritten and nothing above explains it: a changed prompt or tool list,
+    /// or a parallel request the history cannot see.
+    pub const UNEXPLAINED: &str = "unexplained_prefix_or_parallel_change";
+    /// The request carries no conversation reference or model to follow across requests.
+    pub const UNTRACKED_SESSION: &str = "untracked_session";
+}
+
+/// Why a request wrote to the provider's prompt cache, set against the previous request of the
+/// same conversation, and the lifetimes of what it wrote. Counts and labels only.
+///
+/// The provider never says why it missed its cache, so a `reason` is what the gateway's own history
+/// shows, never a proven cause: a long gap makes expiry possible, not certain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheDiagnostic {
+    /// Milliseconds from the start of the previous request of this key, session and model to the
+    /// start of this one; never negative. Absent with no earlier request, or when this request
+    /// settled after one that started later.
+    pub previous_gap_ms: Option<i64>,
+    /// Whether the previous request ran on another connection. Absent when unknown.
+    pub connection_changed: Option<bool>,
+    /// Messages in this request minus those in the previous one; negative when it shrank.
+    pub message_count_delta: Option<i64>,
+    /// Input tokens the provider reported for this request minus those of the previous one.
+    pub input_tokens_delta: Option<i64>,
+    /// One of the [`cache_reason`] labels.
+    pub reason: String,
+    /// The request wrote at least [`LARGE_CACHE_WRITE_TOKENS`] tokens to the cache.
+    pub large_write: bool,
+    /// Tokens written with the five-minute lifetime, as the provider reported them. Absent when
+    /// the provider reported no such figure.
+    pub cache_write_5m_tokens: Option<u64>,
+    /// Tokens written with the one-hour lifetime, as the provider reported them. Absent when
+    /// the provider reported no such figure.
+    pub cache_write_1h_tokens: Option<u64>,
+    /// Written tokens whose lifetime the provider did not say (billed at the five-minute rate).
+    /// Zero when the reported lifetimes cover the whole write.
+    pub cache_write_unspecified_tokens: Option<u64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OptimizationReport {
@@ -358,6 +458,24 @@ pub struct OptimizationReport {
     /// the body arrived encoded, so absent means "not compressed", never "unknown".
     pub request_wire_bytes: Option<u64>,
     pub request_decoded_bytes: Option<u64>,
+    /// What the gateway predicted the provider would count as input, and, once the response
+    /// completed, what it reported. Absent on rows written before estimates existed and on
+    /// requests that never reached an upstream attempt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_estimate: Option<InputEstimate>,
+    /// Why the request wrote to the provider's prompt cache, and with which lifetimes. Set when
+    /// the response settles, only for a request that wrote; absent on older rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_cache: Option<CacheDiagnostic>,
+    /// The list price the response was costed with, as it stood when the request ran: a later
+    /// price change never reprices a stored row. Absent for subscription, unpriced and replayed
+    /// requests and for rows written before prices were recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price: Option<crate::pricing::PriceSnapshot>,
+    /// The model name sent upstream, after a combo's own model replaced the combo id. With the
+    /// key and connection it scopes input calibration; with the key and session, cache history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upstream_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

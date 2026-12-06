@@ -2,7 +2,7 @@
 //!
 //! It runs on the gateway's own routing, catalog, credential, adapter and HTTP pieces and
 //! deliberately not through `run_conversation_pipeline`: nothing a client request gets (response
-//! cache, dedup, compression, compaction, memory, the global system prompt) is applied to it, so
+//! cache, dedup, context compression, compaction, memory, the global system prompt) is applied to it, so
 //! a summary can never trigger another summary. Routing eligibility, tier hints, route hooks,
 //! cooldowns and failover are the ones normal traffic uses; no tier is bypassed.
 
@@ -544,7 +544,11 @@ struct Counts {
     input: Option<u64>,
     output: Option<u64>,
     cache_read: Option<u64>,
+    /// Everything written to the cache, whatever the lifetime.
     cache_write: Option<u64>,
+    /// Parts of `cache_write` by lifetime, when the provider split them.
+    cache_write_5m: Option<u64>,
+    cache_write_1h: Option<u64>,
 }
 
 impl Counts {
@@ -555,17 +559,34 @@ impl Counts {
         output: &UsageCount,
         cache_read: &UsageCount,
         cache_write: &UsageCount,
+        five_minute_tokens: &UsageCount,
+        hourly: &UsageCount,
     ) {
         for (slot, count) in [
             (&mut self.input, input),
             (&mut self.output, output),
             (&mut self.cache_read, cache_read),
             (&mut self.cache_write, cache_write),
+            (&mut self.cache_write_5m, five_minute_tokens),
+            (&mut self.cache_write_1h, hourly),
         ] {
             if let UsageCount::Reported(n) = count {
                 let n = u64::from(*n);
                 *slot = Some(slot.map_or(n, |seen| seen.max(n)));
             }
+        }
+    }
+
+    /// Everything written to the cache. The total counts every lifetime, so it is never
+    /// below the parts the provider reported for it.
+    fn cache_write_total(&self) -> Option<u64> {
+        let parts = match (self.cache_write_5m, self.cache_write_1h) {
+            (None, None) => None,
+            (five, hour) => Some(five.unwrap_or(0).saturating_add(hour.unwrap_or(0))),
+        };
+        match (self.cache_write, parts) {
+            (Some(total), Some(parts)) => Some(total.max(parts)),
+            (total, parts) => total.or(parts),
         }
     }
 }
@@ -592,11 +613,15 @@ fn fold(events: Vec<ConversationEvent>) -> Decoded {
                 output_tokens,
                 cache_read_tokens,
                 cache_creation_tokens,
+                cache_creation_5m_tokens,
+                cache_creation_1h_tokens,
             } => out.counts.merge(
                 &input_tokens,
                 &output_tokens,
                 &cache_read_tokens,
                 &cache_creation_tokens,
+                &cache_creation_5m_tokens,
+                &cache_creation_1h_tokens,
             ),
             ConversationEvent::Completed { stop_reason } => out.stop = Some(stop_reason),
             ConversationEvent::Failed { error } => out.failed = Some(error),
@@ -608,18 +633,23 @@ fn fold(events: Vec<ConversationEvent>) -> Decoded {
 
 /// What the provider reported, priced at the connection's list price. The event model counts
 /// input without the cache; the bill counts it whole, so cache reads and writes are added back.
-/// Cost needs both input and output reported: a half-known bill is not a number.
+/// Cost needs both input and output reported: a half-known bill is not a number. The writes are
+/// priced by lifetime when the provider split them (see [`BilledTokens`]).
 fn usage_of(counts: &Counts, price: Option<&ModelPrice>) -> Usage {
     let cache_read = counts.cache_read.unwrap_or(0);
-    let cache_write = counts.cache_write.unwrap_or(0);
-    let input = counts
-        .input
-        .map(|fresh| fresh.saturating_add(cache_read).saturating_add(cache_write));
+    let cache_write = counts.cache_write_total();
+    let input = counts.input.map(|fresh| {
+        fresh
+            .saturating_add(cache_read)
+            .saturating_add(cache_write.unwrap_or(0))
+    });
     let cost = match (price, input, counts.output) {
         (Some(price), Some(input), Some(output)) => Some(price.cost_microdollars(BilledTokens {
             input,
             cache_read,
-            cache_write,
+            cache_write: cache_write.unwrap_or(0),
+            cache_write_5m: counts.cache_write_5m,
+            cache_write_1h: counts.cache_write_1h,
             output,
         })),
         _ => None,
@@ -628,7 +658,7 @@ fn usage_of(counts: &Counts, price: Option<&ModelPrice>) -> Usage {
         input,
         output: counts.output,
         cache_read: counts.cache_read,
-        cache_write: counts.cache_write,
+        cache_write,
         cost,
     }
 }
@@ -676,5 +706,65 @@ async fn rejected(
         Miss::Failover(failure, id.clone())
     } else {
         Miss::Final(failure)
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    fn reported(n: u32) -> UsageCount {
+        UsageCount::Reported(n)
+    }
+
+    // 1000 fresh + 200 read + 100 written (40 for 5 minutes, 60 for an hour), 300 out.
+    fn mixed() -> Counts {
+        let mut counts = Counts::default();
+        counts.merge(
+            &reported(1000),
+            &reported(300),
+            &reported(200),
+            &reported(100),
+            &reported(40),
+            &reported(60),
+        );
+        counts
+    }
+
+    // Refutes: a call on a model with no list price (a subscription, a compatible endpoint)
+    // costing $0 because its usage has a split, and the usage itself being dropped with the
+    // price. Unpriced means unknown cost, with every count still reported.
+    #[test]
+    fn an_unpriced_call_has_no_cost_but_keeps_every_count() {
+        let usage = usage_of(&mixed(), None);
+        assert_eq!(
+            usage,
+            Usage {
+                input: Some(1300),
+                output: Some(300),
+                cache_read: Some(200),
+                cache_write: Some(100),
+                cost: None,
+            }
+        );
+    }
+
+    // Refutes: a later event that omits the split (the message_delta of a stream) wiping the
+    // lifetimes an earlier one reported, and the largest count not being kept.
+    #[test]
+    fn a_later_event_without_the_split_keeps_it() {
+        let mut counts = mixed();
+        counts.merge(
+            &UsageCount::Unknown,
+            &reported(310),
+            &UsageCount::Unknown,
+            &UsageCount::Unknown,
+            &UsageCount::Unknown,
+            &UsageCount::Unknown,
+        );
+        assert_eq!(
+            (counts.output, counts.cache_write_5m, counts.cache_write_1h),
+            (Some(310), Some(40), Some(60))
+        );
     }
 }

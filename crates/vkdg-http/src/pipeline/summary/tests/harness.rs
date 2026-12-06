@@ -360,6 +360,7 @@ impl ProviderAdapter for LocalAnthropic {
                 None,
             ),
             is_streaming: request.stream,
+            request_gzip: false,
         })
     }
 

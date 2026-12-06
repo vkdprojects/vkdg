@@ -25,6 +25,12 @@
 //! - A latency figure covers the completed requests that measured it. A
 //!   response that was not streamed has no first-token time; it is left out of
 //!   that figure, not counted as zero.
+//! - Input estimates compare the gateway's prediction of a request's input with the count the
+//!   provider reported, over the rows that carry both. A request with no measurement, or no
+//!   estimate, is counted apart and enters no error figure.
+//! - Cache diagnostics list why requests wrote to the provider's prompt cache and with which
+//!   lifetimes. A reason is what the gateway's own history shows, never a proven cause, and no
+//!   dollar saving is derived from it.
 
 use super::requests::RequestRecord;
 use super::stats::percentile;
@@ -36,14 +42,25 @@ use vkdg_core::efficiency::{
 };
 
 mod bodies;
+mod cache_diagnostics;
 #[cfg(test)]
 mod fixtures;
+mod input_estimates;
 mod shadow;
 mod warmup;
 
-use self::{bodies::BodiesAcc, shadow::ShadowAcc, warmup::WarmupAcc};
+use self::{
+    bodies::BodiesAcc, cache_diagnostics::CacheAcc, input_estimates::EstimateAcc,
+    shadow::ShadowAcc, warmup::WarmupAcc,
+};
 
 pub use self::bodies::RequestBodyStats;
+pub use self::cache_diagnostics::{
+    CacheDiagnosticStats, CacheReasonStats, CacheWriteTotals, CacheWrites,
+};
+pub use self::input_estimates::{
+    EstimateError, EstimateMethodStats, InputEstimateStats, RatioSpread,
+};
 pub use self::shadow::{ClassStats, ShadowStats};
 pub use self::warmup::{CacheUse, WarmupComparison, WarmupStats};
 
@@ -313,6 +330,11 @@ pub struct EfficiencyStats {
     pub shadow_compression: ShadowStats,
     /// Request bodies the clients sent encoded.
     pub request_bodies: RequestBodyStats,
+    /// How close the gateway's prediction of each request's input came to the count the
+    /// provider reported, over the rows that carry both.
+    pub input_estimates: InputEstimateStats,
+    /// Why requests wrote to the provider's prompt cache, and with which lifetimes.
+    pub cache_diagnostics: CacheDiagnosticStats,
 }
 
 // ── Accumulation ──────────────────────────────────────────────────────────────
@@ -323,6 +345,11 @@ fn count(n: usize) -> u64 {
 
 fn to_i64(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+#[allow(clippy::cast_precision_loss)] // token counts stay far below 2^52
+fn to_f64(n: u64) -> f64 {
+    n as f64
 }
 
 fn clip(label: &str) -> String {
@@ -621,6 +648,8 @@ pub fn summarize(
     let mut warmup = WarmupAcc::default();
     let mut shadow = ShadowAcc::default();
     let mut bodies = BodiesAcc::default();
+    let mut estimates = EstimateAcc::default();
+    let mut cache_diagnostics = CacheAcc::default();
     let (mut since, mut until): (Option<i64>, Option<i64>) = (None, None);
 
     for r in rows {
@@ -635,6 +664,8 @@ pub fn summarize(
         warmup.add(r);
         shadow.add(r);
         bodies.add(r);
+        estimates.add(r);
+        cache_diagnostics.add(r);
 
         let Some(report) = &r.optimization else {
             if let Some(ms) = completed_duration(r) {
@@ -705,6 +736,8 @@ pub fn summarize(
         warmup: warmup.finish(),
         shadow_compression: shadow.finish(group_limit),
         request_bodies: bodies.finish(group_limit),
+        input_estimates: estimates.finish(),
+        cache_diagnostics: cache_diagnostics.finish(),
     }
 }
 

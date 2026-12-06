@@ -1,0 +1,42 @@
+id: unknown_model_not_found
+title: A model no connection serves is a non-retryable 404, never a 502
+contract: When no connection is configured to serve the requested model (a combo is judged by the model it sends upstream), the gateway answers 404 in the client's own dialect and calls no upstream. A known model whose connections are only busy, cooling, unhealthy or capped keeps its own answer; it is never reported as missing
+phase: Admitted
+
+arrange:
+  connections:
+    - id: conn-001
+      models: ["claude-*"]
+      healthy: true
+  admission_limit: 100
+  upstream_behavior: unreachable  # must never be reached
+
+act:
+  request:
+    method: POST
+    path: /v1/messages
+    headers:
+      content-type: application/json
+      x-client-id: client-test
+      x-tenant-id: tenant-test
+    body:
+      model: qwen3-coder-plus
+      max_tokens: 100
+      messages:
+        - role: user
+          content: hello
+
+assert:
+  http_status: 404
+  error_type: not_found_error
+  invariants:
+    - "Anthropic clients read {type: error, error: {type: not_found_error, message}}; OpenAI Chat clients read {error: {type: invalid_request_error, code: model_not_found, param: null, message}}"
+    - "The message names the model and says that no configured connection serves it; no connection, address or account appears in it"
+    - "No retry-after header: SDKs do not retry a 404, unlike the 502 this replaces"
+    - "Upstream is NEVER contacted and no failover attempt is made"
+    - "A streaming request gets the same JSON error, never an SSE stream"
+    - "Decision record: retryable=false"
+    - "Judged on configuration alone: a connection that is cooling, full, unhealthy or capped still serves its models, and the request keeps its 429, 502 or 402"
+    - "Dots and dashes name the same model (claude-sonnet-4.6 and claude-sonnet-4-6); glob patterns in a connection's models serve what they cover, on every provider kind"
+    - "A catalog with no connection at all is an outage (502), not a missing model"
+    - "A pinned connection (the console Test button) skips the check and may probe a model its account offers"

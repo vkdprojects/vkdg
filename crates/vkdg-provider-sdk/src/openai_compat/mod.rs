@@ -214,6 +214,7 @@ impl ProviderAdapter for OpenAiCompatAdapter {
             headers: bearer_headers(token),
             body: chat_completions_body(req, model),
             is_streaming: req.stream,
+            request_gzip: false,
         })
     }
 

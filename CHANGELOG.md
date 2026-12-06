@@ -7,6 +7,25 @@ Versioning: [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- **Outbound Anthropic gzip:** Anthropic API and Claude Code requests to the official Messages
+  endpoint use fast gzip when a body of at least 1 KiB shrinks. Large bodies compress off the
+  async workers. An explicit 415 gets one identity retry; other failures never trigger a
+  compression replay. `VKDG_UPSTREAM_GZIP=0` disables it at startup. Custom endpoints and SSE
+  responses stay unchanged. This reduces network bytes, not billed tokens.
+- **Auditable input estimates:** request history separates the original byte-based estimate,
+  a bounded prediction calibrated from earlier responses for the same client, connection and
+  model, and the input tokens the provider actually reported. Calibration never replaces billed
+  usage or changes models, cache TTLs or compaction settings.
+- **Cache rewrite diagnostics:** the console distinguishes account changes, context shrinkage,
+  gaps compatible with expiry and unexplained large writes. It reports five-minute, one-hour
+  and unspecified cache writes separately. A timing correlation is not proof of a cache miss.
+- **Price provenance:** new priced requests retain the pattern, rates and calculation revision
+  used for that response. Explicit one-hour cache writes use the 2x input rate; five-minute
+  writes use 1.25x. Unspecified writes retain the legacy estimate and historical costs stay as
+  recorded. Subscription and unpriced-model costs remain unknown.
+- **Unavailable conversation models:** a model no configured connection serves returns a clear
+  HTTP 404 without an upstream call, instead of a retryable capacity error. Known models whose
+  accounts are full, cooling down or capped keep their existing capacity or spend behavior.
 - **Compressed request bodies:** the data plane decodes `Content-Encoding: gzip` (also `x-gzip`),
   `deflate` (zlib framing, as RFC 9110 defines it) and `zstd` on request bodies, in any case.
   `identity` or no header is unchanged. Any other coding, or a list of codings, is `415` naming the
@@ -15,8 +34,7 @@ Versioning: [Semantic Versioning](https://semver.org/).
   after at most one limit of memory. Bodies over 64 KiB decode on the blocking pool. Request
   history records `request_encoding`, `request_wire_bytes` and `request_decoded_bytes` for
   requests that arrived encoded. This saves upload bandwidth and latency only: providers bill
-  tokens, so a request costs the same compressed or not. The gateway does not compress what it
-  sends to providers, or SSE responses.
+  tokens, so a request costs the same compressed or not. SSE responses stay uncompressed.
 - **Per-connection spend limits (opt-in):** `spend_limits` on a connection is a list of up to five
   limits, one per period: `hour`, `day`, `week` and `month` (rolling windows of 60 minutes, 24 hours,
   7 days and 30 days, not calendar periods) and `total` (everything counted since the limit was set or

@@ -94,17 +94,16 @@ async fn run_pipeline_steps(
     // is enforced too late and costs are already incurred.
     if let Some(budget) = &csr.budget_policy {
         if let Some(max_cost) = budget.max_cost_microdollars {
-            let estimated_tokens: u64 = if let Operation::Conversation(conv_req) = &operation {
-                conv_req
-                    .messages
-                    .iter()
-                    .map(|m| match &m.content {
-                        vkdg_operations::MessageContent::Text(s) => (s.len() as u64) / 4,
-                        vkdg_operations::MessageContent::Blocks(_) => 50,
-                    })
-                    .sum()
-            } else {
-                0
+            // The canonical estimate of the whole request (messages, system prompt, tool
+            // declarations and images), the one compression uses: a coding request is mostly
+            // tool results, tool definitions and a long system prompt, which counting message
+            // text alone leaves out. Never the calibrated prediction: budgets and prices are
+            // not fed by it.
+            let estimated_tokens = match &operation {
+                Operation::Conversation(conv_req) => {
+                    u64::from(vkdg_policy_compress::estimate_request_tokens(conv_req))
+                }
+                _ => 0,
             };
             // Input-only estimate at the highest price any provider lists for
             // the model; $3/M when none does, so an unpriced model still counts.
@@ -147,6 +146,13 @@ async fn run_pipeline_steps(
         .combo_model
         .clone()
         .unwrap_or_else(|| ctx.envelope.model_requested.clone());
+    // A model no connection is configured to serve is a 404 now, not a "no eligible
+    // connection" later (a 502 that clients retry). Judged on configuration alone, so a
+    // known model that is only busy, cooling or capped still goes on to routing, which
+    // says so; a pinned connection (the console's test) skips the check.
+    if let Some(missing) = super::model_availability::unserved(pipeline, ctx, &effective_model) {
+        return Err(missing);
+    }
     let filter = {
         let mut reason_map: HashMap<ConnectionId, String> = excluded
             .iter()
@@ -379,6 +385,13 @@ async fn run_pipeline_steps(
     // the upstream call returns (step 9). Off, ineligible and no-store requests pass.
     let warmup_lead =
         super::warmup::admit(pipeline, ctx, efficiency, &operation, &connection_id).await;
+
+    // 6c. Input estimate ───────────────────────────────────────────────────────
+    // The request goes upstream exactly as `operation` is now, on `connection_id`. Predict its
+    // input from what earlier responses taught, before this one can teach anything;
+    // `RequestLog::finish` sets the provider's own count beside it when the response ends.
+    // A replay never gets here.
+    super::phases::record_input_estimate(pipeline, ctx, &operation, &connection_id);
 
     // 7. Account reservation: connection + RAII guard, then credential ──────────
     ctx.connection_id = Some(connection_id.clone());
@@ -1600,6 +1613,7 @@ mod tests {
                 headers: http::HeaderMap::new(),
                 body: Bytes::new(),
                 is_streaming: false,
+                request_gzip: false,
             })
         }
     }
@@ -2115,5 +2129,301 @@ mod tests {
         let resp = run_conversation_pipeline(Arc::clone(&p), ctx, make_conv_op()).await;
         assert_eq!(resp.status(), http::StatusCode::OK);
         assert_eq!((hits(&a_hits), hits(&api_hits)), (0, 1));
+    }
+
+    // Input estimates as the pipeline logs them: before the request runs, from the request as
+    // it is sent, for the connection that serves it; and the budget's count of the same request.
+    mod input_estimates {
+        use super::*;
+        use crate::efficiency::EfficiencyRuntime;
+        use crate::pipeline::PendingLog;
+        use vkdg_admin::handlers::requests::{
+            RequestLog, RequestRecord, ResponseTiming, STATUS_PENDING,
+        };
+        use vkdg_core::efficiency::{
+            CompressionConfig, EfficiencyConfig, ESTIMATE_BYTES_PER_4, ESTIMATE_PROVIDER_CALIBRATED,
+        };
+        use vkdg_core::pricing::BilledTokens;
+        use vkdg_operations::{ContentBlock, Message, MessageContent, Role, Tool};
+
+        /// The plain estimate of `sized_op`.
+        const RAW: u32 = 10_000;
+        const MODEL: &str = "claude-sonnet-4-6";
+
+        fn row_of(resp: &Response) -> RequestRecord {
+            resp.extensions()
+                .get::<PendingLog>()
+                .expect("row attached")
+                .record
+                .clone()
+        }
+
+        /// A text request whose plain estimate is exactly `RAW` tokens: `ceil(39_984 / 4)` for
+        /// the text and 4 for the message's framing.
+        fn sized_op() -> Operation {
+            Operation::Conversation(ConversationRequest {
+                model: MODEL.into(),
+                messages: vec![Message {
+                    role: Role::User,
+                    content: MessageContent::Text("x".repeat(39_984)),
+                }],
+                max_tokens: Some(100),
+                ..Default::default()
+            })
+        }
+
+        /// Eight completed responses of the key `test` for `MODEL` on `connection`, each
+        /// reporting `times` times the estimate.
+        fn teach(log: &RequestLog, connection: &str, times: u64) {
+            for n in 0..8 {
+                let id = format!("{connection}-{n}");
+                let row: RequestRecord = serde_json::from_value(json!({
+                    "request_id": id, "model": "m", "api_type": "anthropic",
+                    "status": STATUS_PENDING, "started_at_ms": 1,
+                    "key_id": "test", "connection_id": connection,
+                    "optimization": {
+                        "upstream_model": MODEL,
+                        "input_estimate": {
+                            "raw_tokens": RAW, "tokens": RAW, "method": ESTIMATE_BYTES_PER_4,
+                            "calibration_samples": 0, "reported_tokens": null, "ratio": null
+                        }
+                    }
+                }))
+                .unwrap();
+                log.push(&row);
+                let reported = BilledTokens {
+                    input: u64::from(RAW) * times,
+                    output: 1,
+                    ..BilledTokens::default()
+                };
+                log.finish(
+                    &id,
+                    reported,
+                    Some("completed"),
+                    None,
+                    None,
+                    None,
+                    ResponseTiming::default(),
+                );
+            }
+        }
+
+        // Plausible wrong impl refuted: an estimate of the request as the client sent it
+        // (before compression), or of what a later step changes, so that the raw count and the
+        // provider's count describe different requests. The report's own compression figures
+        // are the independent expectation.
+        #[tokio::test]
+        async fn the_estimate_describes_the_request_as_prepared_and_sent_upstream() {
+            let (url, _) = canned_upstream(200, None).await;
+            let mut p = Arc::try_unwrap(pinned_pipeline(&[url], true))
+                .ok()
+                .expect("sole owner");
+            p.request_log = Some(RequestLog::new());
+            p.efficiency = Arc::new(
+                EfficiencyRuntime::new(EfficiencyConfig {
+                    compression: CompressionConfig {
+                        enabled: true,
+                        ..CompressionConfig::default()
+                    },
+                    ..EfficiencyConfig::default()
+                })
+                .expect("a valid policy"),
+            );
+            let passing = "test suite::case ... ok\n".repeat(400);
+            let op = Operation::Conversation(ConversationRequest {
+                model: MODEL.into(),
+                messages: vec![Message {
+                    role: Role::User,
+                    content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                        tool_use_id: "toolu_1".into(),
+                        content: format!(
+                            "running tests\n{passing}\ntest result: ok. 400 passed; 0 failed\n"
+                        ),
+                        images: vec![],
+                        is_error: false,
+                        cache_control: None,
+                    }]),
+                }],
+                max_tokens: Some(100),
+                ..Default::default()
+            });
+
+            let resp = run_conversation_pipeline(Arc::new(p), make_ctx(MODEL), op).await;
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            let report = row_of(&resp).optimization.expect("a report is kept");
+            let compression = report.compression.expect("the tool result was compressed");
+            assert!(
+                compression.applied
+                    && compression.estimated_tokens_after < compression.estimated_tokens_before
+            );
+            let estimate = report
+                .input_estimate
+                .expect("an estimate is logged before the request runs");
+            assert_eq!(
+                estimate.raw_tokens, compression.estimated_tokens_after,
+                "the raw estimate is of the compressed request that went upstream"
+            );
+            assert_eq!(
+                (
+                    estimate.tokens,
+                    estimate.method.as_str(),
+                    estimate.calibration_samples
+                ),
+                (estimate.raw_tokens, ESTIMATE_BYTES_PER_4, 0),
+                "no samples yet: the plain estimate, honestly labelled"
+            );
+            assert_eq!(
+                (estimate.reported_tokens, estimate.ratio),
+                (None, None),
+                "nothing is measured before the response ends"
+            );
+            assert_eq!(report.upstream_model.as_deref(), Some(MODEL));
+        }
+
+        // Plausible wrong impl refuted: a failover that reports the estimate made for the
+        // connection that failed (its calibration says 3x), or keeps the failed attempt's
+        // state, instead of predicting afresh for the connection that served (2x).
+        #[tokio::test]
+        async fn a_failover_reports_the_estimate_of_the_connection_that_served() {
+            let (failing, failing_hits) = canned_upstream(429, Some("18000")).await;
+            let (serving, _) = canned_upstream(200, None).await;
+            let mut p = Arc::try_unwrap(pinned_pipeline(&[failing, serving], true))
+                .ok()
+                .expect("sole owner");
+            let log = RequestLog::new();
+            teach(&log, "conn-0", 3);
+            teach(&log, "conn-1", 2);
+            p.request_log = Some(Arc::clone(&log));
+
+            let resp = run_conversation_pipeline(Arc::new(p), make_ctx(MODEL), sized_op()).await;
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            assert_eq!(failing_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let row = row_of(&resp);
+            assert_eq!(row.connection_id.as_deref(), Some("conn-1"));
+            let estimate = row
+                .optimization
+                .and_then(|report| report.input_estimate)
+                .expect("the serving attempt logged an estimate");
+            assert_eq!(estimate.raw_tokens, RAW);
+            assert_eq!(estimate.method, ESTIMATE_PROVIDER_CALIBRATED);
+            assert_eq!(
+                (estimate.tokens, estimate.calibration_samples),
+                (2 * RAW, 8),
+                "the serving connection's own 2x, not the failed attempt's 3x"
+            );
+        }
+
+        // Plausible wrong impl refuted: a budget estimate that counts only the text of the
+        // messages (a flat 50 tokens per block, nothing for the system prompt or the tool
+        // declarations), so a coding request made of tool results, a long system prompt and a
+        // large tool list passes a cap it exceeds many times over and is billed upstream.
+        #[tokio::test]
+        async fn a_combo_budget_counts_tool_results_system_prompts_and_tool_definitions() {
+            use vkdg_combos::{BudgetPolicy, Combo, ComboResolver};
+
+            let combo = Combo {
+                id: "capped".into(),
+                match_patterns: vec!["capped".into()],
+                strategy: StrategyKind::FallbackChain,
+                targets: vec![],
+                compression: None,
+                cache: None,
+                budget: Some(BudgetPolicy {
+                    // $0.01: 3,333 tokens at the $3/M default for an unpriced model.
+                    max_cost_microdollars: Some(10_000),
+                    overflow: "strict".into(),
+                }),
+                mode_pack: None,
+                model: None,
+            };
+            let mut registry = ProviderRegistry::empty();
+            registry.register(Arc::new(StubAdapter));
+            let mut state = PipelineState::minimal(
+                Arc::new(AdmissionGuard::new(100)),
+                Arc::new(VkdgRouter::new(vec![])),
+                Arc::new(ConnectionCatalog::new(vec![])),
+                Arc::new(CredentialManager::new()),
+                Arc::new(HttpClient::new()),
+                Arc::new(DecisionRecordExporter::new()),
+                Arc::new(registry),
+            );
+            state.combo_resolver = Some(Arc::new(ComboResolver::new(vec![combo])));
+            let pipeline = Arc::new(state);
+
+            let text = |text: &str| Message {
+                role: Role::User,
+                content: MessageContent::Text(text.into()),
+            };
+            // 400,000 bytes are 100,000 estimated tokens: thirty times the cap.
+            let big = "x".repeat(400_000);
+            let requests = [
+                (
+                    "a long tool result",
+                    ConversationRequest {
+                        messages: vec![Message {
+                            role: Role::User,
+                            content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                                tool_use_id: "toolu_1".into(),
+                                content: big.clone(),
+                                images: vec![],
+                                is_error: false,
+                                cache_control: None,
+                            }]),
+                        }],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "a long system prompt",
+                    ConversationRequest {
+                        system: Some(big.clone()),
+                        messages: vec![text("hi")],
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "large tool definitions",
+                    ConversationRequest {
+                        messages: vec![text("hi")],
+                        tools: vec![Tool {
+                            name: "search".into(),
+                            description: Some(big),
+                            input_schema: json!({"type": "object"}),
+                            cache_control: None,
+                        }],
+                        ..Default::default()
+                    },
+                ),
+            ];
+            for (what, request) in requests {
+                let resp = run_conversation_pipeline(
+                    Arc::clone(&pipeline),
+                    make_ctx("capped"),
+                    Operation::Conversation(request),
+                )
+                .await;
+                assert_eq!(
+                    resp.status().as_u16(),
+                    402,
+                    "{what} must stop at the budget before any upstream attempt"
+                );
+            }
+
+            let small = ConversationRequest {
+                messages: vec![text("hello world")],
+                ..Default::default()
+            };
+            let resp = run_conversation_pipeline(
+                pipeline,
+                make_ctx("capped"),
+                Operation::Conversation(small),
+            )
+            .await;
+            assert_ne!(
+                resp.status().as_u16(),
+                402,
+                "the cap is not a blanket refusal"
+            );
+        }
     }
 }

@@ -190,6 +190,7 @@ impl ProviderAdapter for KiroAdapter {
                 .map_err(|e| ProviderError::Serialization(e.to_string()))?
                 .into(),
             is_streaming: true,
+            request_gzip: false,
         })
     }
 

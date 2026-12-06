@@ -157,6 +157,29 @@ impl ConnectionCatalog {
             .collect()
     }
 
+    /// True when this catalog holds connections and none of them lists `model` in its
+    /// `models`: the gateway does not know the model, as opposed to knowing it and having
+    /// no room for it now.
+    ///
+    /// Configuration only. Health, cooldown, load and spend caps are the reasons a known
+    /// model is unavailable for a while (see [`ConnectionCatalog::unroutable`]) and never
+    /// make it unserved. Names match as routing matches them (glob patterns, versions
+    /// compared in their dash form), so a model that routing would hand to a connection is
+    /// never reported here, whichever route or combo got it that far.
+    ///
+    /// An empty catalog is not an unserved model: with no connection at all every request
+    /// fails the same way, which is an outage and is reported as one. A connection whose
+    /// lock a writer holds counts as serving, as in [`ConnectionCatalog::not_serving_model`]:
+    /// a missed read must not turn a known model into one that clients, told it does not
+    /// exist, will not retry.
+    pub fn is_model_unserved(&self, model: &str) -> bool {
+        let connections = self.connections.read();
+        !connections.is_empty()
+            && !connections
+                .values()
+                .any(|arc| arc.try_read().map_or(true, |conn| conn.serves_model(model)))
+    }
+
     /// Connections that cannot take this request right now, each with the reason.
     ///
     /// Four independent causes, and the caller needs them separated in the
@@ -520,6 +543,7 @@ mod reload_tests {
         );
         assert_eq!(catalog.not_serving_model("claude-sonnet-4-6").len(), 0);
         assert_eq!(catalog.unroutable("claude-sonnet-4-6").len(), 0);
+        assert!(!catalog.is_model_unserved("claude-sonnet-4-6"));
 
         cool(&catalog, "kiro", 429, Some(60)).await;
         assert!(
@@ -528,12 +552,17 @@ mod reload_tests {
                 .is_some(),
             "a cooling connection serving the model (by dot/dash) is counted"
         );
+        assert!(
+            !catalog.is_model_unserved("claude-sonnet-4-6"),
+            "cooling is not a catalogue decision"
+        );
 
         // And a different version is still not served.
         assert_eq!(catalog.not_serving_model("claude-sonnet-4-5"), [id]);
         assert!(catalog
             .secs_until_cooldown_ends("claude-sonnet-4-5")
             .is_none());
+        assert!(catalog.is_model_unserved("claude-sonnet-4-5"));
     }
 
     // Plausible wrong impl: snapshot reports configured capacity or a stale
@@ -571,5 +600,74 @@ mod reload_tests {
         let all = all.await;
         assert_eq!(all.len(), 2);
         assert_eq!(all[&ConnectionId("a".into())], 1);
+    }
+
+    // Plausible wrong impl: "unserved" read off the connections' health or load, so a rate
+    // limit turns into a "does not exist" that clients never retry; or off the first
+    // connection only; or a wildcard read as a literal; or an answer fixed at startup.
+    #[tokio::test]
+    async fn a_model_is_unserved_only_when_no_connection_lists_it() {
+        let catalog = ConnectionCatalog::new(vec![
+            cfg("claude", &["claude-*"], 1),
+            cfg("fixed", &["glm-5", "o?-mini"], 1),
+        ]);
+        for served in ["claude-sonnet-5", "glm-5", "o3-mini"] {
+            assert!(!catalog.is_model_unserved(served), "{served}");
+        }
+        for unserved in ["qwen3-coder", "glm-5.1", "o33-mini", "claude", ""] {
+            assert!(catalog.is_model_unserved(unserved), "{unserved:?}");
+        }
+
+        // Cooling, unhealthy and full connections still list their models.
+        cool(&catalog, "claude", 429, Some(600)).await;
+        catalog
+            .get(&ConnectionId("fixed".into()))
+            .unwrap()
+            .write()
+            .await
+            .state = crate::connection::ConnectionState::Degraded {
+            since: chrono::Utc::now(),
+        };
+        let full = catalog
+            .get(&ConnectionId("claude".into()))
+            .unwrap()
+            .read()
+            .await
+            .acquire();
+        assert!(full.is_some(), "the only slot is taken");
+        for served in ["claude-sonnet-5", "glm-5", "o3-mini"] {
+            assert!(
+                !catalog.is_model_unserved(served),
+                "{served} is only unavailable"
+            );
+        }
+        assert!(catalog.is_model_unserved("qwen3-coder"));
+
+        // A reload is seen by the next request.
+        catalog.apply(vec![cfg("claude", &["qwen*"], 1)]).await;
+        assert!(!catalog.is_model_unserved("qwen3-coder"));
+        assert!(catalog.is_model_unserved("claude-sonnet-5"));
+    }
+
+    // Plausible wrong impl: a connection whose lock a writer holds at the moment of the read
+    // is skipped like one that does not list the model, so a known model is answered "does
+    // not exist" (404, never retried) while one of its accounts is being cooled; or an empty
+    // catalog (an outage, 502) is answered as an unknown model.
+    #[tokio::test]
+    async fn a_missed_read_or_an_empty_catalog_never_makes_a_model_unserved() {
+        let catalog = ConnectionCatalog::new(vec![cfg("a", &["claude-*"], 4)]);
+        let writer = catalog.get(&ConnectionId("a".into())).unwrap();
+        let held = writer.write().await;
+        assert!(
+            !catalog.is_model_unserved("claude-sonnet-5"),
+            "the writer may be cooling the very connection that serves it"
+        );
+        drop(held);
+        assert!(catalog.is_model_unserved("qwen3-coder"), "readable again");
+
+        assert!(
+            !ConnectionCatalog::new(vec![]).is_model_unserved("claude-sonnet-5"),
+            "nothing configured is an outage, not a missing model"
+        );
     }
 }

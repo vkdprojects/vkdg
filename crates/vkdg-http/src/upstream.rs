@@ -1,5 +1,7 @@
 // Upstream HTTP client — wraps reqwest for forwarding requests to AI providers.
 
+mod request_compression;
+
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::time::Duration;
@@ -19,6 +21,7 @@ pub struct UpstreamRequest {
     pub url: String,
     pub headers: HeaderMap,
     pub body: Bytes,
+    pub request_gzip: bool,
     /// Local address the connection must leave from: the account's `outbound_ip`. `None` is the
     /// host's default route. An assigned source is never abandoned for it: when the address
     /// cannot be used the request fails.
@@ -46,6 +49,7 @@ impl UpstreamRequest {
             headers: prepared.headers,
             body: prepared.body,
             source,
+            request_gzip: prepared.request_gzip,
         })
     }
 }
@@ -74,6 +78,8 @@ pub enum UpstreamResponse {
 /// (`x-api-key`) is never replayed to another host.
 pub struct HttpClient {
     clients: SourceClients,
+    /// Startup kill switch; adapters still decide which endpoints support gzip.
+    request_gzip_enabled: bool,
 }
 
 impl HttpClient {
@@ -102,7 +108,10 @@ impl HttpClient {
         let clients = SourceClients::new(connect_timeout);
         // Built now rather than on the first request, so a broken TLS stack stops startup.
         clients.get(None).expect("failed to build reqwest client");
-        Self { clients }
+        Self {
+            clients,
+            request_gzip_enabled: std::env::var("VKDG_UPSTREAM_GZIP").as_deref() != Ok("0"),
+        }
     }
 
     /// Send an upstream request.
@@ -131,16 +140,33 @@ impl HttpClient {
             }
         }
 
+        let encoded = request_compression::encode(
+            req.body,
+            &mut reqwest_headers,
+            req.request_gzip && self.request_gzip_enabled,
+        )
+        .await?;
+
         let reqwest_method = reqwest::Method::from_bytes(req.method.as_str().as_bytes())
             .map_err(|e| VkdgError::Internal(format!("invalid method: {e}")))?;
 
         let source = req.source;
-        let resp = self
-            .clients
-            .get(source)?
+        let client = self.clients.get(source)?;
+        // Retain only a cheap Bytes reference for an explicit encoding rejection.
+        // Never replay ambiguous failures: the provider may have accepted billable work.
+        let identity_retry = encoded.original.map(|body| {
+            let mut headers = reqwest_headers.clone();
+            headers.remove(http::header::CONTENT_ENCODING);
+            headers.remove(http::header::CONTENT_LENGTH);
+            client
+                .request(reqwest_method.clone(), &req.url)
+                .headers(headers)
+                .body(body)
+        });
+        let mut resp = client
             .request(reqwest_method, &req.url)
             .headers(reqwest_headers)
-            .body(req.body)
+            .body(encoded.body)
             .send()
             .await
             .map_err(|e| VkdgError::UpstreamError {
@@ -148,6 +174,21 @@ impl HttpClient {
                 message: send_failure(&e, source),
                 retry_after: None,
             })?;
+
+        if resp.status() == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
+            if let Some(retry) = identity_retry {
+                tracing::warn!(
+                    event = "upstream_request_gzip_rejected",
+                    "upstream rejected gzip with 415; retrying once without compression"
+                );
+                drop(resp);
+                resp = retry.send().await.map_err(|e| VkdgError::UpstreamError {
+                    code: 0,
+                    message: send_failure(&e, source),
+                    retry_after: None,
+                })?;
+            }
+        }
 
         let status = resp.status().as_u16();
 
@@ -251,6 +292,7 @@ mod tests {
             headers: HeaderMap::new(),
             body: Bytes::new(),
             source: None,
+            request_gzip: false,
         };
 
         let started = std::time::Instant::now();
@@ -336,6 +378,7 @@ mod tests {
             headers: HeaderMap::new(),
             body: Bytes::new(),
             source: None,
+            request_gzip: false,
         };
 
         let started = std::time::Instant::now();
@@ -501,6 +544,7 @@ mod tests {
             headers: HeaderMap::new(),
             body: Bytes::new(),
             source,
+            request_gzip: false,
         }
     }
 
@@ -510,6 +554,7 @@ mod tests {
             headers: HeaderMap::new(),
             body: Bytes::new(),
             is_streaming: false,
+            request_gzip: false,
         }
     }
 
@@ -740,6 +785,7 @@ mod tests {
                 headers,
                 body: Bytes::new(),
                 source,
+                request_gzip: false,
             };
             match client.send(req, false).await {
                 Err(VkdgError::UpstreamError { code: 302, .. }) => {}

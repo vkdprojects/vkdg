@@ -101,6 +101,7 @@ impl ProviderAdapter for KiroLikeAdapter {
             headers: http::HeaderMap::new(),
             body: bytes::Bytes::new(),
             is_streaming: true,
+            request_gzip: false,
         })
     }
 

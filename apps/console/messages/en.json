@@ -910,5 +910,8 @@
   "eff_cw_ttl_tokens": "5 min {m5} · 1 hour {h1} · no TTL reported {unspecified}",
   "eff_cw_ttl_requests": "The provider reported a TTL split for {split} requests and not for {unsplit}. Tokens with no reported TTL are costed at the 5-minute rate.",
   "eff_cw_gap": "Gap since the previous request: p50 {p50} · p95 {p95} over {n} requests",
-  "eff_cw_note": "Reasons come from timing and request shape. A long gap means the entry may have expired, not that it did, and no dollar saving is inferred."
+  "eff_cw_note": "Reasons come from timing and request shape. A long gap means the entry may have expired, not that it did, and no dollar saving is inferred.",
+  "overview_reauth_title": "Sign-in expired",
+  "overview_reauth_desc": "{labels}. Reconnect them to restore capacity.",
+  "overview_reauth_action": "Go to Accounts"
 }

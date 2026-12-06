@@ -6,8 +6,9 @@
   import { enabledFeatures } from '$lib/efficiency.js';
   import { formatNumber, formatPercent, formatTime } from '$lib/format.js';
   import { connectionStatusLabel, formatCountdown, formatDuration, requestStatusLabel, secondsUntil } from '$lib/status.js';
+  import { needsLogin } from '$lib/reauth.js';
   import { m } from '$lib/paraglide/messages.js';
-  import { PlusIcon, ArrowRight, Network, Gauge, GitCommitHorizontal } from 'lucide-svelte';
+  import { PlusIcon, ArrowRight, Network, Gauge, GitCommitHorizontal, AlertTriangle } from 'lucide-svelte';
 
   let system = $state<SystemInfo | null>(null);
   let connections = $state<ConnectionSummary[]>([]);
@@ -19,6 +20,7 @@
   const active = $derived(connections.reduce((n, c) => n + c.active_requests, 0));
   const capacity = $derived(connections.reduce((n, c) => n + c.max_concurrent, 0));
   const accountsById = $derived(new Map(accounts.map((a) => [a.id, a])));
+  const reauthAccounts = $derived(needsLogin(accounts));
 
   // Efficiency is optional: a gateway without it, or a failed read, leaves the overview as it was.
   let efficiency = $state<{ view: EfficiencyView; stats: EfficiencyStats } | null>(null);
@@ -75,6 +77,16 @@
   {:else if error}
     <p class="error-msg" role="alert">{error}</p>
   {:else if system}
+    {#if reauthAccounts.length > 0}
+      <aside class="reauth-banner" role="alert">
+        <span class="reauth-icon"><AlertTriangle size={16} /></span>
+        <div>
+          <strong>{m.overview_reauth_title()}</strong>
+          <p>{m.overview_reauth_desc({ labels: reauthAccounts.map((a) => a.label).join(', ') })}</p>
+        </div>
+        <a class="reauth-link" href="/accounts">{m.overview_reauth_action()} <ArrowRight size={13} /></a>
+      </aside>
+    {/if}
     <section class="hero" aria-label={m.overview_vitals()}>
       <div class="tile lead">
         <Stat label={m.system_status()} value={system.status} tone={system.status === 'ok' || system.status === 'healthy' ? 'success' : 'default'}>
@@ -251,4 +263,28 @@
   .efficiency { margin-top: var(--space-4); }
   .eff-tiles { padding: var(--space-4) var(--space-5) 0; margin-bottom: 0; }
   .eff-note { margin: 0; padding: var(--space-3) var(--space-5); font-size: var(--text-xs); color: var(--text-3); }
+
+/* A dead sign-in is invisible in the connection list; this banner is the
+   overview's loud signal so capacity loss cannot go unnoticed for days. */
+.reauth-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--warning);
+  border-radius: var(--radius);
+  background: var(--bg-surface);
+  margin-bottom: var(--space-3);
+}
+.reauth-icon { color: var(--warning); display: flex; flex: none; }
+.reauth-banner p { margin: 0; }
+.reauth-link {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--accent);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
 </style>

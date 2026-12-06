@@ -82,7 +82,7 @@ describe('deleteConnection', () => {
     );
 
     await expect(api.deleteConnection('claude code/1')).resolves.toBeUndefined();
-    expect(seen).toEqual({ method: 'DELETEE', id: 'claude code/1' });
+    expect(seen).toEqual({ method: 'DELETE', id: 'claude code/1' });
   });
 
   // Wrong impl: a store failure is swallowed and the row disappears from the UI only to come back.
@@ -305,7 +305,7 @@ describe('the round-two efficiency settings', () => {
 
 describe('clearEfficiencyOverride', () => {
   // Wrong impl: wrong verb, or the revision left out of the query so the gateway cannot refuse a stale clear.
-  it('DELETEs naming the revision in the query and returns the live settings', async () => {
+  it('sends DELETE naming the revision in the query and returns the live settings', async () => {
     let seen: { method: string; revision: string | null; text: string } | undefined;
     server.use(
       http.delete(`${BASE}/admin/v1/efficiency/config`, async ({ request }) => {

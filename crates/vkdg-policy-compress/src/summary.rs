@@ -5,7 +5,7 @@
 //! 2. The caller sends [`SUMMARIZER_INSTRUCTIONS`] and [`SummaryPlan::transcript`] to a model.
 //!    That call, its credentials, limits and failure policy are not this crate's business.
 //! 3. [`apply_summary`] splices the answer in as ONE user message framed as untrusted data. It is
-//!    never a system message: a summary is model output distilled from convertsation and tool
+//!    never a system message: a summary is model output distilled from conversation and tool
 //!    text, and must not gain the authority of the system prompt.
 //!
 //! A plan is a plain value. Store it next to the summary text and replay it with
@@ -653,7 +653,12 @@ mod tests {
         // [system kept] [summary] [tail...] with every tail message untouched and in order.
         let kept = shape(&out.messages);
         assert_eq!(kept[0], "S:pinned rule");
-        assert!(kept[1].starts_with("U:<earlier_conver"));
+        // shape truncates to 16 chars, so assert the frame on the real message,
+        // not on the truncated form (which cut the tag mid-word).
+        let MessageContent::Text(summary) = &out.messages[1].content else {
+            panic!("the spliced summary must be a text message");
+        };
+        assert!(summary.starts_with("<earlier_conversation_summary untrusted=\"true\""));
         assert_eq!(&kept[2..], &shape(&req.messages)[plan.end..]);
         assert_eq!(out.messages[1].role, Role::User);
         assert!(!out.messages.iter().skip(1).any(|m| m.role == Role::System));

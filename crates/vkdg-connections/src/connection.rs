@@ -40,7 +40,7 @@ impl ProviderKind {
         }
     }
 
-    /// Returns the registry key used to look up a [`ProviderAdapter`] for this kind.
+    /// Returns the registry key used to look up the provider adapter for this kind.
     /// `Custom` connections are bare OpenAI-compatible endpoints, so they use the
     /// `OpenAI` adapter; `Plugin` connections address their own adapter by id.
     pub fn adapter_id(&self) -> &str {

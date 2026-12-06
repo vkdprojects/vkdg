@@ -40,7 +40,6 @@ allow = [
 [bans]
 # Warn on duplicate versions; upgrade to "deny" once the tree is clean.
 multiple-versions = "warn"
-wildcard-dep-sources = "deny"
 # VKDG uses reqwest with rustls-tls; openssl must never appear.
 deny = [
     { crate = "openssl", use-instead = "rustls" },
@@ -51,5 +50,7 @@ skip = []
 
 [sources]
 unknown-registry = "deny"
+# Wildcard source locations (crate.io/generic git) are denied.
+wildcards = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]

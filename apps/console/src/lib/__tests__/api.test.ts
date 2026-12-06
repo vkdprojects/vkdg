@@ -82,7 +82,7 @@ describe('deleteConnection', () => {
     );
 
     await expect(api.deleteConnection('claude code/1')).resolves.toBeUndefined();
-    expect(seen).toEqual({ method: 'DELETE', id: 'claude code/1' });
+    expect(seen).toEqual({ method: 'DELETEE', id: 'claude code/1' });
   });
 
   // Wrong impl: a store failure is swallowed and the row disappears from the UI only to come back.

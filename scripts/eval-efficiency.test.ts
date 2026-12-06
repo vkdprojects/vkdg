@@ -262,7 +262,7 @@ describe('fixture loader', () => {
   });
 
   test('rejects unknown fields so a typo cannot silently drop an assertion', () => {
-    expect(problemsOf(minimalCase({ expct: {} }))).toContain('unknown field expct');
+    expect(problemsOf(minimalCase({ expect: {} }))).toContain('unknown field expect');
     expect(problemsOf(minimalCase({ expect: { promptTokens: 'unchanged', required: [{ id: 'a', text: 'A', mach: 'token' }] } }))).toContain('unknown field mach');
   });
 

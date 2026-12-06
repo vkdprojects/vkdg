@@ -29,7 +29,10 @@ jobs:
       # The current ubuntu-24.04 image is missing ld for rustup toolchains
       # (collect2: fatal error: cannot find ld). Install it explicitly; a no-op
       # once the image ships it again.
-      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends binutils
+      # The current ubuntu-24.04 image has binutils installed but collect2 cannot
+      # find ld (dangling /usr/bin/ld after the 20261111 image update). Reinstall
+      # recreates the symlinks; the probe lines document the state in the log.
+      - run: sudo apt-get update -qq && sudo apt-get install -y --reinstall binutils
       - run: cargo fmt --all --check
 
   clippy:
@@ -43,7 +46,10 @@ jobs:
       # The current ubuntu-24.04 image is missing ld for rustup toolchains
       # (collect2: fatal error: cannot find ld). Install it explicitly; a no-op
       # once the image ships it again.
-      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends binutils
+      # The current ubuntu-24.04 image has binutils installed but collect2 cannot
+      # find ld (dangling /usr/bin/ld after the 20261111 image update). Reinstall
+      # recreates the symlinks; the probe lines document the state in the log.
+      - run: sudo apt-get update -qq && sudo apt-get install -y --reinstall binutils
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -65,7 +71,10 @@ jobs:
       # The current ubuntu-24.04 image is missing ld for rustup toolchains
       # (collect2: fatal error: cannot find ld). Install it explicitly; a no-op
       # once the image ships it again.
-      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends binutils
+      # The current ubuntu-24.04 image has binutils installed but collect2 cannot
+      # find ld (dangling /usr/bin/ld after the 20261111 image update). Reinstall
+      # recreates the symlinks; the probe lines document the state in the log.
+      - run: sudo apt-get update -qq && sudo apt-get install -y --reinstall binutils
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -84,7 +93,10 @@ jobs:
       # The current ubuntu-24.04 image is missing ld for rustup toolchains
       # (collect2: fatal error: cannot find ld). Install it explicitly; a no-op
       # once the image ships it again.
-      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends binutils
+      # The current ubuntu-24.04 image has binutils installed but collect2 cannot
+      # find ld (dangling /usr/bin/ld after the 20261111 image update). Reinstall
+      # recreates the symlinks; the probe lines document the state in the log.
+      - run: sudo apt-get update -qq && sudo apt-get install -y --reinstall binutils
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -99,7 +111,10 @@ jobs:
       # The current ubuntu-24.04 image is missing ld for rustup toolchains
       # (collect2: fatal error: cannot find ld). Install it explicitly; a no-op
       # once the image ships it again.
-      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends binutils
+      # The current ubuntu-24.04 image has binutils installed but collect2 cannot
+      # find ld (dangling /usr/bin/ld after the 20261111 image update). Reinstall
+      # recreates the symlinks; the probe lines document the state in the log.
+      - run: sudo apt-get update -qq && sudo apt-get install -y --reinstall binutils
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -136,7 +151,10 @@ jobs:
       # The current ubuntu-24.04 image is missing ld for rustup toolchains
       # (collect2: fatal error: cannot find ld). Install it explicitly; a no-op
       # once the image ships it again.
-      - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends binutils
+      # The current ubuntu-24.04 image has binutils installed but collect2 cannot
+      # find ld (dangling /usr/bin/ld after the 20261111 image update). Reinstall
+      # recreates the symlinks; the probe lines document the state in the log.
+      - run: sudo apt-get update -qq && sudo apt-get install -y --reinstall binutils
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}

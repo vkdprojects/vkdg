@@ -5,7 +5,7 @@
 //! 2. The caller sends [`SUMMARIZER_INSTRUCTIONS`] and [`SummaryPlan::transcript`] to a model.
 //!    That call, its credentials, limits and failure policy are not this crate's business.
 //! 3. [`apply_summary`] splices the answer in as ONE user message framed as untrusted data. It is
-//!    never a system message: a summary is model output distilled from conversation and tool
+//!    never a system message: a summary is model output distilled from convertsation and tool
 //!    text, and must not gain the authority of the system prompt.
 //!
 //! A plan is a plain value. Store it next to the summary text and replay it with

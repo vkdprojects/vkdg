@@ -26,13 +26,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
-      # The current ubuntu-24.04 image is missing ld for rustup toolchains
-      # (collect2: fatal error: cannot find ld). Install it explicitly; a no-op
-      # once the image ships it again.
       # .cargo/config.toml links with mold (-fuse-ld=mold) and gcc has NO
       # fallback: this is what killed every CI run since that config landed
       # (collect2: fatal error: cannot find ld). The runner image has no mold.
       - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold && which mold && which ld.mold
+      # rust_embed compiles the console assets folder into the gateway; the
+      # folder must exist even in jobs that never build the SPA.
+      - run: mkdir -p apps/console/build
       - run: cargo fmt --all --check
 
   clippy:
@@ -43,13 +43,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      # The current ubuntu-24.04 image is missing ld for rustup toolchains
-      # (collect2: fatal error: cannot find ld). Install it explicitly; a no-op
-      # once the image ships it again.
       # .cargo/config.toml links with mold (-fuse-ld=mold) and gcc has NO
       # fallback: this is what killed every CI run since that config landed
       # (collect2: fatal error: cannot find ld). The runner image has no mold.
       - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold && which mold && which ld.mold
+      # rust_embed compiles the console assets folder into the gateway; the
+      # folder must exist even in jobs that never build the SPA.
+      - run: mkdir -p apps/console/build
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -68,13 +68,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.rust }}
-      # The current ubuntu-24.04 image is missing ld for rustup toolchains
-      # (collect2: fatal error: cannot find ld). Install it explicitly; a no-op
-      # once the image ships it again.
       # .cargo/config.toml links with mold (-fuse-ld=mold) and gcc has NO
       # fallback: this is what killed every CI run since that config landed
       # (collect2: fatal error: cannot find ld). The runner image has no mold.
       - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold && which mold && which ld.mold
+      # rust_embed compiles the console assets folder into the gateway; the
+      # folder must exist even in jobs that never build the SPA.
+      - run: mkdir -p apps/console/build
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -90,13 +90,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.MSRV }}
-      # The current ubuntu-24.04 image is missing ld for rustup toolchains
-      # (collect2: fatal error: cannot find ld). Install it explicitly; a no-op
-      # once the image ships it again.
       # .cargo/config.toml links with mold (-fuse-ld=mold) and gcc has NO
       # fallback: this is what killed every CI run since that config landed
       # (collect2: fatal error: cannot find ld). The runner image has no mold.
       - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold && which mold && which ld.mold
+      # rust_embed compiles the console assets folder into the gateway; the
+      # folder must exist even in jobs that never build the SPA.
+      - run: mkdir -p apps/console/build
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -108,13 +108,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # The current ubuntu-24.04 image is missing ld for rustup toolchains
-      # (collect2: fatal error: cannot find ld). Install it explicitly; a no-op
-      # once the image ships it again.
       # .cargo/config.toml links with mold (-fuse-ld=mold) and gcc has NO
       # fallback: this is what killed every CI run since that config landed
       # (collect2: fatal error: cannot find ld). The runner image has no mold.
       - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold && which mold && which ld.mold
+      # rust_embed compiles the console assets folder into the gateway; the
+      # folder must exist even in jobs that never build the SPA.
+      - run: mkdir -p apps/console/build
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -148,13 +148,13 @@ jobs:
         with:
           bun-version: 1.4.2
       - uses: dtolnay/rust-toolchain@stable
-      # The current ubuntu-24.04 image is missing ld for rustup toolchains
-      # (collect2: fatal error: cannot find ld). Install it explicitly; a no-op
-      # once the image ships it again.
       # .cargo/config.toml links with mold (-fuse-ld=mold) and gcc has NO
       # fallback: this is what killed every CI run since that config landed
       # (collect2: fatal error: cannot find ld). The runner image has no mold.
       - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends mold && which mold && which ld.mold
+      # rust_embed compiles the console assets folder into the gateway; the
+      # folder must exist even in jobs that never build the SPA.
+      - run: mkdir -p apps/console/build
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
